@@ -16,9 +16,9 @@ use tauri::webview::InvokeRequest;
 type MockApp = tauri::App<MockRuntime>;
 type MockWebview = tauri::WebviewWindow<MockRuntime>;
 
-fn build_app(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
+fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
     let app = mock_builder()
-        .manage(AppState::new(config_dir))
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::doc::doc_open,
             commands::doc::doc_close,
@@ -46,6 +46,16 @@ fn build_app(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
             commands::session::session_reorder,
             commands::settings::settings_get,
             commands::settings::settings_set,
+            commands::settings::apikey_set,
+            commands::settings::apikey_status,
+            commands::settings::apikey_delete,
+            commands::ai::ai_providers,
+            commands::ai::ai_list_models,
+            commands::ai::ai_refine,
+            commands::translate::translate_languages,
+            commands::translate::translate_text,
+            commands::translate::translate_batch,
+            commands::translate::translate_batch_cancel,
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,
@@ -56,6 +66,18 @@ fn build_app(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
         .build()
         .expect("failed to build webview");
     (app, webview)
+}
+
+fn build_app(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
+    build_app_with_state(AppState::new(config_dir))
+}
+
+/// Приложение с in-memory keyring — тесты apikey/ai не зависят от OS keychain.
+fn build_app_memory_keys(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
+    build_app_with_state(AppState::with_key_store(
+        config_dir,
+        Box::new(rpy_app_lib::keystore::MemoryKeyStore::new()),
+    ))
 }
 
 fn invoke_cmd<T: DeserializeOwned>(
@@ -1048,4 +1070,243 @@ fn real_mod_decompiled_rpy_roundtrip() {
         );
     }
     std::fs::remove_dir_all(&project).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Фаза 4 (этап 4.1): ИИ и перевод
+// ---------------------------------------------------------------------------
+
+#[test]
+fn translate_languages_returns_static_table() {
+    let (_app, webview) = build_app(None);
+    let res: Value = invoke_ok(&webview, "translate_languages", Value::Null);
+    let langs = res["languages"].as_array().unwrap();
+    assert!(langs.len() > 90);
+    let ru = langs.iter().find(|l| l["code"] == "ru").unwrap();
+    assert_eq!(ru["name_en"], "Russian");
+    assert_eq!(ru["name_ru"], "Русский");
+}
+
+#[test]
+fn apikey_set_status_delete_flow() {
+    let (_app, webview) = build_app_memory_keys(None);
+
+    let status: Value = invoke_ok(&webview, "apikey_status", json!({ "provider": "gemini" }));
+    assert_eq!(status["present"], false);
+    assert!(status["masked_tail"].is_null());
+
+    invoke_ok::<Value>(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "gemini", "key": "AIzaSyD-test-key-1234" }),
+    );
+
+    let status: Value = invoke_ok(&webview, "apikey_status", json!({ "provider": "gemini" }));
+    assert_eq!(status["present"], true);
+    assert_eq!(status["masked_tail"], "...1234");
+
+    invoke_ok::<Value>(&webview, "apikey_delete", json!({ "provider": "gemini" }));
+    let status: Value = invoke_ok(&webview, "apikey_status", json!({ "provider": "gemini" }));
+    assert_eq!(status["present"], false);
+}
+
+#[test]
+fn apikey_validates_provider_and_key() {
+    let (_app, webview) = build_app_memory_keys(None);
+
+    let err = invoke_err(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "unknown", "key": "x" }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    // Ollama работает без ключа — сохранение ключа отклоняется.
+    let err = invoke_err(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "ollama", "key": "x" }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    let err = invoke_err(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "gemini", "key": "   " }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+}
+
+#[test]
+fn ai_providers_reflects_keyring_and_settings() {
+    let (_app, webview) = build_app_memory_keys(None);
+
+    let res: Value = invoke_ok(&webview, "ai_providers", Value::Null);
+    let providers = res["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 3);
+    let by_id = |id: &str| providers.iter().find(|p| p["id"] == id).unwrap().clone();
+
+    assert_eq!(by_id("gemini")["configured"], false);
+    assert_eq!(by_id("openai_compat")["configured"], false);
+    // Ollama не требует ключа — всегда configured.
+    assert_eq!(by_id("ollama")["configured"], true);
+
+    invoke_ok::<Value>(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "gemini", "key": "secret-key" }),
+    );
+    invoke_ok::<Value>(
+        &webview,
+        "apikey_set",
+        json!({ "provider": "openai_compat", "key": "sk-test" }),
+    );
+
+    let res: Value = invoke_ok(&webview, "ai_providers", Value::Null);
+    let providers = res["providers"].as_array().unwrap();
+    let by_id = |id: &str| providers.iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(by_id("gemini")["configured"], true);
+    // openai_compat: ключ есть, но base_url не задан — не configured.
+    assert_eq!(by_id("openai_compat")["configured"], false);
+
+    invoke_ok::<Value>(
+        &webview,
+        "settings_set",
+        json!({ "patch": { "openai_base_url": "https://api.example.com/v1" } }),
+    );
+    let res: Value = invoke_ok(&webview, "ai_providers", Value::Null);
+    let providers = res["providers"].as_array().unwrap();
+    let by_id = |id: &str| providers.iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(by_id("openai_compat")["configured"], true);
+}
+
+#[test]
+fn ai_list_models_requires_configuration() {
+    let (_app, webview) = build_app_memory_keys(None);
+
+    // Нет ключа — E_AUTH.
+    let err = invoke_err(&webview, "ai_list_models", json!({ "provider": "gemini" }));
+    assert_eq!(err["code"], "E_AUTH");
+
+    // Неизвестный провайдер — E_VALIDATION.
+    let err = invoke_err(&webview, "ai_list_models", json!({ "provider": "nope" }));
+    assert_eq!(err["code"], "E_VALIDATION");
+}
+
+#[test]
+fn ai_refine_validates_inputs() {
+    let dir = temp_dir("ai-refine");
+    let file = write_rpy(&dir, "ai.rpy", FIXTURE);
+    let (_app, webview) = build_app_memory_keys(None);
+    let opened = open_fixture(&webview, &file);
+    let doc_id = opened["doc_id"].as_u64().unwrap();
+    let snap: Value = invoke_ok(&webview, "doc_get", json!({ "doc_id": doc_id }));
+    let item_id = snap["items"][0]["id"].as_u64().unwrap();
+
+    // Неизвестный провайдер.
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": item_id,
+            "instruction": "покороче", "provider": "nope", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    // Пустая инструкция.
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": item_id,
+            "instruction": "  ", "provider": "gemini", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    // Нет ключа Gemini — E_AUTH (до сетевых запросов).
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": item_id,
+            "instruction": "покороче", "provider": "gemini", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_AUTH");
+
+    // Нет документа — E_NOT_FOUND.
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": 999, "item_id": item_id,
+            "instruction": "x", "provider": "gemini", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_NOT_FOUND");
+
+    // Нет item'а — E_NOT_FOUND.
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": 999,
+            "instruction": "x", "provider": "gemini", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_NOT_FOUND");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn translate_batch_validates_args() {
+    let dir = temp_dir("batch");
+    let file = write_rpy(&dir, "batch.rpy", FIXTURE);
+    let (_app, webview) = build_app_memory_keys(None);
+    let opened = open_fixture(&webview, &file);
+    let doc_id = opened["doc_id"].as_u64().unwrap();
+
+    // Пустой список строк.
+    let err = invoke_err(
+        &webview,
+        "translate_batch",
+        json!({ "doc_id": doc_id, "item_ids": [], "source": "en", "target": "ru" }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    // Пустой целевой язык.
+    let err = invoke_err(
+        &webview,
+        "translate_batch",
+        json!({ "doc_id": doc_id, "item_ids": [0], "source": "en", "target": "  " }),
+    );
+    assert_eq!(err["code"], "E_VALIDATION");
+
+    // Несуществующий документ.
+    let err = invoke_err(
+        &webview,
+        "translate_batch",
+        json!({ "doc_id": 999, "item_ids": [0], "source": "en", "target": "ru" }),
+    );
+    assert_eq!(err["code"], "E_NOT_FOUND");
+
+    // Несуществующий item.
+    let err = invoke_err(
+        &webview,
+        "translate_batch",
+        json!({ "doc_id": doc_id, "item_ids": [999], "source": "en", "target": "ru" }),
+    );
+    assert_eq!(err["code"], "E_NOT_FOUND");
+
+    // Отмена неизвестного job — идемпотентно ok.
+    invoke_ok::<Value>(
+        &webview,
+        "translate_batch_cancel",
+        json!({ "job_id": 12345 }),
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
 }

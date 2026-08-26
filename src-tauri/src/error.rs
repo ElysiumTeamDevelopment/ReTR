@@ -60,6 +60,19 @@ impl From<rpy_rpa::RpaError> for AppError {
     }
 }
 
+impl From<rpy_ai::AiError> for AppError {
+    fn from(e: rpy_ai::AiError) -> Self {
+        match e {
+            rpy_ai::AiError::Auth(s) => Self::Auth(s),
+            rpy_ai::AiError::Network(s) => Self::Network(s),
+            rpy_ai::AiError::RateLimit(s) => Self::RateLimit(s),
+            rpy_ai::AiError::ModelNotFound(s) => Self::ModelNotFound(s),
+            rpy_ai::AiError::Blocked(s) => Self::Blocked(s),
+            rpy_ai::AiError::Other(s) => Self::Internal(s),
+        }
+    }
+}
+
 impl From<rpy_core::Error> for AppError {
     fn from(e: rpy_core::Error) -> Self {
         match e {

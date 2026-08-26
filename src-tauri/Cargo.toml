@@ -23,6 +23,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+keyring = { workspace = true }
 rpy-core = { workspace = true }
 rpy-rpa = { workspace = true }
 rpy-ai = { workspace = true }
