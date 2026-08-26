@@ -622,6 +622,7 @@ auto/off, любые инструкции) то отвечаются за ~1 с,
 rpy-ai 67 тестов, fmt/clippy чистые; временный зонд удалён.
 
 **Финальные ручные прогоны:** refine работает на обоих провайдерах — Gemini
-и OpenAI-compat (void.ai); GTranslate по-прежнему 429 — пользователь подтвердил,
-что его IP в блоке у Гугла (внешняя причина; прогон GT single/batch — после
-снятия блока). Фаза 4 закрыта (см. TODO.md Milestone M4).
+и OpenAI-compat (void.ai). GTranslate single/batch заработал через VPN —
+подтверждено, что 429 был чисто IP-блоком Гугла (внешняя причина), код GT
+(single/batch, backoff/Retry-After) исправен. Фаза 4 закрыта полностью
+(см. TODO.md Milestone M4).

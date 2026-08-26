@@ -280,16 +280,16 @@ Definition of Done: код + тесты + clippy/eslint чистые (см. PLAN
 
 #### Ручные проверки (после этапа 4.2)
 - [x] P0 Ручной прогон: refine на Gemini и OpenAI-compat (void.ai) — проверен
-      вживую (список моделей, reasoning auto/off; GT single/batch —
-      заблокировано IP-блоком Гугла у пользователя, см. фиксы диагностики)
+      вживую (список моделей, reasoning auto/off); GT single/batch — заработал
+      через VPN (429 был чисто IP-блоком Гугла, см. фиксы диагностики)
 
 **Milestone M4 (scope 0.99)**: AI refine на обоих провайдерах (Gemini/OpenAI-compat)
 и Google Translate (single+batch) работают end-to-end; ключи в keychain; batch
 отменяется; UI не блокируется.
-*(Закрыто: бэкенд+фронтенд выполнены и покрыты тестами; refine проверен вживую
-на обоих провайдерах — Gemini и OpenAI-compat (включая фиксы UA/таймаутов/
-provider-aware модели); GT single/batch заблокирован IP-блоком Гугла — внешняя
-причина, код готов; прогон GT — после снятия блока.)*
+*(Закрыто: бэкенд+фронтенд выполнены и покрыты тестами; проверено вживую:
+refine на Gemini и OpenAI-compat (включая фиксы UA/таймаутов/provider-aware
+модели) и GT single/batch через VPN — 429 оказался чисто IP-блоком Гугла,
+код исправен.)*
 
 ---
 
