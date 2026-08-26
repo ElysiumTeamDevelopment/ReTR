@@ -261,3 +261,14 @@
 - Следствия для Фазы 4: `openai_compat.rs`/`ollama.rs` повышены P1 → P0 (все
   провайдеры нужны к 0.99); `batch.rs`/`translate_batch` — только batch Google
   Translate; batch AI-перевод через LLM перенесён в Фазу 6.
+
+**Репозиторий (создан в этой сессии):**
+- `git init -b main`, initial commit `a3885eb` (252 файла). `.gitignore` дополнен
+  `test-rpy/testmod/` (реальный мод ~260 МБ — в git не хранится, тесты авто-скипаются).
+- Новый `.gitattributes`: `* text=auto eol=lf` (детерминированный LF, согласовано с
+  `.editorconfig`) + `*.rpy -text` и бинарные маски — фикстуры байт-в-байт на всех ОС.
+  Включённый `core.autocrlf` без этого портил бы checkout CRLF-фикстур на Windows.
+- GitHub (gh CLI, аккаунт SDV284): старый Python-проект занимал `SDV284/rpyedit` →
+  переименован в `SDV284/rpyedit-legacy` (`gh repo rename`, редирект со старого URL),
+  затем создан новый приватный `SDV284/rpyedit`, запушен `main`.
+- URL `repository` в корневом Cargo.toml — `https://github.com/SDV284/rpyedit`.
