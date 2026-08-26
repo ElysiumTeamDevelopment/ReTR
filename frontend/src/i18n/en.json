@@ -201,8 +201,6 @@
       "modeSelection": "Mode selection",
       "modeAuto": "Auto (use detected mode)",
       "modeManual": "Manual (ask on open)",
-      "sourceLang": "Default source language",
-      "targetLang": "Default target language",
       "useDetectedTarget": "Use detected target language",
       "autoPrepare": "Auto-prepare project on open",
       "allowEmpty": "Allow empty strings",

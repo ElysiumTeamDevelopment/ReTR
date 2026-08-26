@@ -11,8 +11,6 @@ import { applyTheme, THEMES } from "../../theme";
 type Draft = Pick<
   Settings,
   | "mode_selection_method"
-  | "default_source_language"
-  | "default_target_language"
   | "use_detected_target_lang"
   | "auto_prepare_project"
   | "allow_empty_strings"
@@ -29,8 +27,6 @@ type Draft = Pick<
 function draftOf(s: Settings): Draft {
   return {
     mode_selection_method: s.mode_selection_method,
-    default_source_language: s.default_source_language,
-    default_target_language: s.default_target_language,
     use_detected_target_lang: s.use_detected_target_lang,
     auto_prepare_project: s.auto_prepare_project,
     allow_empty_strings: s.allow_empty_strings,
@@ -100,20 +96,6 @@ export function SettingsDialog() {
             <option value="auto">{t("dialogs.settings.modeAuto")}</option>
             <option value="manual">{t("dialogs.settings.modeManual")}</option>
           </select>
-        </label>
-        <label className="field">
-          <span>{t("dialogs.settings.sourceLang")}</span>
-          <input
-            value={draft.default_source_language}
-            onChange={(e) => setDraft({ ...draft, default_source_language: e.target.value })}
-          />
-        </label>
-        <label className="field">
-          <span>{t("dialogs.settings.targetLang")}</span>
-          <input
-            value={draft.default_target_language}
-            onChange={(e) => setDraft({ ...draft, default_target_language: e.target.value })}
-          />
         </label>
         <label className="check">
           <input
