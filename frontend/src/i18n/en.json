@@ -1,0 +1,370 @@
+{
+  "app": {
+    "name": "rpyEdit",
+    "tagline": "Ren'Py script editor"
+  },
+  "common": {
+    "ok": "OK",
+    "cancel": "Cancel",
+    "save": "Save",
+    "close": "Close",
+    "delete": "Delete",
+    "apply": "Apply",
+    "auto": "Auto"
+  },
+  "menu": {
+    "file": {
+      "title": "File",
+      "open": "Open…",
+      "openProject": "Open Project…",
+      "save": "Save",
+      "saveAs": "Save As…",
+      "saveAll": "Save All",
+      "closeTab": "Close Tab",
+      "exit": "Exit"
+    },
+    "edit": {
+      "title": "Edit",
+      "undo": "Undo",
+      "redo": "Redo",
+      "revertSelected": "Revert Selected",
+      "revertAll": "Revert All"
+    },
+    "navigation": {
+      "title": "Navigation",
+      "prevLine": "Previous Line",
+      "nextLine": "Next Line",
+      "nextMarker": "Next Marker"
+    },
+    "tools": {
+      "title": "Tools",
+      "toggleMarker": "Toggle Marker",
+      "clearMarkers": "Clear All Markers",
+      "insertLine": "Insert Line (Direct)",
+      "deleteLine": "Delete Line (Direct)",
+      "aiEdit": "Edit with AI…",
+      "translate": "Google Translate…",
+      "batchTranslate": "Batch Google Translate…"
+    },
+    "settings": {
+      "title": "Settings",
+      "general": "General…",
+      "apiKeys": "API Keys…"
+    },
+    "view": {
+      "title": "View",
+      "toggleSearch": "Toggle Search Panel",
+      "toggleProject": "Toggle Project Panel"
+    },
+    "help": {
+      "title": "Help",
+      "about": "About",
+      "checkUpdates": "Check for Updates…"
+    }
+  },
+  "topbar": {
+    "target": "Target:",
+    "targetTooltip": "Target translation language. Used for Google Translate and as a hint for AI.",
+    "source": "Source:",
+    "sourceTooltip": "Original source language. Used for Google Translate and as a hint for AI.",
+    "provider": "Provider:",
+    "model": "Model:",
+    "modelTooltip": "Model list loads after the provider is configured (cached 5 min).",
+    "reasoning": "Reasoning:",
+    "reasoningTooltip": "Reasoning (chain-of-thought) effort for AI providers that support it. Off speeds up models that otherwise think for a long time.",
+    "notConfigured": "(not configured)",
+    "loadingModels": "Loading models…",
+    "defaultModel": "(default)",
+    "reloadModels": "Reload model list"
+  },
+  "toolbar": {
+    "ai": "AI",
+    "gtranslate": "GTranslate",
+    "batch": "Batch GTranslate",
+    "revert": "Revert",
+    "revertAll": "Revert All",
+    "marker": "Marker",
+    "nextMarker": "Next Marker",
+    "clearMarkers": "Clear Markers",
+    "add": "Add",
+    "delete": "Delete",
+    "providerNotConfigured": "{{provider}} is not configured. Add an API key in Settings → API Keys.",
+    "noInternet": "No internet connection.",
+    "selectLine": "Select a line first.",
+    "selectLines": "Select lines first.",
+    "targetNotSpecified": "Target language is not specified.",
+    "aiHintOk": "Open dialog to edit selected line with AI.",
+    "gtHintOk": "Open dialog to translate selected line with Google Translate.",
+    "batchHintOk": "Translate selected lines using Google Translate."
+  },
+  "statusbar": {
+    "project": "Project",
+    "file": "File",
+    "mode": "Mode",
+    "items": "Items",
+    "selected": "Selected",
+    "line": "Line",
+    "char": "Char",
+    "type": "Type",
+    "marker": "MARKER",
+    "modified": "MODIFIED",
+    "working": "Working…",
+    "ai": "AI",
+    "notConfigured": "(not configured)",
+    "offline": "Offline",
+    "online": "Online",
+    "net": "Net",
+    "projectTooltip": "Project",
+    "aiTooltip": "AI provider",
+    "netTooltip": "Network status (TTL 30 s)"
+  },
+  "activitybar": {
+    "find": "Find",
+    "findTooltip": "Search panel",
+    "proj": "Proj",
+    "projTooltip": "Project panel",
+    "sets": "Sets",
+    "setsTooltip": "Settings"
+  },
+  "tabs": {
+    "closeAria": "Close {{title}}"
+  },
+  "table": {
+    "colNumber": "#",
+    "colType": "Type",
+    "colTag": "Tag",
+    "colOriginal": "Original",
+    "colEditable": "Editable",
+    "colMod": "Mod",
+    "colMark": "Mark",
+    "empty": "Open a .rpy file to start editing.",
+    "emptyHint": "File → Open… (Ctrl+O)",
+    "loadMore": "Load {{count}} more…",
+    "toggleMarkerAria": "Toggle marker",
+    "kinds": {
+      "dialogue": "Dialogue",
+      "narration": "Narration",
+      "choice": "Choice",
+      "screenButton": "ScreenButton",
+      "screenLabel": "ScreenLabel",
+      "screenText": "ScreenText",
+      "screenProp": "ScreenProp",
+      "variable": "Variable",
+      "translateNew": "TranslateNew"
+    }
+  },
+  "search": {
+    "title": "Search",
+    "closeAria": "Close panel",
+    "find": "Find",
+    "findPlaceholder": "Search text…",
+    "replaceWith": "Replace with",
+    "replacePlaceholder": "Replacement…",
+    "regex": "Regex",
+    "caseSensitive": "Case sensitive",
+    "findNext": "Find Next",
+    "replace": "Replace",
+    "replaceAll": "Replace All",
+    "hint": "Search runs over editable item text only."
+  },
+  "project": {
+    "title": "Project",
+    "closeAria": "Close panel",
+    "openFolder": "Open Folder",
+    "prepare": "Prepare",
+    "preparing": "Preparing…",
+    "hint": "Open a Ren'Py project folder to browse and prepare scripts.",
+    "empty": "No .rpy files found.",
+    "noGameTitle": "No 'game' folder",
+    "noGameMessage": "Folder \"{{folder}}\" does not contain a 'game' subfolder. Open it anyway?",
+    "openAnyway": "Open anyway"
+  },
+  "dialogs": {
+    "modeSelect": {
+      "title": "Select edit mode",
+      "open": "Open",
+      "file": "File:",
+      "detected": "Detected mode:",
+      "direct": "Direct — edit text in place",
+      "translate": "Translate — edit with original column"
+    },
+    "welcome": {
+      "title": "Welcome to rpyEdit",
+      "question": "How should the edit mode be chosen when opening a file?",
+      "auto": "Automatic — detect mode from file contents",
+      "manual": "Manual — ask every time a file is opened",
+      "hint": "You can change this later in Settings.",
+      "continue": "Continue"
+    },
+    "settings": {
+      "title": "Settings",
+      "modeSelection": "Mode selection",
+      "modeAuto": "Auto (use detected mode)",
+      "modeManual": "Manual (ask on open)",
+      "sourceLang": "Default source language",
+      "targetLang": "Default target language",
+      "useDetectedTarget": "Use detected target language",
+      "autoPrepare": "Auto-prepare project on open",
+      "allowEmpty": "Allow empty strings",
+      "appearanceSection": "Appearance",
+      "uiLanguage": "Interface language",
+      "langSystem": "System",
+      "theme": "Theme",
+      "themeSystem": "System",
+      "themeDark": "Dark",
+      "themeLight": "Light",
+      "updatesSection": "Updates & Diagnostics",
+      "checkUpdates": "Check for updates on start",
+      "crashReports": "Write local crash log on error (no network)",
+      "aiSection": "AI / Translation",
+      "defaultProvider": "Default provider",
+      "defaultModel": "Default model",
+      "modelPlaceholder": "e.g. gemini-2.0-flash",
+      "defaultReasoning": "Default reasoning",
+      "openaiBaseUrl": "OpenAI-compatible endpoint (base URL)",
+      "openaiPlaceholder": "https://api.openai.com",
+      "apiKeys": "API Keys…",
+      "keysHint": "API keys are stored in the OS keychain only, never in settings."
+    },
+    "apiKey": {
+      "title": "API Keys",
+      "provider": "Provider",
+      "saveKey": "Save Key",
+      "deleteKey": "Delete Key",
+      "newKey": "New API Key",
+      "newKeyPlaceholder": "Paste a new key…",
+      "showKey": "Show key",
+      "current": "Current saved key: {{tail}}. Keys are stored in the OS keychain only.",
+      "absent": "API key has not been saved yet. Keys are stored in the OS keychain only.",
+      "saved": "{{provider}}: API key saved",
+      "deleted": "{{provider}}: API key deleted",
+      "deleteTitle": "Delete API key?",
+      "deleteMessage": "Delete the saved API key for {{provider}}? AI functions of this provider will be unavailable."
+    },
+    "aiEdit": {
+      "title": "Edit with AI ({{provider}})",
+      "original": "Original Text",
+      "currentTranslation": "Current Translation",
+      "currentText": "Current Text",
+      "instruction": "Instruction",
+      "instructionPlaceholder": "E.g.: Make it more conversational, fix grammar, shorten. Leave empty for default improvement.",
+      "defaultInstruction": "Improve the text for clarity, grammar, and naturalness, preserving the original meaning and style.",
+      "send": "Send Request to {{provider}}",
+      "sending": "Sending…",
+      "suggestion": "Suggestion",
+      "suggestionPlaceholder": "The result will appear here…",
+      "apply": "Apply Result",
+      "warnings": "Warnings",
+      "itemIndex": "Item {{i}} / {{n}} (mode: {{mode}}) · provider: {{provider}}",
+      "modelSuffix": " · model: {{model}}",
+      "varsTitle": "Variable Change Detected",
+      "varsMessage": "A change in '[…]' variables was detected! Continue applying?",
+      "applyAnyway": "Apply anyway"
+    },
+    "translate": {
+      "title": "Translate via Google Translate",
+      "apply": "Apply Translation",
+      "textOriginal": "Text to Translate (Original)",
+      "currentText": "Current Text/Translation",
+      "translate": "Translate",
+      "translating": "Translating…",
+      "result": "Google Translation Result",
+      "resultPlaceholder": "Translation will appear here…",
+      "itemIndex": "Item {{i}} / {{n}} (mode: {{mode}})",
+      "source": "Source:",
+      "target": "Target:"
+    },
+    "batch": {
+      "title": "Batch Google Translate",
+      "progress": "Translating lines… {{done}} / {{total}}",
+      "cancelled": "Batch translation cancelled.",
+      "finishedErrors": "Batch translation finished with errors.",
+      "finished": "Batch translation finished.",
+      "result": "Result:",
+      "stats": "success {{success}} · errors {{errors}} · warnings {{warnings}} · total {{total}}",
+      "noChanges": "No lines were changed.",
+      "details": "Details",
+      "andMore": "…and {{count}} more",
+      "detailError": "Item {{id}}: {{error}}",
+      "detailWarning": "Item {{id}}: {{warning}}",
+      "confirmTitle": "Batch Google Translate",
+      "confirmMessage": "Translate {{count}} selected line(s) {{source}} → {{target}}?",
+      "unavailable": "Batch translation unavailable: no internet connection.",
+      "targetNotSpecified": "Target language is not specified."
+    },
+    "insertLine": {
+      "title": "Insert line (direct mode)",
+      "insert": "Insert",
+      "afterSelected": "after the selected line",
+      "atTop": "at the top of the document",
+      "positionNote": "New line will be inserted {{position}}.",
+      "examples": "Examples:",
+      "rejected": "Line was rejected (see toast for details)."
+    },
+    "exit": {
+      "title": "Exit",
+      "saveAllExit": "Save All & Exit",
+      "exitNoSave": "Exit without saving",
+      "message": "Some documents have unsaved changes."
+    },
+    "prepReport": {
+      "title": "Project preparation report",
+      "rpa": "RPA:",
+      "rpyc": "RPYC:",
+      "stats": "processed {{processed}} · skipped {{skipped}} · errors {{errors}}",
+      "tools": "Tools:",
+      "available": "available",
+      "unavailable": "unavailable",
+      "duration": "Duration:",
+      "seconds": "s",
+      "rpaErrors": "RPA errors",
+      "rpycErrors": "RPYC errors",
+      "sidecarHint": "unrpyc sidecar is not built. Decompile .rpyc manually or build the sidecar (sidecar/build/build.ps1|build.sh).",
+      "andMore": "…and {{count}} more"
+    },
+    "about": {
+      "title": "About",
+      "version": "Version",
+      "logDir": "Log folder",
+      "configDir": "Settings folder",
+      "unrpyc": "unrpyc sidecar",
+      "available": "available",
+      "unavailable": "unavailable",
+      "repository": "Repository",
+      "license": "License: MIT"
+    },
+    "unsaved": {
+      "title": "Unsaved changes",
+      "message": "\"{{title}}\" has unsaved changes. Save before closing?",
+      "save": "Save",
+      "discard": "Discard"
+    }
+  },
+  "toasts": {
+    "noMarkers": "No markers in this document",
+    "noMatches": "No matches found",
+    "replaced": "Replaced {{count}} occurrence(s)",
+    "failedToSave": "Failed to save doc {{id}}"
+  },
+  "updates": {
+    "upToDate": "rpyEdit is up to date (version {{version}}).",
+    "availableTitle": "Update available",
+    "availableMessage": "Update {{version}} is available. Install and restart?",
+    "install": "Install",
+    "later": "Later",
+    "installing": "Downloading and installing update…",
+    "checkFailed": "Update check failed: {{error}}"
+  },
+  "providers": {
+    "gemini": "Google Gemini",
+    "openai_compat": "OpenAI-compatible"
+  },
+  "reasoning": {
+    "auto": "Auto (model default)",
+    "off": "Off (fast)",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High"
+  },
+  "fileFilter": "Ren'Py scripts"
+}

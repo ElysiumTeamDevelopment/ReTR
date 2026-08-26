@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { useProjectStore } from "../../store/project";
 import { useUiStore } from "../../store/ui";
 import { openProjectDialog } from "../../actions";
@@ -40,6 +41,7 @@ function TreeNode({ entry, depth }: { entry: TreeEntry; depth: number }) {
 }
 
 export function ProjectPanel() {
+  const { t } = useTranslation();
   const root = useProjectStore((s) => s.root);
   const entries = useProjectStore((s) => (s.root ? s.entries[s.root] : undefined));
   const preparing = useProjectStore((s) => s.preparing);
@@ -50,22 +52,26 @@ export function ProjectPanel() {
   return (
     <aside className="search-panel project-panel">
       <div className="panel-header">
-        <span>Project</span>
-        <button className="panel-close" onClick={() => setLeftPanel(null)} aria-label="Close panel">
+        <span>{t("project.title")}</span>
+        <button
+          className="panel-close"
+          onClick={() => setLeftPanel(null)}
+          aria-label={t("project.closeAria")}
+        >
           ×
         </button>
       </div>
 
       <div className="panel-actions">
         <button className="btn" onClick={() => void openProjectDialog()}>
-          Open Folder
+          {t("project.openFolder")}
         </button>
         <button
           className="btn"
           disabled={root === null || preparing}
           onClick={() => void prepare(false)}
         >
-          {preparing ? "Preparing…" : "Prepare"}
+          {preparing ? t("project.preparing") : t("project.prepare")}
         </button>
       </div>
 
@@ -87,13 +93,13 @@ export function ProjectPanel() {
       )}
 
       {root === null ? (
-        <p className="panel-hint">Open a Ren'Py project folder to browse and prepare scripts.</p>
+        <p className="panel-hint">{t("project.hint")}</p>
       ) : (
         <div className="project-tree">
           {(entries ?? []).map((entry) => (
             <TreeNode key={entry.path} entry={entry} depth={0} />
           ))}
-          {(entries ?? []).length === 0 && <p className="panel-hint">No .rpy files found.</p>}
+          {(entries ?? []).length === 0 && <p className="panel-hint">{t("project.empty")}</p>}
         </div>
       )}
     </aside>

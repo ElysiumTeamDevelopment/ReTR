@@ -1,20 +1,25 @@
 import { useEffect, useMemo, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { Item, ItemKind } from "../../api/types";
 import { activeDoc, useSessionStore } from "../../store/session";
 import { useUiStore } from "../../store/ui";
 
-const KIND_LABELS: Record<ItemKind, string> = {
-  dialogue: "Dialogue",
-  narration: "Narration",
-  choice: "Choice",
-  screen_button: "ScreenButton",
-  screen_label: "ScreenLabel",
-  screen_text_statement: "ScreenText",
-  screen_text_property: "ScreenProp",
-  variable: "Variable",
-  translate_new: "TranslateNew",
+const KIND_KEYS: Record<ItemKind, string> = {
+  dialogue: "dialogue",
+  narration: "narration",
+  choice: "choice",
+  screen_button: "screenButton",
+  screen_label: "screenLabel",
+  screen_text_statement: "screenText",
+  screen_text_property: "screenProp",
+  variable: "variable",
+  translate_new: "translateNew",
 };
+
+export function kindLabel(kind: ItemKind, t: (key: string) => string): string {
+  return t(`table.kinds.${KIND_KEYS[kind]}`);
+}
 
 const DIRECT_COLS = "56px 120px 110px minmax(220px, 1fr) 40px 44px";
 const TRANSLATE_COLS = "56px 120px 110px minmax(180px, 0.9fr) minmax(220px, 1.1fr) 40px 44px";
@@ -78,6 +83,7 @@ function EditableCell({ item }: { item: Item }) {
 }
 
 export function ItemsTable() {
+  const { t } = useTranslation();
   const doc = useSessionStore(activeDoc);
   const activeDocId = useSessionStore((s) => s.activeDocId);
   const selectedIds = useSessionStore((s) => s.selectedIds);
@@ -124,8 +130,8 @@ export function ItemsTable() {
   if (activeDocId === null || !doc) {
     return (
       <div className="table-empty">
-        <p>Open a .rpy file to start editing.</p>
-        <p className="panel-hint">File → Open… (Ctrl+O)</p>
+        <p>{t("table.empty")}</p>
+        <p className="panel-hint">{t("table.emptyHint")}</p>
       </div>
     );
   }
@@ -162,13 +168,13 @@ export function ItemsTable() {
   return (
     <div className="items-table">
       <div className="table-head" style={{ gridTemplateColumns: cols }}>
-        <span>#</span>
-        <span>Type</span>
-        <span>Tag</span>
-        {isTranslate && <span>Original</span>}
-        <span>Editable</span>
-        <span>Mod</span>
-        <span>Mark</span>
+        <span>{t("table.colNumber")}</span>
+        <span>{t("table.colType")}</span>
+        <span>{t("table.colTag")}</span>
+        {isTranslate && <span>{t("table.colOriginal")}</span>}
+        <span>{t("table.colEditable")}</span>
+        <span>{t("table.colMod")}</span>
+        <span>{t("table.colMark")}</span>
       </div>
       <div className="table-scroll" ref={parentRef}>
         <div
@@ -193,7 +199,7 @@ export function ItemsTable() {
                     className="btn btn-link"
                     onClick={() => void session.loadMore(activeDocId)}
                   >
-                    Load {total - items.length} more…
+                    {t("table.loadMore", { count: total - items.length })}
                   </button>
                 </div>
               );
@@ -229,7 +235,7 @@ export function ItemsTable() {
                 onClick={(e) => handleRowClick(e, item, vi.index)}
               >
                 <span className="cell-num">{item.line_idx + 1}</span>
-                <span className="cell-kind">{KIND_LABELS[item.kind]}</span>
+                <span className="cell-kind">{kindLabel(item.kind, t)}</span>
                 <span className="cell-tag" title={item.variable_name ?? undefined}>
                   {item.char_tag ?? item.variable_name ?? ""}
                 </span>
@@ -246,7 +252,7 @@ export function ItemsTable() {
                 </span>
                 <button
                   className={`cell-marker ${item.has_marker ? "on" : ""}`}
-                  aria-label="Toggle marker"
+                  aria-label={t("table.toggleMarkerAria")}
                   onClick={(e) => {
                     e.stopPropagation();
                     void session.toggleMarker(item.id);

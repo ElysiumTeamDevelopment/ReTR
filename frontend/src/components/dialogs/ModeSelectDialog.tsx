@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { Mode } from "../../api/types";
 import { Modal } from "../common/Modal";
 import { useSessionStore } from "../../store/session";
@@ -6,6 +7,7 @@ import { useUiStore } from "../../store/ui";
 
 /** method=manual: выбор режима открытия (детектированный — по умолчанию). */
 export function ModeSelectDialog() {
+  const { t } = useTranslation();
   const sel = useUiStore((s) => s.modeSelect);
   const setModeSelect = useUiStore((s) => s.setModeSelect);
   const confirmModeSelection = useSessionStore((s) => s.confirmModeSelection);
@@ -16,23 +18,23 @@ export function ModeSelectDialog() {
 
   return (
     <Modal
-      title="Select edit mode"
+      title={t("dialogs.modeSelect.title")}
       onClose={() => setModeSelect(null)}
       footer={
         <>
           <button className="btn btn-primary" onClick={() => void confirmModeSelection(chosen)}>
-            Open
+            {t("dialogs.modeSelect.open")}
           </button>
           <button className="btn" onClick={() => setModeSelect(null)}>
-            Cancel
+            {t("common.cancel")}
           </button>
         </>
       }
     >
       <p className="dialog-message">
-        File: <code>{sel.path}</code>
+        {t("dialogs.modeSelect.file")} <code>{sel.path}</code>
         <br />
-        Detected mode: <b>{sel.detected}</b>
+        {t("dialogs.modeSelect.detected")} <b>{sel.detected}</b>
       </p>
       <div className="field-col">
         <label className="check">
@@ -42,7 +44,7 @@ export function ModeSelectDialog() {
             checked={chosen === "direct"}
             onChange={() => setMode("direct")}
           />
-          Direct — edit text in place
+          {t("dialogs.modeSelect.direct")}
         </label>
         <label className="check">
           <input
@@ -51,7 +53,7 @@ export function ModeSelectDialog() {
             checked={chosen === "translate"}
             onChange={() => setMode("translate")}
           />
-          Translate — edit with original column
+          {t("dialogs.modeSelect.translate")}
         </label>
       </div>
     </Modal>

@@ -1,4 +1,4 @@
-//! Настройки (ARCH §7): JSON в app config dir, схема v2, pull-модель,
+//! Настройки (ARCH §7): JSON в app config dir, схема v4, pull-модель,
 //! односторонняя best-effort миграция не-ключевых полей из legacy.
 
 use std::path::PathBuf;
@@ -52,13 +52,17 @@ pub struct Settings {
     pub allow_empty_strings: bool,
     pub theme: String,
     pub ui_language: String,
+    /// Проверять обновления при старте (Tauri updater, Фаза 5).
+    pub check_updates_on_start: bool,
+    /// Opt-in локальный crash-лог при панике (без сети).
+    pub crash_reports: bool,
     pub window: WindowSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 3,
+            schema_version: 4,
             // null: спросить при первом запуске (welcome, как в legacy).
             mode_selection_method: None,
             default_source_language: "en".into(),
@@ -75,6 +79,8 @@ impl Default for Settings {
             allow_empty_strings: true,
             theme: "system".into(),
             ui_language: "system".into(),
+            check_updates_on_start: true,
+            crash_reports: false,
             window: WindowSettings::default(),
         }
     }
@@ -242,15 +248,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_settings_match_schema_v3() {
+    fn default_settings_match_schema_v4() {
         let s = Settings::default();
-        assert_eq!(s.schema_version, 3);
+        assert_eq!(s.schema_version, 4);
         let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v["schema_version"], 3);
+        assert_eq!(v["schema_version"], 4);
         assert!(v["mode_selection_method"].is_null());
         assert_eq!(v["default_reasoning"], "auto");
         assert!(v.get("ollama_url").is_none());
+        assert_eq!(v["check_updates_on_start"], true);
+        assert_eq!(v["crash_reports"], false);
         assert_eq!(v["window"]["w"], 1200);
+    }
+
+    #[test]
+    fn v3_settings_load_with_phase5_defaults() {
+        let json = r#"{"schema_version":3,"theme":"dark"}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.theme, "dark");
+        assert!(s.check_updates_on_start);
+        assert!(!s.crash_reports);
     }
 
     #[test]

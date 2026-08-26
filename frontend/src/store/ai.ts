@@ -3,24 +3,31 @@
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
 import type { Language, ProviderId, ProviderInfo, ReasoningMode } from "../api/types";
+import i18n from "../i18n";
 import { useSettingsStore, settingsRef } from "./settings";
 import { useUiStore } from "./ui";
 
-export const PROVIDERS: { id: ProviderId; label: string }[] = [
-  { id: "gemini", label: "Google Gemini" },
-  { id: "openai_compat", label: "OpenAI-compatible" },
-];
+export const PROVIDERS: { id: ProviderId }[] = [{ id: "gemini" }, { id: "openai_compat" }];
 
-export const REASONING_MODES: { id: ReasoningMode; label: string }[] = [
-  { id: "auto", label: "Auto (model default)" },
-  { id: "off", label: "Off (fast)" },
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
+export const REASONING_MODES: { id: ReasoningMode }[] = [
+  { id: "auto" },
+  { id: "off" },
+  { id: "low" },
+  { id: "medium" },
+  { id: "high" },
 ];
 
 export function providerLabel(id: ProviderId): string {
-  return PROVIDERS.find((p) => p.id === id)?.label ?? id;
+  return i18n.t(`providers.${id}`, { defaultValue: id });
+}
+
+export function reasoningLabel(id: ReasoningMode): string {
+  return i18n.t(`reasoning.${id}`, { defaultValue: id });
+}
+
+/** Имя языка в зависимости от языка интерфейса (бэкенд шлёт name_en/name_ru). */
+export function langLabel(l: Language, lng: string): string {
+  return lng === "ru" && l.name_ru ? l.name_ru : l.name_en;
 }
 
 function normalizeProvider(id: string | null | undefined): ProviderId {

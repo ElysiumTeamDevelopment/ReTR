@@ -64,6 +64,28 @@ fn ping() -> &'static str {
     "pong"
 }
 
+/// Opt-in локальный crash-лог: при панике пишет `crash-<ts>.log` в log dir.
+/// Включается настройкой `crash_reports` (Фаза 5, без сети).
+fn install_crash_hook(log_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let content = format!(
+            "rpyEdit crash report\nversion: {}\nunix_time: {ts}\n\npanic: {info}\n\nbacktrace:\n{backtrace}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let path = log_dir.join(format!("crash-{ts}.log"));
+        if let Err(e) = std::fs::write(&path, &content) {
+            eprintln!("rpyEdit panic (crash log failed: {e}): {info}");
+        } else {
+            eprintln!("rpyEdit panic; crash log written to {}", path.display());
+        }
+    }));
+}
+
 fn init_tracing(log_dir: Option<&Path>) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let registry = tracing_subscriber::registry()
@@ -144,6 +166,9 @@ fn spawn_netmon<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir().ok();
             let log_dir = app.path().app_log_dir().ok();
@@ -156,6 +181,11 @@ pub fn run() {
                 "rpyEdit started"
             );
             app.manage(AppState::new(config_dir));
+            if lock(&app.state::<AppState>().settings).get().crash_reports {
+                if let Some(dir) = &log_dir {
+                    install_crash_hook(dir.clone());
+                }
+            }
             apply_window_settings(app);
 
             let handle = app.handle().clone();
@@ -226,6 +256,7 @@ pub fn run() {
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,
+            commands::app::app_about,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

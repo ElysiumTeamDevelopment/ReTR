@@ -624,5 +624,86 @@ rpy-ai 67 тестов, fmt/clippy чистые; временный зонд у�
 **Финальные ручные прогоны:** refine работает на обоих провайдерах — Gemini
 и OpenAI-compat (void.ai). GTranslate single/batch заработал через VPN —
 подтверждено, что 429 был чисто IP-блоком Гугла (внешняя причина), код GT
-(single/batch, backoff/Retry-After) исправен. Фаза 4 закрыта полностью
+(single/batch, backoff/Retry-After) исправлен. Фаза 4 закрыта полностью
 (см. TODO.md Milestone M4).
+
+---
+
+## Заметки сессии (Фаза 5 — полировка и релиз 0.99)
+
+**Сделано (код Фазы 5 закрыт, всё зелёное):**
+
+- **i18n (P0):** `i18next@25` + `react-i18next@16` (v26 сломана для нас: убран
+  `initImmediate`, init асинхронный — откатились на стабильную пару). Словари
+  `frontend/src/i18n/{en,ru}.json` (~190 ключей), `i18n/index.ts` — init с
+  `initImmediate: false` (синхронно до первого рендера), `applyUiLanguage()`:
+  `system` → `navigator.language` начинается с `ru` → ru, иначе en. В компонентах —
+  `useTranslation()`, в сторах/`actions.ts`/`api/dialogs.ts` — `i18n.t()` (синглтон).
+  `PROVIDERS`/`REASONING_MODES` без label: переводятся в рендере через
+  `providerLabel()`/`reasoningLabel()` (reactive при смене языка). Имена языков GT —
+  `langLabel(l, lng)` выбирает `name_ru`/`name_en` по языку интерфейса (TopBar,
+  TranslateDialog). Тесты: `test/setup.ts` импортирует `../i18n` → все 76 vitest
+  прошли без изменений ассертов (en-словарь повторяет прежние английские строки;
+  в en добавлен `modelSuffix` вместо хвоста в `itemIndex`).
+- **Темы (P0):** `theme.ts::applyTheme()` ставит `document.documentElement.dataset.theme`
+  (`dark`/`light`), для `system` — `matchMedia("(prefers-color-scheme: light)")`
+  + слушатель смены схемы. CSS: тёмная палитра (legacy dark) на `:root,
+  [data-theme="dark"]`, светлая переопределяет только переменные на
+  `[data-theme="light"]`. Применение: `store/settings.ts::load()` (после
+  `settings_get`) и `SettingsDialog::save()`. Селекторы темы и языка интерфейса —
+  секция «Внешний вид» в настройках.
+- **Updater (P0):** `tauri-plugin-updater@2.10` (API без `init()` — плагин строится
+  `Builder::new().build()`), `tauri-plugin-process` (relaunch), `tauri-plugin-opener`
+  (ссылки в About). Конфиг `plugins.updater`: endpoint
+  `https://github.com/SDV284/rpyedit/releases/latest/download/latest.json`,
+  pubkey сгенерирован `tauri signer generate` (приватный ключ:
+  `%TEMP%\opencode\rpyedit-updater.key`, **перенести в секреты репо**
+  `UPDATER_PRIVATE_KEY(_PASSWORD)` перед тегом; потеря ключа = смерть обновлений).
+  Фронт: `updates.ts` — тихая проверка при старте по `check_updates_on_start`
+  (ошибки только в console.warn), интерактивная — «Справка → Проверить обновления…»,
+  установка через `downloadAndInstall()` + `relaunch()`; guard `isTauri()`
+  (в тестах/браузере не дёргается). Capability: `updater:default`,
+  `process:allow-restart`, `opener:default`.
+- **Настройки — схема v4:** поля `check_updates_on_start: bool` (default true) и
+  `crash_reports: bool` (default false); старые файлы v2/v3 читаются (serde default).
+  Секция «Обновления и диагностика» в SettingsDialog.
+- **Crash-лог (P2):** `lib.rs::install_crash_hook()` при `crash_reports` —
+  `std::panic::set_hook` пишет `crash-<unix-ts>.log` (сообщение +
+  `Backtrace::force_capture`) в app log dir; работает и с `panic = "abort"`.
+- **Бандлы (P0):** версия поднята до **0.99.0** (workspace Cargo.toml,
+  tauri.conf.json, package.json). `tauri.conf.json`: publisher/homepage/licenseFile/
+  category/short+longDescription; NSIS `installMode: both`, языки English+Russian
+  с селектором. Новый `.github/workflows/release.yml` (пуш тега `v*`): матрица
+  windows-latest/ubuntu-22.04/macos-latest, sidecar перед сборкой, linux-зависимости
+  (webkit2gtk + libfuse2 для AppImage), `tauri-apps/tauri-action@v0` — черновик
+  релиза с заметками и артефактами; подпись updater из секретов (без них — бандлы
+  без подписи).
+- **About-диалог (P1):** новая команда `app_about` (`commands/app.rs`: name/version
+  из `package_info`, log/config dir, `unrpyc_available`); фронт — `AboutDialog`
+  (Справка → О программе; прежний confirm-заглушка из MenuBar убран), репозиторий
+  открывается через plugin-opener. +2 интеграционных теста (app_about, schema v4).
+  Итого rpy-app: 36 lib + 31 интеграционный.
+- **Документация (P1):** README переписан (установка/использование/хоткеи),
+  новый CONTRIBUTING.md (процесс, проверки, релиз/секреты updater).
+  Скриншоты — вместе с GUI-прогоном.
+
+**Решения сессии:**
+- **e2e исключён из Фазы 5** (ответ пользователя: «не нужно вообще»). Playwright
+  нативно не управляет Tauri-окном; WebDriver-мост (tauri-driver) — не Playwright
+  и хрупок; mock-бэкенд не проверяет парсер. Покрытие: vitest 76 + интеграционные
+  тесты Rust 31 + roundtrip на реальном моде. Зафиксировано в TODO/PLAN/ARCH.
+- **Тег v0.99.0 — не сейчас:** только коммит Фазы 5; тег/публикация — после
+  визуального GUI-прогона (заметка в TODO Фазы 5).
+
+**Осталось до релиза 0.99:**
+1. Визуальный прогон GUI (накопился за Фазы 2–5): i18n ru/en, темы, TopBar/диалоги,
+   ProjectPanel, batch; регрессия на 2–3 реальных проектах Ren'Py.
+2. Перенести приватный ключ updater в секреты GitHub (`UPDATER_PRIVATE_KEY`,
+   `UPDATER_PRIVATE_KEY_PASSWORD`); ключ без пароля — можно перегенерировать с паролем.
+3. Прогон CI (release.yml ни разу не запускался; возможны правки под Linux/macOS).
+4. Тег `v0.99.0` → черновик релиза → публикация.
+5. Мелочи из прежних фаз: бенчмарк/proptest (P2), образцы RPA-3.2/3.3.
+
+**Верификация сессии:** `cargo test --workspace` зелёный (rpy-app 36 lib + 31 инт.,
+rpy-ai 67, rpy-core, rpy-rpa), `cargo fmt --check`, `cargo clippy -- -D warnings`;
+фронт — typecheck/eslint/prettier/vite build/vitest 76 — зелёные.

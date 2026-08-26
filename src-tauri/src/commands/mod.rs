@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod app;
 pub mod doc;
 pub mod project;
 pub mod session;

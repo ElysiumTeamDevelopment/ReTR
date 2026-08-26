@@ -103,8 +103,12 @@ rpyedit/
    ├─ package.json, vite.config.ts, tsconfig.json
    ├─ index.html
    └─ src/
-      ├─ main.tsx, App.tsx
-      ├─ api/                 # ipc.ts, types.ts (зеркало IPC-типов Rust), events.ts
+       ├─ main.tsx, App.tsx
+       ├─ actions.ts            # сценарии уровня приложения (меню/хоткеи)
+       ├─ i18n/                 # i18next: index.ts, ru.json, en.json
+       ├─ theme.ts              # dark/light/system (CSS variables, data-theme)
+       ├─ updates.ts            # Tauri updater: проверка/установка обновлений
+       ├─ api/                 # ipc.ts, types.ts (зеркало IPC-типов Rust), events.ts
       ├─ store/               # session.ts, settings.ts, ui.ts, jobs.ts (zustand)
       ├─ components/
       │  ├─ shell/            # AppShell, ActivityBar, StatusBar, MenuBar
@@ -391,6 +395,7 @@ Batch AI-перевод через LLM (новые команды `translate_ai_
 | `apikey_set` | `provider, key` | `{}` — только в keyring |
 | `apikey_status` | `provider` | `{ present: bool, masked_tail?: "...abcd" }` |
 | `apikey_delete` | `provider` | `{}` |
+| `app_about` | — | `{ name, version, log_dir?, config_dir?, unrpyc_available }` (About-диалог, Фаза 5) |
 
 ### 5.6. События (Rust → фронт)
 
@@ -452,11 +457,11 @@ DocId монотонно растёт; закрытие вкладки удал�
 
 ## 7. Настройки
 
-### 7.1. Схема (`Settings`, serde, версия `schema_version: 3`)
+### 7.1. Схема (`Settings`, serde, версия `schema_version: 4`)
 
 ```jsonc
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "mode_selection_method": "auto",        // "auto" | "manual" | null (спросить при первом запуске)
   "default_source_language": "en",
   "default_target_language": "ru",
@@ -472,6 +477,8 @@ DocId монотонно растёт; закрытие вкладки удал�
   "allow_empty_strings": true,
   "theme": "system",                      // system | dark | light
   "ui_language": "system",                // system | ru | en
+  "check_updates_on_start": true,         // Tauri updater (Фаза 5)
+  "crash_reports": false,                 // opt-in локальный crash-лог при панике (без сети)
   "window": { "w": 1200, "h": 800, "maximized": false }
 }
 ```
@@ -508,7 +515,7 @@ DocId монотонно растёт; закрытие вкладки удал�
 - **rpy-ai**: unit-тесты sanitize/prompt/классификации ошибок; сетевые вызовы —
   только mock (`wiremock` опционально).
 - **src-tauri**: интеграционные тесты команд через Tauri mock-рантайм (doc_open/edit/save).
-- **Frontend**: vitest для store/api-слоя; Playwright e2e (Фаза 5).
+- **Frontend**: vitest для store/api-слоя и компонентов (e2e исключён решением сессии).
 
 ### 8.3. Качество
 - `cargo fmt --check`, `cargo clippy -- -D warnings` (CI).

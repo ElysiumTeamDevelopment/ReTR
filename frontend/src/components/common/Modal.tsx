@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 
 export interface ModalProps {
   title: string;
@@ -9,6 +10,7 @@ export interface ModalProps {
 }
 
 export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
+  const { t } = useTranslation();
   useEffect(() => {
     if (!onClose) return;
     function onKey(e: KeyboardEvent): void {
@@ -34,7 +36,7 @@ export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
         <div className="modal-title">
           <span>{title}</span>
           {onClose && (
-            <button className="modal-close" onClick={onClose} aria-label="Close">
+            <button className="modal-close" onClick={onClose} aria-label={t("common.close")}>
               ×
             </button>
           )}

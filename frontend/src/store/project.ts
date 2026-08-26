@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
 import type { JobFinishedPayload, JobProgressPayload, PrepReport, TreeEntry } from "../api/types";
+import i18n from "../i18n";
 import { useSessionStore } from "./session";
 import { useSettingsStore } from "./settings";
 import { useUiStore } from "./ui";
@@ -64,11 +65,11 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
       const res = await api.projectOpen(path, false);
       if (!res.has_game_dir) {
         const choice = await ui.confirm({
-          title: "No 'game' folder",
-          message: `Folder "${res.tree_root}" does not contain a 'game' subfolder. Open it anyway?`,
+          title: i18n.t("project.noGameTitle"),
+          message: i18n.t("project.noGameMessage", { folder: res.tree_root }),
           buttons: [
-            { id: "open", label: "Open anyway", variant: "primary" },
-            { id: "cancel", label: "Cancel" },
+            { id: "open", label: i18n.t("project.openAnyway"), variant: "primary" },
+            { id: "cancel", label: i18n.t("common.cancel") },
           ],
         });
         if (choice !== "open") return;

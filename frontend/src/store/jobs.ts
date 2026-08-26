@@ -8,6 +8,7 @@ import type {
   JobItemUpdatedPayload,
   JobProgressPayload,
 } from "../api/types";
+import i18n from "../i18n";
 import { useAiStore } from "./ai";
 import { useSessionStore } from "./session";
 import { useUiStore } from "./ui";
@@ -53,21 +54,25 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
     const itemIds = session.selectedIds;
     if (docId === null || itemIds.length === 0) return;
     if (ai.netOnline === false) {
-      ui.pushToast("error", "Batch translation unavailable: no internet connection.");
+      ui.pushToast("error", i18n.t("dialogs.batch.unavailable"));
       return;
     }
     const target = ai.targetLang;
     if (!target) {
-      ui.pushToast("error", "Target language is not specified.");
+      ui.pushToast("error", i18n.t("dialogs.batch.targetNotSpecified"));
       return;
     }
     if (get().batchRunning) return;
     const choice = await ui.confirm({
-      title: "Batch Google Translate",
-      message: `Translate ${itemIds.length} selected line(s) ${ai.sourceLang || "auto"} → ${target}?`,
+      title: i18n.t("dialogs.batch.confirmTitle"),
+      message: i18n.t("dialogs.batch.confirmMessage", {
+        count: itemIds.length,
+        source: ai.sourceLang || i18n.t("common.auto").toLowerCase(),
+        target,
+      }),
       buttons: [
-        { id: "start", label: "Translate", variant: "primary" },
-        { id: "cancel", label: "Cancel" },
+        { id: "start", label: i18n.t("dialogs.translate.translate"), variant: "primary" },
+        { id: "cancel", label: i18n.t("common.cancel") },
       ],
     });
     if (choice !== "start") return;

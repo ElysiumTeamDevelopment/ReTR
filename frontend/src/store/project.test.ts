@@ -88,6 +88,8 @@ describe("project store", () => {
         allow_empty_strings: true,
         theme: "system",
         ui_language: "system",
+        check_updates_on_start: false,
+        crash_reports: false,
         window: { w: 1200, h: 800, maximized: false },
       },
       loading: false,

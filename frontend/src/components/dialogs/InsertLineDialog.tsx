@@ -1,10 +1,12 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Modal } from "../common/Modal";
 import { useSessionStore } from "../../store/session";
 import { useUiStore } from "../../store/ui";
 
 /** Вставка строки (direct-режим); валидация — на бэкенде (rpy-core parse_single_line). */
 export function InsertLineDialog() {
+  const { t } = useTranslation();
   const open = useUiStore((s) => s.insertLineOpen);
   const setOpen = useUiStore((s) => s.setInsertLineOpen);
   const selectedIds = useSessionStore((s) => s.selectedIds);
@@ -15,7 +17,8 @@ export function InsertLineDialog() {
   if (!open) return null;
 
   const afterId = selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null;
-  const position = afterId !== null ? "after the selected line" : "at the top of the document";
+  const position =
+    afterId !== null ? t("dialogs.insertLine.afterSelected") : t("dialogs.insertLine.atTop");
 
   async function submit(): Promise<void> {
     if (raw.trim().length === 0) return;
@@ -25,13 +28,13 @@ export function InsertLineDialog() {
       setError(null);
       setOpen(false);
     } else {
-      setError("Line was rejected (see toast for details).");
+      setError(t("dialogs.insertLine.rejected"));
     }
   }
 
   return (
     <Modal
-      title="Insert line (direct mode)"
+      title={t("dialogs.insertLine.title")}
       onClose={() => setOpen(false)}
       footer={
         <>
@@ -40,15 +43,15 @@ export function InsertLineDialog() {
             disabled={raw.trim().length === 0}
             onClick={() => void submit()}
           >
-            Insert
+            {t("dialogs.insertLine.insert")}
           </button>
           <button className="btn" onClick={() => setOpen(false)}>
-            Cancel
+            {t("common.cancel")}
           </button>
         </>
       }
     >
-      <p className="dialog-message">New line will be inserted {position}.</p>
+      <p className="dialog-message">{t("dialogs.insertLine.positionNote", { position })}</p>
       <textarea
         className="insert-input"
         value={raw}
@@ -63,7 +66,7 @@ export function InsertLineDialog() {
       />
       {error && <p className="dialog-error">{error}</p>}
       <div className="insert-examples">
-        <span>Examples:</span>
+        <span>{t("dialogs.insertLine.examples")}</span>
         <code>e "Dialogue text"</code>
         <code>"Narration text"</code>
         <code>$ var = "value"</code>

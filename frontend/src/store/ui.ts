@@ -53,6 +53,7 @@ interface UiState {
   aiEditItemId: number | null;
   translateItemId: number | null;
   apiKeyOpen: boolean;
+  aboutOpen: boolean;
 
   setLeftPanel: (panel: LeftPanel) => void;
   pushToast: (kind: Toast["kind"], text: string) => void;
@@ -69,6 +70,7 @@ interface UiState {
   setAiEditItem: (itemId: number | null) => void;
   setTranslateItem: (itemId: number | null) => void;
   setApiKeyOpen: (open: boolean) => void;
+  setAboutOpen: (open: boolean) => void;
 }
 
 let toastSeq = 0;
@@ -94,6 +96,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   aiEditItemId: null,
   translateItemId: null,
   apiKeyOpen: false,
+  aboutOpen: false,
 
   setLeftPanel: (panel) => set({ leftPanel: panel }),
 
@@ -129,4 +132,5 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setAiEditItem: (itemId) => set({ aiEditItemId: itemId }),
   setTranslateItem: (itemId) => set({ translateItemId: itemId }),
   setApiKeyOpen: (open) => set({ apiKeyOpen: open }),
+  setAboutOpen: (open) => set({ aboutOpen: open }),
 }));

@@ -1,4 +1,14 @@
 :root {
+  font-family:
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+}
+
+/* Тёмная тема — по умолчанию (палитра в стиле legacy dark, Фаза 5). */
+:root,
+[data-theme="dark"] {
   --bg: #17181d;
   --bg-panel: #1f2027;
   --bg-raised: #262833;
@@ -14,11 +24,25 @@
   --modified: #5aa7e0;
   --found: rgba(224, 185, 63, 0.22);
   --border: #2c2d36;
-  font-family:
-    "Segoe UI",
-    system-ui,
-    -apple-system,
-    sans-serif;
+}
+
+/* Светлая тема (переопределяет только переменные). */
+[data-theme="light"] {
+  --bg: #f4f5f7;
+  --bg-panel: #ffffff;
+  --bg-raised: #eceef2;
+  --bg-hover: #e2e5ea;
+  --bg-active: #d6dae2;
+  --fg: #1d1e24;
+  --fg-muted: #5c5f6a;
+  --accent: #2f5ec7;
+  --accent-soft: rgba(47, 94, 199, 0.18);
+  --danger: #b3261e;
+  --warning: #a3702a;
+  --marker: #a8811c;
+  --modified: #2f7ec2;
+  --found: rgba(168, 129, 28, 0.22);
+  --border: #d0d3da;
 }
 
 * {
@@ -845,4 +869,25 @@ code {
   color: var(--fg-muted);
   max-height: 160px;
   overflow-y: auto;
+}
+
+/* ── About-диалог ──────────────────────────────────────────────────── */
+
+.about-dialog p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.about-dialog .about-name {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.about-dialog a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.about-dialog a:hover {
+  text-decoration: underline;
 }

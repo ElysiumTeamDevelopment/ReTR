@@ -1,7 +1,9 @@
+import { useTranslation } from "react-i18next";
 import { requestCloseTab } from "../../actions";
 import { useSessionStore } from "../../store/session";
 
 export function TabBar() {
+  const { t } = useTranslation();
   const tabs = useSessionStore((s) => s.tabs);
   const activeDocId = useSessionStore((s) => s.activeDocId);
   const setActive = useSessionStore((s) => s.setActive);
@@ -25,7 +27,7 @@ export function TabBar() {
           </span>
           <button
             className="tab-close"
-            aria-label={`Close ${tab.title}`}
+            aria-label={t("tabs.closeAria", { title: tab.title })}
             onClick={(e) => {
               e.stopPropagation();
               void requestCloseTab(tab.doc_id);

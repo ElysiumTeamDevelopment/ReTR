@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    name: Bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            sidecar: pwsh -File sidecar/build/build.ps1
+          - os: ubuntu-22.04
+            sidecar: bash sidecar/build/build.sh
+          - os: macos-latest
+            sidecar: bash sidecar/build/build.sh
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf \
+            libfuse2
+
+      - name: Build sidecar unrpyc
+        run: ${{ matrix.sidecar }}
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # Для updater-бандлов нужны секреты UPDATER_PRIVATE_KEY(/_PASSWORD);
+      # без них собираются обычные установщики (без подписи обновлений).
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: rpyEdit v__VERSION__
+          releaseBody: |
+            Первый публичный релиз rpyEdit 0.99.
+
+            - Редактор .rpy: lossless-парсер (roundtrip байт-в-байт), режимы direct/translate,
+              inline-правка, поиск/замена (literal + regex), undo/redo, вставка/удаление строк,
+              маркеры `# rpyedit-breakpoint`.
+            - Проекты: нативная распаковка .rpa (RPA-2.0/3.x), декомпиляция .rpyc (sidecar unrpyc),
+              дерево проекта, отчёт подготовки.
+            - ИИ/машинный перевод: AI refine (Google Gemini / OpenAI-совместимые, режимы reasoning),
+              Google Translate (одиночный и пакетный), API-ключи в OS keychain.
+            - Интерфейс: русский и английский, тёмная/светлая/системная тема, автообновление.
+          releaseDraft: true
+          prerelease: false
+          args: ""

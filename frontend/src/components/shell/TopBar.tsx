@@ -1,20 +1,31 @@
+import { useTranslation } from "react-i18next";
 import type { ProviderId, ReasoningMode } from "../../api/types";
-import { PROVIDERS, REASONING_MODES, useAiStore } from "../../store/ai";
+import {
+  langLabel,
+  PROVIDERS,
+  REASONING_MODES,
+  providerLabel,
+  reasoningLabel,
+  useAiStore,
+} from "../../store/ai";
 
 /** Панель глобальных настроек перевода/ИИ (паритет legacy «Global Settings»). */
 export function TopBar() {
+  const { t, i18n } = useTranslation();
   const ai = useAiStore();
-  const languages = [...ai.languages].sort((a, b) => a.name_en.localeCompare(b.name_en));
+  const languages = [...ai.languages].sort((a, b) =>
+    langLabel(a, i18n.language).localeCompare(langLabel(b, i18n.language)),
+  );
 
   const modelOptions =
     ai.models.includes(ai.model) || ai.model === "" ? ai.models : [ai.model, ...ai.models];
   return (
     <div className="top-bar">
       <label className="top-bar-field">
-        <span>Target:</span>
+        <span>{t("topbar.target")}</span>
         <select
           value={ai.targetLang}
-          title="Target translation language. Used for Google Translate and as a hint for AI."
+          title={t("topbar.targetTooltip")}
           onChange={(e) => void ai.setTargetLang(e.target.value)}
         >
           {!languages.some((l) => l.code === ai.targetLang) && ai.targetLang !== "" && (
@@ -22,54 +33,56 @@ export function TopBar() {
           )}
           {languages.map((l) => (
             <option key={l.code} value={l.code}>
-              {l.name_en}
+              {langLabel(l, i18n.language)}
             </option>
           ))}
         </select>
       </label>
       <label className="top-bar-field">
-        <span>Source:</span>
+        <span>{t("topbar.source")}</span>
         <select
           value={ai.sourceLang}
-          title="Original source language. Used for Google Translate and as a hint for AI."
+          title={t("topbar.sourceTooltip")}
           onChange={(e) => void ai.setSourceLang(e.target.value)}
         >
-          <option value="auto">Auto</option>
+          <option value="auto">{t("common.auto")}</option>
           {!languages.some((l) => l.code === ai.sourceLang) &&
             ai.sourceLang !== "" &&
             ai.sourceLang !== "auto" && <option value={ai.sourceLang}>{ai.sourceLang}</option>}
           {languages.map((l) => (
             <option key={l.code} value={l.code}>
-              {l.name_en}
+              {langLabel(l, i18n.language)}
             </option>
           ))}
         </select>
       </label>
       <span className="top-bar-spacer" />
       <label className="top-bar-field">
-        <span>Provider:</span>
+        <span>{t("topbar.provider")}</span>
         <select
           value={ai.provider}
           onChange={(e) => void ai.setProvider(e.target.value as ProviderId)}
         >
           {PROVIDERS.map((p) => (
             <option key={p.id} value={p.id}>
-              {p.label}
-              {!ai.isConfigured(p.id) ? " (not configured)" : ""}
+              {providerLabel(p.id)}
+              {!ai.isConfigured(p.id) ? ` ${t("topbar.notConfigured")}` : ""}
             </option>
           ))}
         </select>
       </label>
       <label className="top-bar-field">
-        <span>Model:</span>
+        <span>{t("topbar.model")}</span>
         <select
           value={ai.model}
           disabled={ai.modelsLoading}
-          title="Model list loads after the provider is configured (cached 5 min)."
+          title={t("topbar.modelTooltip")}
           onChange={(e) => void ai.setModel(e.target.value)}
         >
-          {ai.modelsLoading && <option value={ai.model}>Loading models…</option>}
-          {!ai.modelsLoading && ai.model === "" && <option value="">(default)</option>}
+          {ai.modelsLoading && <option value={ai.model}>{t("topbar.loadingModels")}</option>}
+          {!ai.modelsLoading && ai.model === "" && (
+            <option value="">{t("topbar.defaultModel")}</option>
+          )}
           {!ai.modelsLoading &&
             modelOptions.map((m) => (
               <option key={m} value={m}>
@@ -79,15 +92,15 @@ export function TopBar() {
         </select>
       </label>
       <label className="top-bar-field">
-        <span>Reasoning:</span>
+        <span>{t("topbar.reasoning")}</span>
         <select
           value={ai.reasoning}
-          title="Reasoning (chain-of-thought) effort for AI providers that support it. Off speeds up models that otherwise think for a long time."
+          title={t("topbar.reasoningTooltip")}
           onChange={(e) => void ai.setReasoning(e.target.value as ReasoningMode)}
         >
           {REASONING_MODES.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.label}
+              {reasoningLabel(m.id)}
             </option>
           ))}
         </select>
@@ -95,7 +108,7 @@ export function TopBar() {
       <button
         className="btn"
         disabled={ai.modelsLoading}
-        title="Reload model list"
+        title={t("topbar.reloadModels")}
         onClick={() => void ai.loadModels()}
       >
         ↻

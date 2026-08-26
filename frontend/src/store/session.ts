@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
 import type { DocMeta, Item, Mode, TabInfo } from "../api/types";
+import i18n from "../i18n";
 import { useUiStore } from "./ui";
 
 const PAGE_SIZE = 5000;
@@ -384,7 +385,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
         set({ selectedIds: [res.item_id] });
         useUiStore.getState().requestFocus(res.item_id);
       } else {
-        useUiStore.getState().pushToast("info", "No markers in this document");
+        useUiStore.getState().pushToast("info", i18n.t("toasts.noMarkers"));
       }
     } catch (e) {
       reportError(e);
@@ -405,7 +406,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
         ui.requestFocus(res.item_id);
       } else {
         ui.setSearch({ found_item_id: null });
-        ui.pushToast("info", "No matches found");
+        ui.pushToast("info", i18n.t("toasts.noMatches"));
       }
     } catch (e) {
       reportError(e);
@@ -451,7 +452,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     if (activeDocId === null || query.length === 0) return;
     try {
       const res = await api.docReplaceAll(activeDocId, query, replacement, regex, case_sensitive);
-      ui.pushToast("info", `Replaced ${res.total} occurrence(s)`);
+      ui.pushToast("info", i18n.t("toasts.replaced", { count: res.total }));
       if (res.total > 0) {
         await get().refetchDoc(activeDocId);
       }
@@ -577,7 +578,9 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
       const results = await api.docSaveAll();
       const failed = results.filter((r) => !r.ok);
       for (const f of failed) {
-        useUiStore.getState().pushToast("error", f.error ?? `Failed to save doc ${f.doc_id}`);
+        useUiStore
+          .getState()
+          .pushToast("error", f.error ?? i18n.t("toasts.failedToSave", { id: f.doc_id }));
       }
       const { activeDocId } = get();
       if (activeDocId !== null) {

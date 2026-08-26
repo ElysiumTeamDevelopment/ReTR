@@ -59,6 +59,7 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,
+            commands::app::app_about,
         ])
         .build(mock_context(noop_assets()))
         .expect("failed to build mock app");
@@ -632,8 +633,10 @@ fn settings_get_set_persist() {
     let (_app, webview) = build_app(Some(cfg.clone()));
 
     let got: Value = invoke_ok(&webview, "settings_get", Value::Null);
-    assert_eq!(got["settings"]["schema_version"], 3);
+    assert_eq!(got["settings"]["schema_version"], 4);
     assert_eq!(got["settings"]["default_reasoning"], "auto");
+    assert_eq!(got["settings"]["check_updates_on_start"], true);
+    assert_eq!(got["settings"]["crash_reports"], false);
 
     let set: Value = invoke_ok(
         &webview,
@@ -647,6 +650,15 @@ fn settings_get_set_persist() {
         serde_json::from_str(&std::fs::read_to_string(cfg.join("settings.json")).unwrap()).unwrap();
     assert_eq!(on_disk["context_lines"], 9);
     std::fs::remove_dir_all(&cfg).ok();
+}
+
+#[test]
+fn app_about_returns_version_and_tools() {
+    let (_app, webview) = build_app(None);
+    let got: Value = invoke_ok(&webview, "app_about", Value::Null);
+    assert!(got["name"].as_str().is_some_and(|n| !n.is_empty()));
+    assert!(got["version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(got["unrpyc_available"].is_boolean());
 }
 
 /// Реальные .rpy из `test-rpy/` (direct + tl): открытие, детект режима,

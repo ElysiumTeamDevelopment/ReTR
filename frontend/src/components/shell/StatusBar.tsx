@@ -1,14 +1,19 @@
+import { useTranslation } from "react-i18next";
 import { providerLabel, useAiStore } from "../../store/ai";
+import { useProjectStore } from "../../store/project";
 import { activeDoc, useSessionStore } from "../../store/session";
+import { kindLabel } from "../table/ItemsTable";
 
 function basename(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
 export function StatusBar() {
+  const { t } = useTranslation();
   const doc = useSessionStore(activeDoc);
   const selectedIds = useSessionStore((s) => s.selectedIds);
   const busy = useSessionStore((s) => s.busy);
+  const projectRoot = useProjectStore((s) => s.root);
   const netOnline = useAiStore((s) => s.netOnline);
   const provider = useAiStore((s) => s.provider);
   const isConfigured = useAiStore((s) => s.isConfigured);
@@ -20,35 +25,52 @@ export function StatusBar() {
       : undefined;
 
   const flags: string[] = [];
-  if (selected?.has_marker) flags.push("MARKER");
-  if (selected?.modified) flags.push("MODIFIED");
+  if (selected?.has_marker) flags.push(t("statusbar.marker"));
+  if (selected?.modified) flags.push(t("statusbar.modified"));
 
   return (
     <footer className="status-bar">
-      <span className="status-seg" title="Project (Phase 3)">
-        Project: —
+      <span className="status-seg" title={projectRoot ?? t("statusbar.projectTooltip")}>
+        {t("statusbar.project")}: {projectRoot ? basename(projectRoot) : "—"}
       </span>
       <span className="status-seg" title={meta?.output_path ?? undefined}>
-        File: {meta ? `${basename(meta.output_path)}${meta.modified ? " *" : ""}` : "—"}
+        {t("statusbar.file")}:{" "}
+        {meta ? `${basename(meta.output_path)}${meta.modified ? " *" : ""}` : "—"}
       </span>
-      <span className="status-seg">Mode: {meta?.mode ?? "—"}</span>
-      <span className="status-seg">Items: {meta?.item_count ?? 0}</span>
-      <span className="status-seg">Selected: {selectedIds.length}</span>
-      <span className="status-seg">Line: {selected ? selected.line_idx + 1 : "—"}</span>
-      <span className="status-seg">Char: {selected?.char_tag ?? "—"}</span>
-      <span className="status-seg">Type: {selected?.kind ?? "—"}</span>
+      <span className="status-seg">
+        {t("statusbar.mode")}: {meta?.mode ?? "—"}
+      </span>
+      <span className="status-seg">
+        {t("statusbar.items")}: {meta?.item_count ?? 0}
+      </span>
+      <span className="status-seg">
+        {t("statusbar.selected")}: {selectedIds.length}
+      </span>
+      <span className="status-seg">
+        {t("statusbar.line")}: {selected ? selected.line_idx + 1 : "—"}
+      </span>
+      <span className="status-seg">
+        {t("statusbar.char")}: {selected?.char_tag ?? "—"}
+      </span>
+      <span className="status-seg">
+        {t("statusbar.type")}: {selected ? kindLabel(selected.kind, t) : "—"}
+      </span>
       {flags.length > 0 && <span className="status-seg status-flag">[{flags.join("|")}]</span>}
       <span className="status-spacer" />
-      {busy && <span className="status-seg">Working…</span>}
-      <span className="status-seg" title="AI provider (Phase 4)">
-        AI: {providerLabel(provider)}
-        {isConfigured() ? "" : " (not configured)"}
+      {busy && <span className="status-seg">{t("statusbar.working")}</span>}
+      <span className="status-seg" title={t("statusbar.aiTooltip")}>
+        {t("statusbar.ai")}: {providerLabel(provider)}
+        {isConfigured() ? "" : ` ${t("statusbar.notConfigured")}`}
       </span>
       <span
         className={`status-seg ${netOnline === false ? "status-flag" : ""}`}
-        title="Network status (TTL 30 s)"
+        title={t("statusbar.netTooltip")}
       >
-        {netOnline === false ? "Offline" : netOnline === true ? "Online" : "Net: …"}
+        {netOnline === false
+          ? t("statusbar.offline")
+          : netOnline === true
+            ? t("statusbar.online")
+            : `${t("statusbar.net")}: …`}
       </span>
     </footer>
   );

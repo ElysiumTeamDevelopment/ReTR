@@ -2,6 +2,7 @@
 
 import { api } from "./api/ipc";
 import { pickProjectFolder, pickRpyFiles, pickSavePath } from "./api/dialogs";
+import i18n from "./i18n";
 import { useProjectStore } from "./store/project";
 import { useSessionStore } from "./store/session";
 import { useUiStore } from "./store/ui";
@@ -49,12 +50,12 @@ export async function requestCloseTab(docId: number): Promise<void> {
     return;
   }
   const choice = await useUiStore.getState().confirm({
-    title: "Unsaved changes",
-    message: `"${tab.title}" has unsaved changes. Save before closing?`,
+    title: i18n.t("dialogs.unsaved.title"),
+    message: i18n.t("dialogs.unsaved.message", { title: tab.title }),
     buttons: [
-      { id: "save", label: "Save", variant: "primary" },
-      { id: "discard", label: "Discard", variant: "danger" },
-      { id: "cancel", label: "Cancel" },
+      { id: "save", label: i18n.t("dialogs.unsaved.save"), variant: "primary" },
+      { id: "discard", label: i18n.t("dialogs.unsaved.discard"), variant: "danger" },
+      { id: "cancel", label: i18n.t("common.cancel") },
     ],
   });
   if (choice === "save" || choice === "discard") {

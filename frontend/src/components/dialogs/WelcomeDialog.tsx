@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { ModeMethod } from "../../api/types";
 import { Modal } from "../common/Modal";
 import { useSettingsStore } from "../../store/settings";
@@ -6,6 +7,7 @@ import { useUiStore } from "../../store/ui";
 
 /** Первый запуск: выбор способа выбора режима (как legacy). */
 export function WelcomeDialog() {
+  const { t } = useTranslation();
   const open = useUiStore((s) => s.welcomeOpen);
   const setOpen = useUiStore((s) => s.setWelcomeOpen);
   const setPatch = useSettingsStore((s) => s.setPatch);
@@ -20,14 +22,14 @@ export function WelcomeDialog() {
 
   return (
     <Modal
-      title="Welcome to rpyEdit"
+      title={t("dialogs.welcome.title")}
       footer={
         <button className="btn btn-primary" onClick={() => void choose()}>
-          Continue
+          {t("dialogs.welcome.continue")}
         </button>
       }
     >
-      <p className="dialog-message">How should the edit mode be chosen when opening a file?</p>
+      <p className="dialog-message">{t("dialogs.welcome.question")}</p>
       <div className="field-col">
         <label className="check">
           <input
@@ -36,7 +38,7 @@ export function WelcomeDialog() {
             checked={method === "auto"}
             onChange={() => setMethod("auto")}
           />
-          Automatic — detect mode from file contents
+          {t("dialogs.welcome.auto")}
         </label>
         <label className="check">
           <input
@@ -45,10 +47,10 @@ export function WelcomeDialog() {
             checked={method === "manual"}
             onChange={() => setMethod("manual")}
           />
-          Manual — ask every time a file is opened
+          {t("dialogs.welcome.manual")}
         </label>
       </div>
-      <p className="panel-hint">You can change this later in Settings.</p>
+      <p className="panel-hint">{t("dialogs.welcome.hint")}</p>
     </Modal>
   );
 }

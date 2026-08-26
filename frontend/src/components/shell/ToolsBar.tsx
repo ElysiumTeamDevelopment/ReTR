@@ -1,9 +1,11 @@
-import { useAiStore } from "../../store/ai";
+import { useTranslation } from "react-i18next";
+import { providerLabel, useAiStore } from "../../store/ai";
 import { useJobsStore } from "../../store/jobs";
 import { activeDoc, useSessionStore } from "../../store/session";
 import { useUiStore } from "../../store/ui";
 
 export function ToolsBar() {
+  const { t } = useTranslation();
   const doc = useSessionStore(activeDoc);
   const selectedIds = useSessionStore((s) => s.selectedIds);
   const session = useSessionStore();
@@ -30,26 +32,26 @@ export function ToolsBar() {
   const batchReady = hasDoc && hasSelection && !offline && targetLang !== "" && !batchRunning;
 
   const aiHint = !isConfigured()
-    ? `${provider} is not configured. Add an API key in Settings → API Keys.`
+    ? t("toolbar.providerNotConfigured", { provider: providerLabel(provider) })
     : offline
-      ? "No internet connection."
+      ? t("toolbar.noInternet")
       : !hasSelection
-        ? "Select a line first."
-        : "Open dialog to edit selected line with AI.";
+        ? t("toolbar.selectLine")
+        : t("toolbar.aiHintOk");
   const gtHint = offline
-    ? "No internet connection."
+    ? t("toolbar.noInternet")
     : targetLang === ""
-      ? "Target language is not specified."
+      ? t("toolbar.targetNotSpecified")
       : !hasSelection
-        ? "Select a line first."
-        : "Open dialog to translate selected line with Google Translate.";
+        ? t("toolbar.selectLine")
+        : t("toolbar.gtHintOk");
   const batchHint = offline
-    ? "No internet connection."
+    ? t("toolbar.noInternet")
     : targetLang === ""
-      ? "Target language is not specified."
+      ? t("toolbar.targetNotSpecified")
       : !hasSelection
-        ? "Select lines first."
-        : "Translate selected lines using Google Translate.";
+        ? t("toolbar.selectLines")
+        : t("toolbar.batchHintOk");
 
   return (
     <div className="tools-bar">
@@ -59,7 +61,7 @@ export function ToolsBar() {
         title={aiHint}
         onClick={() => setAiEditItem(lastSelected)}
       >
-        AI
+        {t("toolbar.ai")}
       </button>
       <button
         className="btn"
@@ -67,7 +69,7 @@ export function ToolsBar() {
         title={gtHint}
         onClick={() => setTranslateItem(lastSelected)}
       >
-        GTranslate
+        {t("toolbar.gtranslate")}
       </button>
       <button
         className="btn"
@@ -75,7 +77,7 @@ export function ToolsBar() {
         title={batchHint}
         onClick={() => void startBatch()}
       >
-        Batch GTranslate
+        {t("toolbar.batch")}
       </button>
       <span className="tools-sep" />
       <button
@@ -83,10 +85,10 @@ export function ToolsBar() {
         disabled={!hasDoc || !hasSelection}
         onClick={() => void session.revertSelected()}
       >
-        Revert
+        {t("toolbar.revert")}
       </button>
       <button className="btn" disabled={!hasDoc} onClick={() => void session.revertAll()}>
-        Revert All
+        {t("toolbar.revertAll")}
       </button>
       <span className="tools-sep" />
       <button
@@ -94,26 +96,26 @@ export function ToolsBar() {
         disabled={!hasDoc || !hasSelection}
         onClick={() => void session.toggleMarkers(selectedIds)}
       >
-        Marker
+        {t("toolbar.marker")}
       </button>
       <button className="btn" disabled={!hasDoc} onClick={() => void session.nextMarker()}>
-        Next Marker
+        {t("toolbar.nextMarker")}
       </button>
       <button className="btn" disabled={!hasDoc} onClick={() => void session.clearMarkers()}>
-        Clear Markers
+        {t("toolbar.clearMarkers")}
       </button>
       {isDirect && (
         <>
           <span className="tools-sep" />
           <button className="btn" disabled={!hasDoc} onClick={() => setInsertLineOpen(true)}>
-            Add
+            {t("toolbar.add")}
           </button>
           <button
             className="btn btn-danger"
             disabled={!hasDoc || !hasSelection}
             onClick={() => void session.deleteLines(selectedIds)}
           >
-            Delete
+            {t("toolbar.delete")}
           </button>
         </>
       )}

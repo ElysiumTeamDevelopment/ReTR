@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { api, IpcError } from "../../api/ipc";
 import { providerLabel, useAiStore } from "../../store/ai";
 import { activeDoc, useSessionStore } from "../../store/session";
@@ -6,10 +7,8 @@ import { useUiStore } from "../../store/ui";
 import { varsChanged } from "../../vars";
 import { Modal } from "../common/Modal";
 
-const DEFAULT_INSTRUCTION =
-  "Improve the text for clarity, grammar, and naturalness, preserving the original meaning and style.";
-
 export function AiEditDialog() {
+  const { t } = useTranslation();
   const itemId = useUiStore((s) => s.aiEditItemId);
   const setAiEditItem = useUiStore((s) => s.setAiEditItem);
   const doc = useSessionStore(activeDoc);
@@ -53,7 +52,7 @@ export function AiEditDialog() {
       const res = await api.aiRefine(
         docId!,
         itemId!,
-        instruction.trim() || DEFAULT_INSTRUCTION,
+        instruction.trim() || t("dialogs.aiEdit.defaultInstruction"),
         ai.provider,
         ai.model,
         ai.reasoning,
@@ -75,11 +74,11 @@ export function AiEditDialog() {
     const compareWith = mode === "translate" && original ? original : item!.text;
     if (varsChanged(compareWith, text)) {
       const choice = await ui.confirm({
-        title: "Variable Change Detected",
-        message: "A change in '[…]' variables was detected! Continue applying?",
+        title: t("dialogs.aiEdit.varsTitle"),
+        message: t("dialogs.aiEdit.varsMessage"),
         buttons: [
-          { id: "yes", label: "Apply anyway", variant: "danger" },
-          { id: "no", label: "Cancel" },
+          { id: "yes", label: t("dialogs.aiEdit.applyAnyway"), variant: "danger" },
+          { id: "no", label: t("common.cancel") },
         ],
       });
       if (choice !== "yes") return;
@@ -92,7 +91,7 @@ export function AiEditDialog() {
 
   return (
     <Modal
-      title={`Edit with AI (${providerLabel(ai.provider)})`}
+      title={t("dialogs.aiEdit.title", { provider: providerLabel(ai.provider) })}
       onClose={close}
       wide
       footer={
@@ -102,53 +101,63 @@ export function AiEditDialog() {
             disabled={sending || applying || suggestion.trim().length === 0}
             onClick={() => void apply()}
           >
-            Apply Result
+            {t("dialogs.aiEdit.apply")}
           </button>
           <button className="btn" onClick={close}>
-            Cancel
+            {t("common.cancel")}
           </button>
         </>
       }
     >
       <p className="panel-hint">
-        Item {index + 1} / {doc.items.length} (mode: {mode}) · provider:{" "}
-        {providerLabel(ai.provider)}
-        {ai.model ? ` · model: ${ai.model}` : ""}
+        {t("dialogs.aiEdit.itemIndex", {
+          i: index + 1,
+          n: doc.items.length,
+          mode,
+          provider: providerLabel(ai.provider),
+        })}
+        {ai.model ? t("dialogs.aiEdit.modelSuffix", { model: ai.model }) : ""}
       </p>
       {mode === "translate" && (
         <label className="field">
-          <span>Original Text</span>
+          <span>{t("dialogs.aiEdit.original")}</span>
           <textarea readOnly value={original} rows={3} />
         </label>
       )}
       <label className="field">
-        <span>{mode === "translate" ? "Current Translation" : "Current Text"}</span>
+        <span>
+          {mode === "translate"
+            ? t("dialogs.aiEdit.currentTranslation")
+            : t("dialogs.aiEdit.currentText")}
+        </span>
         <textarea readOnly value={item.text} rows={3} />
       </label>
       <label className="field">
-        <span>Instruction</span>
+        <span>{t("dialogs.aiEdit.instruction")}</span>
         <textarea
           value={instruction}
           rows={2}
-          placeholder="E.g.: Make it more conversational, fix grammar, shorten. Leave empty for default improvement."
+          placeholder={t("dialogs.aiEdit.instructionPlaceholder")}
           onChange={(e) => setInstruction(e.target.value)}
         />
       </label>
       <button className="btn" disabled={sending} onClick={() => void send()}>
-        {sending ? "Sending…" : `Send Request to ${providerLabel(ai.provider)}`}
+        {sending
+          ? t("dialogs.aiEdit.sending")
+          : t("dialogs.aiEdit.send", { provider: providerLabel(ai.provider) })}
       </button>
       <label className="field">
-        <span>Suggestion</span>
+        <span>{t("dialogs.aiEdit.suggestion")}</span>
         <textarea
           value={suggestion}
           rows={4}
-          placeholder="The result will appear here…"
+          placeholder={t("dialogs.aiEdit.suggestionPlaceholder")}
           onChange={(e) => setSuggestion(e.target.value)}
         />
       </label>
       {warnings.length > 0 && (
         <div className="prep-details">
-          <h4>Warnings</h4>
+          <h4>{t("dialogs.aiEdit.warnings")}</h4>
           <ul>
             {warnings.map((w, i) => (
               <li key={i}>{w}</li>

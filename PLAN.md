@@ -92,7 +92,7 @@
 | Ошибки | `thiserror` в крейтах, единый `AppError` на границе IPC |
 | Тесты Rust | `cargo test`, фикстуры `.rpy`, опционально `proptest` |
 | Фронтенд | React 18, TypeScript (strict), Vite, zustand, TanStack Virtual, i18next, CSS variables |
-| Тесты фронта | vitest + @testing-library/react; Playwright e2e (Фаза 5) |
+| Тесты фронта | vitest + @testing-library/react (e2e исключён решением сессии) |
 | Sidecar | unrpyc (Python), упаковка PyInstaller, `externalBin` Tauri |
 | CI | GitHub Actions: fmt, clippy, test, eslint, tsc, vitest, сборка бандлов (win/linux/macos) |
 
@@ -142,10 +142,12 @@ GT batch с прогрессом и отменой; ошибки сети/авт
 нет блокировок UI.
 
 ### M5 — Релиз 0.99 (Фаза 5, ~4–5 дней)
-- i18n, темы, хоткеи-полировка, автообновление, документация, e2e, релиз.
+- i18n, темы, хоткеи-полировка, автообновление, документация, релиз.
+- e2e-тесты исключены решением сессии (Playwright не управляет Tauri-окном
+  нативно; сценарии покрыты vitest + интеграционными тестами Rust).
 
-Критерий: installable-бандлы Win/MSI (+ Linux deb/AppImage, macOS dmg), updater-канал,
-Playwright-сценарии зелёные, тег `v0.99.0`.
+Критерий: installable-бандлы Win/MSI (+ Linux deb/AppImage, macOS dmg),
+updater-канал, тег `v0.99.0`.
 
 ### M6 — «Глубокий» перевод (Фаза 6, линия 1.X)
 - Batch AI-перевод файла/проекта через LLM, глоссарии персонажей/терминов,
@@ -279,10 +281,10 @@ batch — только Google Translate. «Глубокий» перевод (ba
 2. Темы: dark/light/system на CSS variables; палитра близка к legacy dark.
 3. Tauri updater: канал, подпись, проверка при старте (опция в настройках).
 4. Бандлы: NSIS+MSI (Windows), deb/AppImage (Linux), dmg/app (macOS); иконки, метаданные.
-5. Playwright: сквозные сценарии (открытие, правка, сохранение, batch-заглушка).
-6. Документация: README (пользовательский), CONTRIBUTING, скриншоты.
-7. Ручное регрессионное тестирование на реальных проектах Ren'Py (2–3 игры).
-8. Тег `v0.99.0`, публикация первого релиза.
+5. Документация: README (пользовательский), CONTRIBUTING, скриншоты.
+6. Ручное регрессионное тестирование на реальных проектах Ren'Py (2–3 игры).
+7. Тег `v0.99.0`, публикация первого релиза.
+(e2e-сценарии исключены решением сессии — см. M5.)
 
 ### Фаза 6 — «Глубокий» перевод (линия 1.X)
 1. Batch AI-перевод файла/проекта через LLM-провайдера фазы 4: новые команды

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { api, IpcError } from "../../api/ipc";
 import type { ProviderId } from "../../api/types";
 import { PROVIDERS, providerLabel, useAiStore } from "../../store/ai";
@@ -9,6 +10,7 @@ import { Modal } from "../common/Modal";
 const KEY_PROVIDERS: ProviderId[] = ["gemini", "openai_compat"];
 
 export function ApiKeyDialog() {
+  const { t } = useTranslation();
   const open = useUiStore((s) => s.apiKeyOpen);
   const setOpen = useUiStore((s) => s.setApiKeyOpen);
   const ai = useAiStore();
@@ -68,7 +70,9 @@ export function ApiKeyDialog() {
     try {
       await api.apiKeySet(provider, trimmed);
       setKey("");
-      useUiStore.getState().pushToast("info", `${providerLabel(provider)}: API key saved`);
+      useUiStore
+        .getState()
+        .pushToast("info", t("dialogs.apiKey.saved", { provider: providerLabel(provider) }));
       await afterChange();
     } catch (e) {
       report(e);
@@ -80,18 +84,20 @@ export function ApiKeyDialog() {
   async function remove(): Promise<void> {
     const ui = useUiStore.getState();
     const choice = await ui.confirm({
-      title: "Delete API key?",
-      message: `Delete the saved API key for ${providerLabel(provider)}? AI functions of this provider will be unavailable.`,
+      title: t("dialogs.apiKey.deleteTitle"),
+      message: t("dialogs.apiKey.deleteMessage", { provider: providerLabel(provider) }),
       buttons: [
-        { id: "delete", label: "Delete", variant: "danger" },
-        { id: "cancel", label: "Cancel" },
+        { id: "delete", label: t("common.delete"), variant: "danger" },
+        { id: "cancel", label: t("common.cancel") },
       ],
     });
     if (choice !== "delete") return;
     setBusy(true);
     try {
       await api.apiKeyDelete(provider);
-      useUiStore.getState().pushToast("info", `${providerLabel(provider)}: API key deleted`);
+      useUiStore
+        .getState()
+        .pushToast("info", t("dialogs.apiKey.deleted", { provider: providerLabel(provider) }));
       await afterChange();
     } catch (e) {
       report(e);
@@ -102,7 +108,7 @@ export function ApiKeyDialog() {
 
   return (
     <Modal
-      title="API Keys"
+      title={t("dialogs.apiKey.title")}
       onClose={() => setOpen(false)}
       footer={
         <>
@@ -111,48 +117,48 @@ export function ApiKeyDialog() {
             disabled={busy || key.trim().length === 0}
             onClick={() => void save()}
           >
-            Save Key
+            {t("dialogs.apiKey.saveKey")}
           </button>
           <button
             className="btn btn-danger"
             disabled={busy || !present}
             onClick={() => void remove()}
           >
-            Delete Key
+            {t("dialogs.apiKey.deleteKey")}
           </button>
           <button className="btn" onClick={() => setOpen(false)}>
-            Close
+            {t("common.close")}
           </button>
         </>
       }
     >
       <label className="field">
-        <span>Provider</span>
+        <span>{t("dialogs.apiKey.provider")}</span>
         <select value={provider} onChange={(e) => selectProvider(e.target.value as ProviderId)}>
           {PROVIDERS.filter((p) => KEY_PROVIDERS.includes(p.id)).map((p) => (
             <option key={p.id} value={p.id}>
-              {p.label}
+              {providerLabel(p.id)}
             </option>
           ))}
         </select>
       </label>
       <p className="panel-hint">
         {present
-          ? `Current saved key: ${maskedTail ?? "…"}. Keys are stored in the OS keychain only.`
-          : "API key has not been saved yet. Keys are stored in the OS keychain only."}
+          ? t("dialogs.apiKey.current", { tail: maskedTail ?? "…" })
+          : t("dialogs.apiKey.absent")}
       </p>
       <label className="field">
-        <span>New API Key</span>
+        <span>{t("dialogs.apiKey.newKey")}</span>
         <input
           type={show ? "text" : "password"}
           value={key}
-          placeholder="Paste a new key…"
+          placeholder={t("dialogs.apiKey.newKeyPlaceholder")}
           onChange={(e) => setKey(e.target.value)}
         />
       </label>
       <label className="check">
         <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
-        Show key
+        {t("dialogs.apiKey.showKey")}
       </label>
     </Modal>
   );

@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
 import type { Settings } from "../api/types";
+import { applyUiLanguage } from "../i18n";
+import { applyTheme } from "../theme";
 import { useUiStore } from "./ui";
 
 interface SettingsState {
@@ -19,6 +21,8 @@ export const useSettingsStore = create<SettingsState>()((set) => ({
     try {
       const res = await api.settingsGet();
       set({ settings: res.settings });
+      applyUiLanguage(res.settings.ui_language);
+      applyTheme(res.settings.theme);
       if (res.settings.mode_selection_method === null) {
         useUiStore.getState().setWelcomeOpen(true);
       }

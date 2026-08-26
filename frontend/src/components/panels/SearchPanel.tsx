@@ -1,7 +1,9 @@
+import { useTranslation } from "react-i18next";
 import { useSessionStore } from "../../store/session";
 import { useUiStore } from "../../store/ui";
 
 export function SearchPanel() {
+  const { t } = useTranslation();
   const search = useUiStore((s) => s.search);
   const setSearch = useUiStore((s) => s.setSearch);
   const setLeftPanel = useUiStore((s) => s.setLeftPanel);
@@ -12,16 +14,20 @@ export function SearchPanel() {
   return (
     <aside className="search-panel">
       <div className="panel-header">
-        <span>Search</span>
-        <button className="panel-close" onClick={() => setLeftPanel(null)} aria-label="Close panel">
+        <span>{t("search.title")}</span>
+        <button
+          className="panel-close"
+          onClick={() => setLeftPanel(null)}
+          aria-label={t("search.closeAria")}
+        >
           ×
         </button>
       </div>
       <label className="field">
-        <span>Find</span>
+        <span>{t("search.find")}</span>
         <input
           value={search.query}
-          placeholder="Search text…"
+          placeholder={t("search.findPlaceholder")}
           onChange={(e) => setSearch({ query: e.target.value, found_item_id: null })}
           onKeyDown={(e) => {
             if (e.key === "Enter" && canSearch) {
@@ -32,10 +38,10 @@ export function SearchPanel() {
         />
       </label>
       <label className="field">
-        <span>Replace with</span>
+        <span>{t("search.replaceWith")}</span>
         <input
           value={search.replacement}
-          placeholder="Replacement…"
+          placeholder={t("search.replacePlaceholder")}
           onChange={(e) => setSearch({ replacement: e.target.value })}
         />
       </label>
@@ -46,7 +52,7 @@ export function SearchPanel() {
             checked={search.regex}
             onChange={(e) => setSearch({ regex: e.target.checked })}
           />
-          Regex
+          {t("search.regex")}
         </label>
         <label className="check">
           <input
@@ -54,21 +60,21 @@ export function SearchPanel() {
             checked={search.case_sensitive}
             onChange={(e) => setSearch({ case_sensitive: e.target.checked })}
           />
-          Case sensitive
+          {t("search.caseSensitive")}
         </label>
       </div>
       <div className="panel-actions">
         <button className="btn" disabled={!canSearch} onClick={() => void session.searchNext()}>
-          Find Next
+          {t("search.findNext")}
         </button>
         <button className="btn" disabled={!canSearch} onClick={() => void session.replaceCurrent()}>
-          Replace
+          {t("search.replace")}
         </button>
         <button className="btn" disabled={!canSearch} onClick={() => void session.replaceAll()}>
-          Replace All
+          {t("search.replaceAll")}
         </button>
       </div>
-      <p className="panel-hint">Search runs over editable item text only.</p>
+      <p className="panel-hint">{t("search.hint")}</p>
     </aside>
   );
 }

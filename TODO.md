@@ -295,19 +295,37 @@ refine на Gemini и OpenAI-compat (включая фиксы UA/таймаут
 
 ## Фаза 5 — Полировка и релиз 0.99 (M5)
 
-- [ ] P0 i18n: i18next, вынести все строки UI (ru/en), `ui_language` настройка
-- [ ] P0 Темы: CSS variables dark/light/system; палитра в стиле legacy dark
-- [ ] P0 Tauri updater: конфиг, канал, проверка при старте (опция)
-- [ ] P0 Бандлы: NSIS+MSI (Win), deb/AppImage (Linux), dmg (macOS); иконки/метаданные
-- [ ] P1 Playwright e2e: open→edit→save; search/replace; markers; undo
-- [ ] P1 README пользовательский + CONTRIBUTING + скриншоты
-- [ ] P1 About-диалог: версия, лог-путь, статусы провайдеров/инструментов
-- [ ] P1 Регрессия на 2–3 реальных проектах Ren'Py (разные движки/версии)
+- [x] P0 i18n: i18next (v25) + react-i18next, вынесены все строки UI (ru/en словари
+  `frontend/src/i18n/`), `ui_language` в SettingsDialog («системный» → ru-локали ОС → ru,
+  иначе en); имена языков GT показываются из `name_ru`/`name_en` по языку интерфейса
+- [x] P0 Темы: CSS variables dark/light/system (`[data-theme]`, палитра dark — legacy);
+  селектор в настройках, «system» следит за схемой ОС
+- [x] P0 Tauri updater: tauri-plugin-updater (+process/opener), endpoint GitHub releases,
+  сгенерирован ключ подписи (публичный в `tauri.conf.json`, приватный —
+  `%TEMP%\opencode\rpyedit-updater.key`, перенести в секреты репо), проверка при старте
+  по настройке `check_updates_on_start` + пункт меню «Проверить обновления…»
+- [x] P0 Бандлы: метаданные (publisher/homepage/license/category/short+longDescription),
+  NSIS (English+Russian, выбор языка), версия 0.99.0; CI-джоб `release.yml` на тег
+  (tauri-action, матрица win/ubuntu/macos, sidecar перед сборкой, черновик релиза)
+- [x] ~~P1 Playwright e2e~~ — решение сессии: не нужно (сценарии покрыты vitest 76 +
+  интеграционные тесты Rust 31; нативного WebDriver-моста для Playwright нет)
+- [x] P1 README пользовательский (установка/использование/хоткеи) + CONTRIBUTING
+  (процесс, релиз, секреты updater); скриншоты — вместе с GUI-прогоном
+- [x] P1 About-диалог: версия/имя из `app_about`, лог- и конфиг-папки, статус unrpyc,
+  репозиторий (открывается через plugin-opener), лицензия
+- [ ] P1 Регрессия на 2–3 реальных проектах Ren'Py (разные движки/версии) — ручной
+  GUI-прогон (авто-раундтрип 27 файлов + пайплайн на реальном моде покрыт тестами)
 - [ ] P2 Авто-сохранение геометрии окна (уже в settings) — проверить на всех ОС
-- [ ] P2 Телеметрия ошибок: opt-in локальный crash-лог (без сети)
-- [ ] P0 Тег `v0.99.0` (первый публичный релиз), заметки релиза
+  (код единый; проверить при ручных прогонах win/linux/macos)
+- [x] P2 Локальный crash-лог: opt-in настройка `crash_reports` (схема v4), panic-hook
+  пишет `crash-<ts>.log` в app log dir (без сети)
+- [ ] P0 Тег `v0.99.0` (первый публичный релиз), заметки релиза — после GUI-прогона;
+  перед тегом добавить секреты `UPDATER_PRIVATE_KEY(_PASSWORD)` в репозиторий
 
-**Milestone M5**: installable-бандлы, updater, e2e зелёные, релиз 0.99 опубликован.
+**Milestone M5**: installable-бандлы, updater, релиз 0.99 опубликован.
+*(Код Фазы 5 завершён и покрыт тестами; e2e исключён решением сессии. Осталось:
+визуальный GUI-прогон (включая регрессию на реальных проектах), секреты updater,
+тег и публикация релиза.)*
 
 ---
 

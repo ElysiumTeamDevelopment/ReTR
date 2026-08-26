@@ -1,7 +1,7 @@
 {
   "name": "rpyedit-frontend",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.99.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -20,8 +20,13 @@
     "@tanstack/react-virtual": "^3.14.10",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.7.2",
+    "@tauri-apps/plugin-opener": "^2.5.4",
+    "@tauri-apps/plugin-process": "^2.3.1",
+    "@tauri-apps/plugin-updater": "^2.10.1",
+    "i18next": "^25.10.10",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "react-i18next": "^16.6.6",
     "zustand": "^5.0.15"
   },
   "devDependencies": {

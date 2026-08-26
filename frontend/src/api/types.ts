@@ -190,7 +190,17 @@ export interface Settings {
   allow_empty_strings: boolean;
   theme: string;
   ui_language: string;
+  check_updates_on_start: boolean;
+  crash_reports: boolean;
   window: WindowSettings;
+}
+
+export interface AboutOk {
+  name: string;
+  version: string;
+  log_dir: string | null;
+  config_dir: string | null;
+  unrpyc_available: boolean;
 }
 
 export interface SettingsOk {

@@ -2,6 +2,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AboutOk,
   ApiKeyStatusOk,
   BatchOk,
   ClearMarkersOk,
@@ -195,6 +196,8 @@ export const api = {
   apiKeyStatus: (provider: ProviderId) => call<ApiKeyStatusOk>("apikey_status", { provider }),
   apiKeyDelete: (provider: ProviderId) =>
     call<Record<string, never>>("apikey_delete", { provider }),
+
+  appAbout: () => call<AboutOk>("app_about"),
 };
 
 export type DocMetaEvent = { doc_id: number; meta: DocMeta };

@@ -8,6 +8,7 @@ import {
   onNetStatus,
 } from "./api/events";
 import { Toasts } from "./components/common/Toasts";
+import { AboutDialog } from "./components/dialogs/AboutDialog";
 import { AiEditDialog } from "./components/dialogs/AiEditDialog";
 import { ApiKeyDialog } from "./components/dialogs/ApiKeyDialog";
 import { BatchProgressDialog } from "./components/dialogs/BatchProgressDialog";
@@ -25,8 +26,9 @@ import { useAiStore } from "./store/ai";
 import { useJobsStore } from "./store/jobs";
 import { useProjectStore } from "./store/project";
 import { useSessionStore } from "./store/session";
-import { useSettingsStore } from "./store/settings";
+import { settingsRef, useSettingsStore } from "./store/settings";
 import { useUiStore } from "./store/ui";
+import { checkForUpdatesOnStart } from "./updates";
 
 export default function App() {
   useHotkeys();
@@ -35,7 +37,10 @@ export default function App() {
     void useSettingsStore
       .getState()
       .load()
-      .then(() => useAiStore.getState().init());
+      .then(() => {
+        void useAiStore.getState().init();
+        if (settingsRef()?.check_updates_on_start) void checkForUpdatesOnStart();
+      });
     void useSessionStore.getState().syncFromBackend();
 
     let alive = true;
@@ -84,6 +89,7 @@ export default function App() {
       <WelcomeDialog />
       <ExitDialog />
       <PrepareReportDialog />
+      <AboutDialog />
       <Toasts />
     </>
   );
