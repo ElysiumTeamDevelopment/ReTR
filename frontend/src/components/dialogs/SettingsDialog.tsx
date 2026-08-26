@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import type { Settings } from "../../api/types";
+import type { ProviderId, Settings } from "../../api/types";
 import { Modal } from "../common/Modal";
+import { PROVIDERS } from "../../store/ai";
 import { useSettingsStore } from "../../store/settings";
 import { useUiStore } from "../../store/ui";
 
@@ -12,6 +13,10 @@ type Draft = Pick<
   | "use_detected_target_lang"
   | "auto_prepare_project"
   | "allow_empty_strings"
+  | "default_provider"
+  | "default_model"
+  | "openai_base_url"
+  | "ollama_url"
 >;
 
 function draftOf(s: Settings): Draft {
@@ -22,13 +27,17 @@ function draftOf(s: Settings): Draft {
     use_detected_target_lang: s.use_detected_target_lang,
     auto_prepare_project: s.auto_prepare_project,
     allow_empty_strings: s.allow_empty_strings,
+    default_provider: s.default_provider,
+    default_model: s.default_model,
+    openai_base_url: s.openai_base_url,
+    ollama_url: s.ollama_url,
   };
 }
 
-/** Настройки Фазы 2 (без ИИ-полей до Фазы 4). */
 export function SettingsDialog() {
   const open = useUiStore((s) => s.settingsOpen);
   const setOpen = useUiStore((s) => s.setSettingsOpen);
+  const setApiKeyOpen = useUiStore((s) => s.setApiKeyOpen);
   const settings = useSettingsStore((s) => s.settings);
   const setPatch = useSettingsStore((s) => s.setPatch);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -114,6 +123,57 @@ export function SettingsDialog() {
           />
           Allow empty strings
         </label>
+        <h4 className="settings-section">AI / Translation</h4>
+        <label className="field">
+          <span>Default provider</span>
+          <select
+            value={draft.default_provider ?? "gemini"}
+            onChange={(e) => setDraft({ ...draft, default_provider: e.target.value as ProviderId })}
+          >
+            {PROVIDERS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>Default model</span>
+          <input
+            value={draft.default_model}
+            placeholder="e.g. gemini-2.0-flash"
+            onChange={(e) => setDraft({ ...draft, default_model: e.target.value })}
+          />
+        </label>
+        <label className="field">
+          <span>OpenAI-compatible endpoint (base URL)</span>
+          <input
+            value={draft.openai_base_url ?? ""}
+            placeholder="https://api.openai.com"
+            onChange={(e) => setDraft({ ...draft, openai_base_url: e.target.value || null })}
+          />
+        </label>
+        <label className="field">
+          <span>Ollama URL</span>
+          <input
+            value={draft.ollama_url}
+            placeholder="http://localhost:11434"
+            onChange={(e) => setDraft({ ...draft, ollama_url: e.target.value })}
+          />
+        </label>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setOpen(false);
+            setApiKeyOpen(true);
+          }}
+        >
+          API Keys…
+        </button>
+        <p className="panel-hint">
+          API keys are stored in the OS keychain only, never in settings.
+        </p>
       </div>
     </Modal>
   );

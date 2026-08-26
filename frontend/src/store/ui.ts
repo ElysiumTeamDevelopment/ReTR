@@ -50,6 +50,9 @@ interface UiState {
   exitPromptOpen: boolean;
   search: SearchState;
   focusRequest: { item_id: number; seq: number } | null;
+  aiEditItemId: number | null;
+  translateItemId: number | null;
+  apiKeyOpen: boolean;
 
   setLeftPanel: (panel: LeftPanel) => void;
   pushToast: (kind: Toast["kind"], text: string) => void;
@@ -63,6 +66,9 @@ interface UiState {
   setExitPromptOpen: (open: boolean) => void;
   setSearch: (patch: Partial<SearchState>) => void;
   requestFocus: (itemId: number) => void;
+  setAiEditItem: (itemId: number | null) => void;
+  setTranslateItem: (itemId: number | null) => void;
+  setApiKeyOpen: (open: boolean) => void;
 }
 
 let toastSeq = 0;
@@ -85,6 +91,9 @@ export const useUiStore = create<UiState>()((set, get) => ({
     found_item_id: null,
   },
   focusRequest: null,
+  aiEditItemId: null,
+  translateItemId: null,
+  apiKeyOpen: false,
 
   setLeftPanel: (panel) => set({ leftPanel: panel }),
 
@@ -117,4 +126,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
     focusSeq += 1;
     set({ focusRequest: { item_id: itemId, seq: focusSeq } });
   },
+  setAiEditItem: (itemId) => set({ aiEditItemId: itemId }),
+  setTranslateItem: (itemId) => set({ translateItemId: itemId }),
+  setApiKeyOpen: (open) => set({ apiKeyOpen: open }),
 }));

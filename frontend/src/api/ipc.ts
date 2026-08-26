@@ -2,18 +2,25 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ApiKeyStatusOk,
+  BatchOk,
   ClearMarkersOk,
   CloseOk,
   DeleteLinesOk,
   DocMeta,
   EditOk,
   InsertOk,
+  LanguagesOk,
   MarkerOk,
   ModeHint,
+  ModelsOk,
   NextItemOk,
   OpenOk,
   ProjectOpenOk,
   ProjectPrepareOk,
+  ProvidersOk,
+  ProviderId,
+  RefineOk,
   ReplaceAllOk,
   ReplaceOneOk,
   RevertOk,
@@ -24,6 +31,7 @@ import type {
   Settings,
   SettingsOk,
   SnapshotOk,
+  TranslateTextOk,
   TreeEntry,
   UndoOk,
 } from "./types";
@@ -153,6 +161,37 @@ export const api = {
   projectPrepare: (path: string, force: boolean) =>
     call<ProjectPrepareOk>("project_prepare", { path, force }),
   projectTree: (path: string) => call<TreeEntry[]>("project_tree", { path }),
+
+  aiProviders: () => call<ProvidersOk>("ai_providers"),
+  aiListModels: (provider: ProviderId) => call<ModelsOk>("ai_list_models", { provider }),
+  aiRefine: (
+    docId: number,
+    itemId: number,
+    instruction: string,
+    provider: ProviderId,
+    model: string,
+  ) =>
+    call<RefineOk>("ai_refine", {
+      doc_id: docId,
+      item_id: itemId,
+      instruction,
+      provider,
+      model,
+    }),
+
+  translateLanguages: () => call<LanguagesOk>("translate_languages"),
+  translateText: (text: string, source: string, target: string) =>
+    call<TranslateTextOk>("translate_text", { text, source, target }),
+  translateBatch: (docId: number, itemIds: number[], source: string, target: string) =>
+    call<BatchOk>("translate_batch", { doc_id: docId, item_ids: itemIds, source, target }),
+  translateBatchCancel: (jobId: number) =>
+    call<Record<string, never>>("translate_batch_cancel", { job_id: jobId }),
+
+  apiKeySet: (provider: ProviderId, key: string) =>
+    call<Record<string, never>>("apikey_set", { provider, key }),
+  apiKeyStatus: (provider: ProviderId) => call<ApiKeyStatusOk>("apikey_status", { provider }),
+  apiKeyDelete: (provider: ProviderId) =>
+    call<Record<string, never>>("apikey_delete", { provider }),
 };
 
 export type DocMetaEvent = { doc_id: number; meta: DocMeta };

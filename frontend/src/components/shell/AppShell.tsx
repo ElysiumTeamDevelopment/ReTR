@@ -7,6 +7,7 @@ import { ActivityBar } from "./ActivityBar";
 import { MenuBar } from "./MenuBar";
 import { StatusBar } from "./StatusBar";
 import { ToolsBar } from "./ToolsBar";
+import { TopBar } from "./TopBar";
 
 export function AppShell() {
   const leftPanel = useUiStore((s) => s.leftPanel);
@@ -19,6 +20,7 @@ export function AppShell() {
         {leftPanel === "project" && <ProjectPanel />}
         <main className="shell-content">
           <TabBar />
+          <TopBar />
           <ToolsBar />
           <ItemsTable />
         </main>

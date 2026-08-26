@@ -5,9 +5,10 @@ export interface ModalProps {
   onClose?: () => void;
   children: ReactNode;
   footer?: ReactNode;
+  wide?: boolean;
 }
 
-export function Modal({ title, onClose, children, footer }: ModalProps) {
+export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
   useEffect(() => {
     if (!onClose) return;
     function onKey(e: KeyboardEvent): void {
@@ -24,7 +25,12 @@ export function Modal({ title, onClose, children, footer }: ModalProps) {
         if (e.target === e.currentTarget) onClose?.();
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
+      <div
+        className={wide ? "modal modal-wide" : "modal"}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
         <div className="modal-title">
           <span>{title}</span>
           {onClose && (

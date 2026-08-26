@@ -69,6 +69,47 @@ describe("api ipc wrappers", () => {
     });
   });
 
+  it("ai_refine maps doc/item/instruction/provider/model", async () => {
+    invokeMock.mockResolvedValue({ suggestion: "x", warnings: [] });
+    await api.aiRefine(3, 7, "fix it", "ollama", "llama3");
+    expect(invokeMock).toHaveBeenCalledWith("ai_refine", {
+      doc_id: 3,
+      item_id: 7,
+      instruction: "fix it",
+      provider: "ollama",
+      model: "llama3",
+    });
+  });
+
+  it("translate_batch maps doc/ids/languages", async () => {
+    invokeMock.mockResolvedValue({ job_id: 4 });
+    await api.translateBatch(3, [1, 2], "en", "ru");
+    expect(invokeMock).toHaveBeenCalledWith("translate_batch", {
+      doc_id: 3,
+      item_ids: [1, 2],
+      source: "en",
+      target: "ru",
+    });
+  });
+
+  it("translate_batch_cancel maps job_id", async () => {
+    invokeMock.mockResolvedValue({});
+    await api.translateBatchCancel(4);
+    expect(invokeMock).toHaveBeenCalledWith("translate_batch_cancel", { job_id: 4 });
+  });
+
+  it("apikey commands map provider/key", async () => {
+    invokeMock.mockResolvedValue({});
+    await api.apiKeySet("gemini", "k");
+    expect(invokeMock).toHaveBeenCalledWith("apikey_set", { provider: "gemini", key: "k" });
+    invokeMock.mockResolvedValue({ present: true, masked_tail: "...abcd" });
+    await api.apiKeyStatus("gemini");
+    expect(invokeMock).toHaveBeenCalledWith("apikey_status", { provider: "gemini" });
+    invokeMock.mockResolvedValue({});
+    await api.apiKeyDelete("openai_compat");
+    expect(invokeMock).toHaveBeenCalledWith("apikey_delete", { provider: "openai_compat" });
+  });
+
   it("wraps backend {code,message} into IpcError", async () => {
     invokeMock.mockRejectedValue({ code: "E_NOT_FOUND", message: "no doc" });
     await expect(api.docGet(5)).rejects.toMatchObject({

@@ -242,5 +242,79 @@ export interface JobProgressPayload {
 export interface JobFinishedPayload {
   job_id: number;
   cancelled: boolean;
-  report: PrepReport | null;
+  report: PrepReport | BatchReport | null;
+}
+
+// --- Фаза 4: ИИ и перевод (ARCH §5.4, §5.5, scope 0.99) ---
+
+export type ProviderId = "gemini" | "openai_compat" | "ollama";
+
+export interface ProviderInfo {
+  id: ProviderId;
+  configured: boolean;
+  models_cached: string[] | null;
+}
+
+export interface ProvidersOk {
+  providers: ProviderInfo[];
+}
+
+export interface ModelsOk {
+  models: string[];
+}
+
+export interface RefineOk {
+  suggestion: string;
+  warnings: string[];
+}
+
+export interface Language {
+  code: string;
+  name_en: string;
+  name_ru: string;
+}
+
+export interface LanguagesOk {
+  languages: Language[];
+}
+
+export interface TranslateTextOk {
+  translation: string;
+}
+
+export interface BatchOk {
+  job_id: number;
+}
+
+export interface ApiKeyStatusOk {
+  present: boolean;
+  masked_tail: string | null;
+}
+
+export interface BatchDetail {
+  item_id: number;
+  error: string | null;
+  warning: string | null;
+}
+
+export interface BatchReport {
+  total: number;
+  processed: number;
+  success: number;
+  errors: number;
+  warnings: number;
+  made_changes: boolean;
+  cancelled: boolean;
+  details: BatchDetail[];
+}
+
+export interface JobItemUpdatedPayload {
+  job_id: number;
+  doc_id: number;
+  item_id: number;
+  text: string;
+}
+
+export interface NetStatusPayload {
+  online: boolean;
 }

@@ -155,11 +155,13 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
 
   handleFinished: (p) => {
     if (p.job_id !== get().prepareJobId) return;
+    // Job подготовки всегда возвращает PrepReport (batch GT имеет свой job/store).
+    const report = p.report as PrepReport | null;
     set({
       preparing: false,
       progress: null,
-      lastReport: p.report,
-      reportOpen: p.report !== null,
+      lastReport: report,
+      reportOpen: report !== null,
     });
     // После подготовки могли появиться новые .rpy — обновляем всё дерево.
     void get().refreshTree();

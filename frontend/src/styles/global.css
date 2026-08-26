@@ -309,6 +309,54 @@ code {
   margin: 0 4px;
 }
 
+/* ── Top bar (языки/провайдер/модель, Фаза 4) ────────────────────── */
+
+.top-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.top-bar-field {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.top-bar-field select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  padding: 3px 5px;
+  border-radius: 3px;
+  font-size: 12px;
+  outline: none;
+  max-width: 220px;
+}
+
+.top-bar-field select:focus {
+  border-color: var(--accent);
+}
+
+.top-bar-spacer {
+  flex: 1;
+}
+
+.settings-section {
+  margin: 8px 0 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
 /* ── Buttons / fields ──────────────────────────────────────────────── */
 
 .btn {
@@ -612,6 +660,15 @@ code {
   flex-direction: column;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
   border-radius: 4px;
+}
+
+.modal-wide {
+  max-width: 820px;
+  width: 820px;
+}
+
+.modal-wide .modal-body textarea {
+  resize: vertical;
 }
 
 .modal-title {

@@ -35,6 +35,7 @@ interface SessionState {
   applyMeta: (docId: number, meta: DocMeta) => void;
   patchItem: (docId: number, item: Item) => void;
   patchItems: (docId: number, items: Item[]) => void;
+  applyItemText: (docId: number, itemId: number, text: string) => void;
 
   editItem: (itemId: number, text: string) => Promise<boolean>;
   revertSelected: () => Promise<void>;
@@ -269,6 +270,20 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
             items: doc.items.map((i) => byId.get(i.id) ?? i),
           },
         },
+      };
+    });
+  },
+
+  applyItemText: (docId, itemId, text) => {
+    set((s) => {
+      const doc = s.docs[docId];
+      if (!doc) return s;
+      const items = doc.items.map((i) => (i.id === itemId ? { ...i, text, modified: true } : i));
+      const meta = { ...doc.meta, modified: true };
+      const tabs = s.tabs.map((t) => (t.doc_id === docId ? { ...t, modified: true } : t));
+      return {
+        tabs,
+        docs: { ...s.docs, [docId]: { ...doc, items, meta } },
       };
     });
   },
