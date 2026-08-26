@@ -272,3 +272,142 @@
   переименован в `SDV284/rpyedit-legacy` (`gh repo rename`, редирект со старого URL),
   затем создан новый приватный `SDV284/rpyedit`, запушен `main`.
 - URL `repository` в корневом Cargo.toml — `https://github.com/SDV284/rpyedit`.
+
+---
+
+## Заметки сессии (Фаза 4, этап 4.1 — бэкенд)
+
+**Решение сессии:** Фаза 4 разбита на два этапа — **4.1 бэкенд** (rpy-ai + src-tauri)
+и **4.2 фронтенд** (диалоги/панели поверх готовых команд). Этап 4.1 завершён;
+4.2 начинается после зелёного `cargo test --workspace` (зафиксировано в TODO.md и PLAN.md §4/§5).
+
+**Сделано (этап 4.1 закрыт, всё зелёное):**
+- `crates/rpy-ai` (54 теста): `provider.rs` (trait'ы `AiProvider`/`TranslateProvider`
+  — объектно-безопасные, boxed futures; `AiError` с классификацией: статус-коды
+  первичны (401/403→Auth, 429→RateLimit, 404→ModelNotFound, 5xx→Network), затем
+  ключевые слова legacy; `with_retries` ×3 с backoff `delay×(attempt+2)`, Auth/
+  ModelNotFound без повторов), `sanitize.rs` (clean_response: code-fence/кавычки/
+  пробелы — фикс мёртвой `startswith('')` legacy, урок №5; `validate_vars` — одна
+  функция, урок №3), `prompt.rs` (дословный порт промптов legacy translate/direct +
+  рендер контекста ±N: Original/Current Translation пары, Original Line для
+  комментариев-оригиналов, Raw Line с обрезкой 75 симв.; в direct сырые строки без
+  tag_prefix — паритет с legacy), `gemini.rs` (v1beta list models с пагинацией и
+  фильтром generateContent/без embed, имена без префикса `models/`; generateContent
+  с 4×BLOCK_NONE; пустой/заблокированный ответ → Blocked с причиной),
+  `openai_compat.rs` (/v1/models + /v1/chat/completions, нормализация base_url:
+  хвостовой `/v1` убирается), `ollama.rs` (/api/tags + /api/chat; connection refused
+  → «Ollama is not reachable … (is it running?)»), `gtranslate.rs` (client=gtx,
+  склейка сегментов `[0][i][0]`; статическая таблица 105 языков code/name_en/name_ru —
+  урок №6), `batch.rs` (порт семантики `BatchTranslateWorker`: sequential с delay,
+  удвоенная задержка после ошибки-исключения, cancel до/после запроса, warning по
+  `[переменным]` против `vars_source` (оригинал в translate-режиме), отчёт
+  processed/success/errors/warnings/made_changes/cancelled + details ≤100; один
+  worker — урок №2), `netmon.rs` (TTL-кэш 30 с, инъектируемый checker для тестов).
+- `src-tauri` (34 lib + 30 интеграционных): `keystore.rs` (trait `KeyStore`:
+  `SystemKeyStore` — keyring v3 сервис `rpyedit`; `MemoryKeyStore` для тестов —
+  CI-среды без secret service не роняют тесты; маска `...abcd`), `commands/ai.rs`
+  (`ai_providers` configured-флаги: gemini/openai_compat по ключу, openai_compat
+  дополнительно требует base_url, ollama всегда true; `ai_list_models` кэш 5 мин
+  в AppState.model_cache; `ai_refine`: снапшот item'а и контекста под замком без
+  удержания на время сети, контекст `build_context` — порт
+  get_context_for_translate_item/get_context_for_direct_item, ответ через
+  clean_response + warnings по validate_vars), `commands/translate.rs`
+  (`translate_languages`, `translate_text`, `translate_batch` — job с точечными
+  `job://item_updated`, правки через `apply_edit`, undo одной операцией Replace,
+  `emit_doc_meta` после batch; `translate_batch_cancel`), `apikey_set/status/delete`
+  в `commands/settings.rs` (invalidate кэша моделей при смене ключа; ollama без
+  ключа), `jobs.rs` — payload/emit `job://item_updated`, `error.rs` —
+  `From<AiError> for AppError`, `lib.rs` — AppState { keys, model_cache, netmon },
+  фоновый netmon-монитор (emit `app://net_status` только при изменении).
+- Тесты: 54 rpy-ai; +4 lib-теста rpy-app (build_context direct/translate/окно,
+  effective langs); +7 интеграционных (translate_languages, apikey flow/валидация,
+  ai_providers, ai_list_models E_AUTH/E_VALIDATION, ai_refine валидации,
+  translate_batch валидации + идемпотентная отмена). `cargo test --workspace`,
+  `cargo fmt --check`, `cargo clippy -- -D warnings` — зелёные.
+
+**Важные решения / подводные камни:**
+- **Keyring v3 требует platform-features**: в workspace `keyring` указан с
+  `features = ["apple-native", "windows-native", "linux-native"]`, без них
+  `Entry::new` падает `NoStorageAvailable`.
+- **Тесты не зависят от OS keychain**: `AppState::with_key_store(config_dir,
+  Box::new(MemoryKeyStore::new()))`; прод — `AppState::new` с `SystemKeyStore`.
+  В mock-рантайме сетевые команды тестируются только на валидационных ветках
+  (до сети); реальные прогонки провайдеров — вручную на этапе 4.2.
+- **Мутимент с кодировками PowerShell 5.1**: `Add-Content`/`Set-Content` без
+  `-Encoding UTF8` пишут ANSI и ломают кириллицу; при чтении UTF-8 без BOM как ANSI
+  портится весь файл. Все правки .rs — только через edit/write-инструменты; после
+  PowerShell-операций проверять байты (BOM `EF BB BF`, mojibake `Ð`/`â€`).
+- **Rust-литералы с `\`-переносом съедают отступы** следующей строки —
+  фикстуры с indentation (translate-блоки) писать одной строкой с `\n`.
+- `ai_refine`/`translate_batch` сначала снимают снапшот под Mutex'ом, затем
+  отпускают его на время сетевых запросов; `on_item` batch'а кратко берёт замок
+  для `apply_edit` + эмиссии события.
+- Языки в `ai_refine`: target = doc.target_lang (если `use_detected_target_lang`)
+  → иначе settings.default_target_language; source = doc.source_lang → default.
+- `translate_batch`: `vars_source` = оригинал (translate-режим) — переменные
+  сверяются с оригиналом, а не со старым переводом (семантика legacy).
+- Пустой `item_ids` в `translate_batch` — E_VALIDATION (фронт сам решает, что
+  переводить: выделение или все строки).
+
+**Осталось по этапу 4.1 (не блокирует 4.2):**
+- P2 wiremock-тесты HTTP-слоя провайдеров.
+- Ручные прогоны refine/GT с реальными ключами — вместе с UI этапа 4.2.
+
+---
+
+## Заметки сессии (Фаза 4, этап 4.2 — фронтенд)
+
+**Сделано (этап 4.2 закрыт по коду, всё зелёное):**
+- API-слой: `api/types.ts` — зеркала `ProviderInfo/ModelsOk/RefineOk/Language(code/name_en/
+  name_ru)/TranslateTextOk/BatchOk/ApiKeyStatusOk/BatchReport/BatchDetail/
+  JobItemUpdatedPayload/NetStatusPayload`; `api/ipc.ts` — обёртки `aiProviders/aiListModels/
+  aiRefine/translateLanguages/translateText/translateBatch/translateBatchCancel/apiKeySet/
+  apiKeyStatus/apiKeyDelete`; `api/events.ts` — `onJobItemUpdated`, `onNetStatus`.
+- Сторы: `store/ai.ts` (языки из статической таблицы, провайдеры, модель с кэшем
+  `models_cached`, netOnline из события, persist выборов в settings), `store/jobs.ts`
+  (batch GT: confirm → job, прогресс, точечные обновления, отчёт, Cancel);
+  `store/session.ts` — `applyItemText` (точечная правка text+modified для
+  `job://item_updated`); `store/ui.ts` — `aiEditItemId/translateItemId/apiKeyOpen`.
+- Диалоги: `ApiKeyDialog` (gemini/openai_compat, show/hide, маска `...abcd`, удаление
+  с подтверждением; после изменений — refresh провайдеров/моделей), `AiEditDialog`
+  (Original в translate, Instruction с default-портом legacy, Suggestion редактируемый,
+  warnings от бэкенда), `TranslateDialog` (source/target из таблицы, перевод оригинала,
+  Apply), `BatchProgressDialog` (прогресс-бар + Cancel при запуске, отчёт details ≤10
+  после; во время прогона закрыть нельзя — только Cancel), `SettingsDialog` + секция AI
+  (провайдер/модель/openai_base_url/ollama_url + кнопка API Keys…).
+- Оболочка: `TopBar` (Target/Source — статическая таблица + «Auto» для source, Provider
+  с меткой «(not configured)», Model с кэшем и кнопкой перезагрузки), `ToolsBar`/`MenuBar`
+  — кнопки AI/GTranslate/Batch GTranslate с предусловиями и tooltip-причинами,
+  `StatusBar` — сегменты AI-провайдера и Online/Offline, `AppShell` — TopBar между
+  TabBar и ToolsBar; `Modal` — вариант `wide` (820px).
+- Утилита `vars.ts` (extractVars/varsChanged) — клиентская проверка `[переменных]`
+  перед Apply с confirm-диалогом (паритет legacy-кнопок Yes/No); бэкенд дополнительно
+  возвращает warnings из `doc_edit_item`.
+- Тесты: +28 (vars×3, ai-store×6, jobs-store×7, TranslateDialog×4, AiEditDialog×4,
+  ipc-маппинги×4) — итого 71 vitest; typecheck / eslint / prettier / vite build зелёные.
+
+**Важные решения / подводные камни:**
+- **Источник языков для GT-операций — TopBar** (персистится в `default_source/target_language`,
+  паритет legacy `handle_*_language_changed`). `ai_refine` языки берёт бэкенд сам
+  (doc-детект → настройки), комбы для него — только подсказка.
+- **Кнопки блокируются по «мягким» предусловиям**: сеть учитывается только при
+  `netOnline === false` (null = ещё не знаем — не блокируем); AI требует configured-
+  провайдер (ollama всегда true), GT/Batch — непустой target. Причина — в tooltip.
+- **Batch-диалог открывается сразу при старте job'а** (`batchReportOpen=true`), progress
+  и отчёт живут в одном компоненте; чужие job_id фильтруются по `batchJobId`
+  (job://progress и job://finished слушают и project-store, и jobs-store — каждый
+  фильтрует свой).
+- `JobFinishedPayload.report` — union `PrepReport | BatchReport | null`; project-store
+  кастит в PrepReport (свой job), jobs-store — в BatchReport.
+- Пустая инструкция в AIEditDialog → default legacy («Improve the text…»), бэкенд
+  пустую инструкцию отклоняет (E_VALIDATION).
+- Suggestion/Translation в диалогах редактируемые (как legacy QTextEdit) — можно
+  поправить ответ перед Apply.
+- `ApiKeyDialog` не даёт управлять ключом ollama (бэкенд отклоняет: ключ не нужен).
+- При смене провайдера в TopBar модель сбрасывается на `default_model` из настроек;
+  если текущая модель не в списке — показывается отдельным пунктом.
+
+**Осталось по этапу 4.2:**
+- Ручные прогоны с реальными ключами (Gemini/OpenAI-compat/Ollama refine, GT single,
+  GT batch 20 строк + отмена) — `npm run tauri dev`.
+- Визуальная проверка TopBar/диалогов (визуальный прогон GUI Фазы 2/3 ещё не закрыт).

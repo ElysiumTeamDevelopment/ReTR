@@ -213,41 +213,54 @@ Definition of Done: код + тесты + clippy/eslint чистые (см. PLAN
 
 ## Фаза 4 — ИИ и перевод, scope 0.99 (M4)
 
-### rpy-ai
-- [ ] P0 `provider.rs`: trait AiProvider { list_models, refine } + AiError (Auth/Network/RateLimit/ModelNotFound/Blocked/Other)
-- [ ] P0 `provider.rs`: trait TranslateProvider { translate, languages }
-- [ ] P0 `sanitize.rs`: очистка ответа (кавычки/```/пробелы), validate_vars (`[...]`)
-- [ ] P0 `gemini.rs`: REST v1beta list models (generateContent-фильтр) + generateContent, safety BLOCK_NONE, ретраи×3, backoff
-- [ ] P0 `openai_compat.rs`: base_url + key, /v1/chat/completions, list /v1/models (все 3 провайдера нужны к 0.99)
-- [ ] P0 `ollama.rs`: /api/tags, /api/chat; обработка «не запущен» (все 3 провайдера нужны к 0.99)
-- [ ] P0 `prompt.rs`: промпты translate/direct (порт legacy: контекст ±N, char tag, правила тегов/переменных, ONLY output)
-- [ ] P0 `gtranslate.rs`: REST translate_a/single (client=gtx); ретраи; статическая таблица языков (ru/en-имена)
-- [ ] P0 `batch.rs`: batch Google Translate — sequential с delay, cancel-токен, отчёт (success/errors/warnings/details); batch AI-перевод через LLM — Фаза 6
-- [ ] P1 `netmon.rs`: фоновый монитор сети TTL 30 с, событие app://net_status
-- [ ] P0 Тесты: sanitize, validate_vars, prompt-сборка, классификация ошибок (без сети)
+Фаза разбита на два этапа: **4.1 — бэкенд** (rpy-ai + src-tauri, без UI) и
+**4.2 — фронтенд** (диалоги/панели поверх готовых команд). Этап 4.2 начинается
+после зелёного `cargo test --workspace` по этапу 4.1.
+
+### Этап 4.1 — Бэкенд (rpy-ai + src-tauri) ✅
+
+#### rpy-ai
+- [x] P0 `provider.rs`: trait AiProvider { list_models, refine } + AiError (Auth/Network/RateLimit/ModelNotFound/Blocked/Other)
+- [x] P0 `provider.rs`: trait TranslateProvider { translate, languages }
+- [x] P0 `sanitize.rs`: очистка ответа (кавычки/```/пробелы), validate_vars (`[...]`)
+- [x] P0 `gemini.rs`: REST v1beta list models (generateContent-фильтр) + generateContent, safety BLOCK_NONE, ретраи×3, backoff
+- [x] P0 `openai_compat.rs`: base_url + key, /v1/chat/completions, list /v1/models (все 3 провайдера нужны к 0.99)
+- [x] P0 `ollama.rs`: /api/tags, /api/chat; обработка «не запущен» (все 3 провайдера нужны к 0.99)
+- [x] P0 `prompt.rs`: промпты translate/direct (порт legacy: контекст ±N, char tag, правила тегов/переменных, ONLY output)
+- [x] P0 `gtranslate.rs`: REST translate_a/single (client=gtx); ретраи; статическая таблица языков (ru/en-имена)
+- [x] P0 `batch.rs`: batch Google Translate — sequential с delay, cancel-токен, отчёт (success/errors/warnings/details); batch AI-перевод через LLM — Фаза 6
+- [x] P1 `netmon.rs`: фоновый монитор сети TTL 30 с, событие app://net_status
+- [x] P0 Тесты: sanitize, validate_vars, prompt-сборка, классификация ошибок (без сети) — 54 теста
 - [ ] P2 wiremock-тесты HTTP-слоя провайдеров
 
-### src-tauri
-- [ ] P0 Команды ai_providers, ai_list_models (кэш 5 мин), ai_refine
-- [ ] P0 Команды translate_languages, translate_text, translate_batch (+job), translate_batch_cancel
-- [ ] P0 Настройки провайдеров: default_provider/model, openai_base_url, ollama_url
-- [ ] P0 `apikey_set/status/delete` через keyring; маска `...abcd` в статусе; никогда не логировать
-- [ ] P0 События job://item_updated → точечное обновление таблицы фронтом
+#### src-tauri
+- [x] P0 Команды ai_providers, ai_list_models (кэш 5 мин), ai_refine
+- [x] P0 Команды translate_languages, translate_text, translate_batch (+job), translate_batch_cancel
+- [x] P0 Настройки провайдеров: default_provider/model, openai_base_url, ollama_url
+- [x] P0 `apikey_set/status/delete` через keyring; маска `...abcd` в статусе; никогда не логировать
+- [x] P0 События job://item_updated → точечное обновление таблицы фронтом
+- [x] P1 Интеграционные тесты ai/translate-команд (mock-рантайм Tauri) — 7 новых
 
-### Фронтенд
-- [ ] P0 ApiKeyDialog (провайдер, ключ, show/hide, удаление с подтверждением)
-- [ ] P0 SettingsDialog: секция AI (провайдер, endpoint, модель из списка, ключ)
-- [ ] P0 TopBar: выбор Target/Source языка (статическая таблица), выбор модели (кэш list)
-- [ ] P0 AIEditDialog: Original/Current/Instruction/Suggestion/Apply (+предупреждение переменных)
-- [ ] P0 TranslateDialog: source/target отображение, Translate, Apply (+переменные)
-- [ ] P0 BatchProgressDialog: прогресс, Cancel, итоговый отчёт (errors/warnings ≤10) — batch GT
-- [ ] P1 Кнопки AI/GTranslate/Batch активны только при выполненных предусловиях (ключ/сеть/выбор)
-- [ ] P1 Тосты/статусы ошибок по кодам AppError (Auth/Network/RateLimit…)
+**Критерий этапа 4.1**: `cargo test --workspace` зелёный; все команды ARCH §5.4
+зарегистрированы; ключи только в keyring; batch-перевод работает job'ом с отменой.
+*(Выполнено: 54 теста rpy-ai + 34 lib + 30 интеграционных rpy-app; fmt/clippy -D warnings чистые.
+Ручная проверка провайдеров с реальными ключами — вместе с этапом 4.2.)*
 
-### Тесты/проверки
+### Этап 4.2 — Фронтенд ✅
+
+- [x] P0 ApiKeyDialog (провайдер, ключ, show/hide, удаление с подтверждением)
+- [x] P0 SettingsDialog: секция AI (провайдер, endpoint, модель, кнопка API Keys…)
+- [x] P0 TopBar: выбор Target/Source языка (статическая таблица), провайдер, модель (кэш list)
+- [x] P0 AIEditDialog: Original/Current/Instruction/Suggestion/Apply (+предупреждение переменных)
+- [x] P0 TranslateDialog: source/target отображение, Translate, Apply (+переменные)
+- [x] P0 BatchProgressDialog: прогресс, Cancel, итоговый отчёт (details ≤10) — batch GT
+- [x] P1 Кнопки AI/GTranslate/Batch активны только при выполненных предусловиях (ключ/сеть/выбор)
+- [x] P1 Тосты/статусы ошибок по кодам AppError (`[код] сообщение` + подсказки-причины в tooltip)
+- [x] P1 vitest: job-store, ai-store, диалоговая логика (+vars, +ipc-маппинги) — 71 тест
+
+#### Ручные проверки (после этапа 4.2)
 - [ ] P0 Ручной прогон: refine на Gemini/OpenAI-compat/Ollama (translate/direct), GT single, GT batch 20 строк + отмена
 - [ ] P1 Ollama-прогон refine на локальной модели
-- [ ] P1 vitest: job-store, диалоговая логика
 
 **Milestone M4 (scope 0.99)**: AI refine на трёх провайдерах и Google Translate
 (single+batch) работают end-to-end; ключи в keychain; batch отменяется; UI не блокируется.

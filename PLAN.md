@@ -130,9 +130,13 @@
 ### M4 — ИИ и перевод 0.99 (Фаза 4, ~5–7 дней)
 - AI refine через все три провайдера (Gemini / OpenAI-compat / Ollama),
   Google Translate (одиночный + batch) — минимальный scope первого релиза.
+- Фаза разбита на два этапа: **4.1 — бэкенд** (rpy-ai + src-tauri, без UI) и
+  **4.2 — фронтенд** (диалоги/панели поверх готовых команд).
 
-Критерий: AI-диалог работает со всеми тремя провайдерами; GT batch с прогрессом
-и отменой; ключи в keychain; ошибки сети/авторизации дают понятные сообщения;
+Критерий этапа 4.1: `cargo test --workspace` зелёный; команды ARCH §5.4 работают;
+ключи в keyring; GT batch — job с отменой и точечными событиями.
+Критерий этапа 4.2: AI-диалог работает со всеми тремя провайдерами; GT batch
+с прогрессом и отменой; ошибки сети/авторизации дают понятные сообщения;
 нет блокировок UI.
 
 ### M5 — Релиз 0.99 (Фаза 5, ~4–5 дней)
@@ -223,6 +227,10 @@ Playwright-сценарии зелёные, тег `v0.99.0`.
    активация файла → та же логика открытия, что в Фазе 2.
 
 ### Фаза 4 — ИИ и перевод (scope 0.99)
+
+Фаза разбита на два этапа: 4.1 — бэкенд, 4.2 — фронтенд.
+
+#### Этап 4.1 — Бэкенд (rpy-ai + src-tauri)
 1. `rpy-ai::provider`: trait'ы `AiProvider`, `TranslateProvider`; ошибки с классификацией
    (Auth/Network/RateLimit/ModelNotFound/Blocked/Other) — портировать ключевые слова
    legacy в типизированные коды.
@@ -232,16 +240,27 @@ Playwright-сценарии зелёные, тег `v0.99.0`.
 4. OllamaProvider: `localhost:11434` (/api/tags, /api/generate или /api/chat).
 5. Prompt builder: порт промптов legacy (translate/direct варианты, контекст ±N строк,
    character tag, правила сохранения `{тегов}` и `[переменных]`, «ONLY output text»).
-6. `ai_refine` команда + AIEditDialog (Original / Current / Instruction / Suggestion /
-   Apply с проверкой переменных).
-7. GoogleTranslateProvider: REST-эндпоинт `translate.googleapis.com/translate_a/single`
+6. GoogleTranslateProvider: REST-эндпоинт `translate.googleapis.com/translate_a/single`
    (client=gtx); список языков — статическая таблица (не сетевой вызов при старте!).
-8. `translate_text` + GoogleTranslateDialog.
-9. Batch-движок **Google Translate** (`translate_batch`): job_id, cancel-токен,
+7. Batch-движок **Google Translate** (`translate_batch`): job_id, cancel-токен,
    прогресс-события, последовательные запросы с задержкой `batch_delay_ms`,
    отчёт (success/errors/warnings). Batch AI-перевод через LLM — не здесь (фаза 6).
-10. Настройки провайдеров: UI-экран (провайдер, endpoint, модель, ключ — только в keyring).
-11. Статус сети: фоновый монитор (TTL 30 c), событие `app://net-status`.
+8. Команды IPC: `ai_providers`, `ai_list_models` (кэш 5 мин), `ai_refine`,
+   `translate_languages`, `translate_text`, `translate_batch` (+cancel),
+   `apikey_set/status/delete` (keyring); событие `job://item_updated`.
+9. Настройки провайдеров: default_provider/model, openai_base_url, ollama_url.
+10. Статус сети: фоновый монитор (TTL 30 c), событие `app://net-status`.
+11. Тесты: sanitize/validate_vars/prompt/классификация ошибок; интеграционные
+    тесты команд (mock-рантайм Tauri).
+
+#### Этап 4.2 — Фронтенд
+12. `ai_refine` команда + AIEditDialog (Original / Current / Instruction / Suggestion /
+    Apply с проверкой переменных).
+13. `translate_text` + GoogleTranslateDialog.
+14. Настройки провайдеров: UI-экран (провайдер, endpoint, модель, ключ — только в keyring),
+    ApiKeyDialog.
+15. TopBar: выбор языков (статическая таблица) и модели (кэш `ai_list_models`).
+16. BatchProgressDialog: прогресс, Cancel, итоговый отчёт batch GT.
 
 Scope 0.99: все три LLM-провайдера нужны к первому релизу; batch — только
 Google Translate. «Глубокий» перевод (batch AI, глоссарии, память переводов) — фаза 6.
