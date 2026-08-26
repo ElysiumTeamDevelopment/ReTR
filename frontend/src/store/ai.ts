@@ -47,6 +47,7 @@ interface AiState {
   loadLanguages: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   loadModels: (provider?: ProviderId) => Promise<void>;
+  ensureValidModel: () => Promise<void>;
   setProvider: (provider: ProviderId) => Promise<void>;
   setModel: (model: string) => Promise<void>;
   setReasoning: (mode: ReasoningMode) => Promise<void>;
@@ -89,6 +90,7 @@ export const useAiStore = create<AiState>()((set, get) => ({
       sourceLang: settings?.default_source_language ?? "en",
       targetLang: settings?.default_target_language ?? "ru",
     });
+    // ensureValidModel вызывается внутри loadModels после загрузки списка.
     await Promise.all([
       get().loadLanguages(),
       get().refreshProviders(),
@@ -120,13 +122,41 @@ export const useAiStore = create<AiState>()((set, get) => ({
     try {
       const res = await api.aiListModels(id);
       // Список мог прийти для уже неактивного провайдера — не затираем чужой.
-      if (get().provider === id) set({ models: res.models });
+      if (get().provider === id) {
+        set({ models: res.models });
+        await get().ensureValidModel();
+      }
     } catch (e) {
-      if (get().provider === id) set({ models: [] });
+      if (get().provider === id) {
+        set({ models: [] });
+        await get().ensureValidModel();
+      }
       reportError(e);
     } finally {
       if (get().provider === id) set({ modelsLoading: false });
     }
+  },
+
+  /** Provider-aware выбор модели: сохранённая `default_model` может не
+   *  существовать у текущего провайдера (запрос несуществующей модели —
+   *  одна из причин 403). Если список моделей загружен и модели в нём нет —
+   *  первая доступная, с сохранением в настройки (иначе `init` на старте
+   *  снова поставит несуществующую). Список недоступен — не затираем
+   *  сохранённую модель. */
+  ensureValidModel: async () => {
+    const { models } = get();
+    const saved = settingsRef()?.default_model ?? "";
+    if (models.length === 0) {
+      set({ model: saved });
+      return;
+    }
+    if (saved && models.includes(saved)) {
+      set({ model: saved });
+      return;
+    }
+    const model = models[0];
+    set({ model });
+    await useSettingsStore.getState().setPatch({ default_model: model });
   },
 
   setProvider: async (provider) => {
@@ -135,12 +165,10 @@ export const useAiStore = create<AiState>()((set, get) => ({
     const cached = get().providers.find((p) => p.id === provider)?.models_cached;
     if (cached && cached.length > 0) {
       set({ models: cached });
+      await get().ensureValidModel();
     } else {
       await get().loadModels(provider);
     }
-    // Модель по умолчанию после смены провайдера — из settings.default_model.
-    const model = settingsRef()?.default_model ?? "";
-    set({ model });
   },
 
   setModel: async (model) => {
