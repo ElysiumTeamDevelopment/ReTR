@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
-repository = "https://github.com/rpyedit/rpyedit"
+repository = "https://github.com/SDV284/rpyedit"
 
 [workspace.dependencies]
 rpy-core = { path = "crates/rpy-core" }

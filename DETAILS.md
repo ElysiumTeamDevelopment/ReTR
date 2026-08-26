@@ -242,7 +242,7 @@
   регистр фиксирован, «2» из имени убрано).
 - Масштаб — display + идентификаторы: `tauri.conf.json` (productName, заголовок окна),
   `frontend/index.html`, WelcomeDialog/MenuBar, `package.json` (`rpyedit`,
-  `rpyedit-frontend`), repository в корневом Cargo.toml (`rpyedit/rpyedit`),
+  `rpyedit-frontend`), repository в корневом Cargo.toml (`SDV284/rpyedit`),
   описание пакета `rpy-app`, лог `rpyedit.log` (`lib.rs`), стартовое сообщение,
   temp-префиксы в тестах (`rpyedit-test-`, `rpyedit-prepare-`, `rpyedit-settings-`),
   keyring-сервис в плане — `rpyedit` (ARCH §6.6).
