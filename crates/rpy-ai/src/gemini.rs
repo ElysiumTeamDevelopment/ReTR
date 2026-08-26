@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::http::shared_client;
 use crate::prompt::{build_refine_prompt, RefinePrompt};
 use crate::provider::{
-    classify_body_error, classify_http_error, classify_transport_error, with_retries, AiError,
+    classify_body_error, classify_response_error, classify_transport_error, with_retries, AiError,
     AiProvider, Reasoning, RefineRequest,
 };
 
@@ -118,9 +118,14 @@ impl GeminiProvider {
                 .await
                 .map_err(classify_transport_error)?;
             let status = resp.status();
+            let headers = resp.headers().clone();
             let body = resp.text().await.map_err(classify_body_error)?;
             if !status.is_success() {
-                return Err(classify_http_error(Some(status.as_u16()), &body));
+                return Err(classify_response_error(
+                    Some(status.as_u16()),
+                    &headers,
+                    &body,
+                ));
             }
             let page: ModelsPage = serde_json::from_str(&body)
                 .map_err(|e| AiError::Other(format!("invalid models response: {e}")))?;
@@ -177,9 +182,14 @@ impl GeminiProvider {
             .await
             .map_err(classify_transport_error)?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await.map_err(classify_body_error)?;
         if !status.is_success() {
-            return Err(classify_http_error(Some(status.as_u16()), &text));
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &text,
+            ));
         }
         let parsed: GenerateResponse = serde_json::from_str(&text)
             .map_err(|e| AiError::Other(format!("invalid generateContent response: {e}")))?;

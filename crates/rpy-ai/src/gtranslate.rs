@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::shared_client;
 use crate::provider::{
-    classify_body_error, classify_http_error, classify_transport_error, looks_like_html,
-    with_retries, AiError, TranslateProvider,
+    classify_body_error, classify_response_error, classify_transport_error, looks_like_html,
+    retry_after_headers, with_retries, AiError, TranslateProvider,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://translate.googleapis.com";
@@ -209,15 +209,21 @@ impl GoogleTranslate {
             .await
             .map_err(classify_transport_error)?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await.map_err(classify_body_error)?;
         if !status.is_success() {
-            return Err(classify_http_error(Some(status.as_u16()), &body));
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &body,
+            ));
         }
         if looks_like_html(&body) {
             return Err(AiError::RateLimit(
                 "Google Translate returned an HTML block page instead of JSON \
                  (rate limit or bot protection) — try again later"
                     .to_string(),
+                retry_after_headers(&headers),
             ));
         }
         parse_gtx_response(&body)

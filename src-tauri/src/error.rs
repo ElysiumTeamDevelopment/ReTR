@@ -65,7 +65,7 @@ impl From<rpy_ai::AiError> for AppError {
         match e {
             rpy_ai::AiError::Auth(s) => Self::Auth(s),
             rpy_ai::AiError::Network(s) => Self::Network(s),
-            rpy_ai::AiError::RateLimit(s) => Self::RateLimit(s),
+            rpy_ai::AiError::RateLimit(s, _) => Self::RateLimit(s),
             rpy_ai::AiError::ModelNotFound(s) => Self::ModelNotFound(s),
             rpy_ai::AiError::Blocked(s) => Self::Blocked(s),
             rpy_ai::AiError::Other(s) => Self::Internal(s),

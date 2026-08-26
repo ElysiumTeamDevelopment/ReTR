@@ -51,8 +51,9 @@ pub enum AiError {
     Auth(String),
     #[error("network error: {0}")]
     Network(String),
+    /// Второе поле — `Retry-After` из заголовков ответа, если сервер его прислал.
     #[error("rate limit exceeded: {0}")]
-    RateLimit(String),
+    RateLimit(String, Option<Duration>),
     #[error("model not found: {0}")]
     ModelNotFound(String),
     #[error("response blocked or empty: {0}")]
@@ -67,10 +68,18 @@ impl AiError {
         match self {
             Self::Auth(_) => "E_AUTH",
             Self::Network(_) => "E_NETWORK",
-            Self::RateLimit(_) => "E_RATE_LIMIT",
+            Self::RateLimit(..) => "E_RATE_LIMIT",
             Self::ModelNotFound(_) => "E_MODEL_NOT_FOUND",
             Self::Blocked(_) => "E_BLOCKED",
             Self::Other(_) => "E_INTERNAL",
+        }
+    }
+
+    /// Пауза, которую просит сервер (заголовок `Retry-After`), если есть.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimit(_, retry_after) => *retry_after,
+            _ => None,
         }
     }
 }
@@ -185,10 +194,30 @@ pub fn looks_like_html(body: &str) -> bool {
     head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head")
 }
 
+/// Значение заголовка `Retry-After` в секундах (HTTP-date-вариант не
+/// поддерживаем — Google/Cloudflare шлют именно секунды).
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// `Retry-After` из заголовков ответа, если есть.
+pub fn retry_after_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after)
+}
+
 /// Классификация HTTP-ошибки: статус-код первичен, затем ключевые слова legacy.
 /// HTML-страницы вместо JSON дают короткое понятное сообщение, а не кусок разметки.
+/// Пустое тело — «HTTP <код> (empty response)», чтобы тост не показывал только код.
 pub fn classify_http_error(status: Option<u16>, body: &str) -> AiError {
-    let message = if looks_like_html(body) {
+    let message = if body.trim().is_empty() {
+        match status {
+            Some(code) => format!("HTTP {code} (empty response)"),
+            None => "empty response".to_string(),
+        }
+    } else if looks_like_html(body) {
         match status {
             Some(code) => format!(
                 "server returned an HTML error page (HTTP {code}) instead of JSON — \
@@ -210,12 +239,12 @@ pub fn classify_http_error(status: Option<u16>, body: &str) -> AiError {
     let has = |kws: &[&str]| kws.iter().any(|k| lower.contains(k));
     match status {
         Some(401 | 403) => AiError::Auth(trimmed),
-        Some(429) => AiError::RateLimit(trimmed),
+        Some(429) => AiError::RateLimit(trimmed, None),
         Some(404) => AiError::ModelNotFound(trimmed),
         Some(500..=599) => AiError::Network(trimmed),
         _ => {
             if has(RATE_LIMIT_KEYWORDS) {
-                AiError::RateLimit(trimmed)
+                AiError::RateLimit(trimmed, None)
             } else if has(AUTH_KEYWORDS) {
                 AiError::Auth(trimmed)
             } else if has(NETWORK_KEYWORDS) {
@@ -227,20 +256,64 @@ pub fn classify_http_error(status: Option<u16>, body: &str) -> AiError {
     }
 }
 
+/// Классификация HTTP-ответа с доступом к заголовкам: для rate-limit
+/// дополнительно переносится `Retry-After` (пауза повтора — в `with_retries`).
+pub fn classify_response_error(
+    status: Option<u16>,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> AiError {
+    let mut err = classify_http_error(status, body);
+    if let AiError::RateLimit(_, retry_after) = &mut err {
+        *retry_after = retry_after_headers(headers);
+    }
+    err
+}
+
 /// Классификация транспортной ошибки reqwest (нет статус-кода).
 pub fn classify_transport_error(err: reqwest::Error) -> AiError {
+    // Таймаут запроса (в т.ч. connect) — Network напрямую: строка ошибки
+    // reqwest не всегда содержит ключевые слова.
+    if err.is_timeout() {
+        return AiError::Network(format!("request timed out ({err})"));
+    }
     classify_http_error(err.status().map(|s| s.as_u16()), &err.to_string())
 }
 
 /// Классификация reqwest-ошибки получения тела ответа.
 pub fn classify_body_error(err: reqwest::Error) -> AiError {
+    if err.is_timeout() {
+        return AiError::Network(format!("response read timed out ({err})"));
+    }
     classify_http_error(err.status().map(|s| s.as_u16()), &err.to_string())
 }
 
 const RETRIES: u32 = 3;
+/// Множитель backoff'а для rate-limit: паузы при 429 заметно длиннее обычных —
+/// агрессивные повторы усугубляют блокировку (Google gtx).
+const RATE_LIMIT_FACTOR: u32 = 10;
+/// Потолок одной паузы повтора (в т.ч. при большом `Retry-After`).
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Пауза перед повтором: обычно `delay × (attempt + 2)`; для rate-limit —
+/// `max(Retry-After, delay × (attempt + 2) × 10)`, с потолком [`MAX_BACKOFF`].
+fn backoff_duration(err: &AiError, request_delay: Duration, attempt: u32) -> Duration {
+    let base = request_delay * (attempt + 2);
+    match err {
+        AiError::RateLimit(_, retry_after) => {
+            let slow = base * RATE_LIMIT_FACTOR;
+            retry_after
+                .map(|ra| ra.max(slow))
+                .unwrap_or(slow)
+                .min(MAX_BACKOFF)
+        }
+        _ => base,
+    }
+}
 
 /// Три попытки с backoff'ом (порт legacy `refine_text_with_gemini`):
-/// Auth/ModelNotFound — без повторов; остальные — sleep `delay × (attempt + 2)`.
+/// Auth/ModelNotFound — без повторов; остальные — sleep `delay × (attempt + 2)`;
+/// rate-limit — увеличенная пауза с учётом заголовка `Retry-After`.
 pub async fn with_retries<F, Fut, T>(request_delay: Duration, mut attempt: F) -> Result<T, AiError>
 where
     F: FnMut() -> Fut,
@@ -252,10 +325,10 @@ where
             Ok(v) => return Ok(v),
             Err(e @ (AiError::Auth(_) | AiError::ModelNotFound(_))) => return Err(e),
             Err(e) => {
-                last_err = Some(e);
                 if n + 1 < RETRIES {
-                    tokio::time::sleep(request_delay * (n + 2)).await;
+                    tokio::time::sleep(backoff_duration(&e, request_delay, n)).await;
                 }
+                last_err = Some(e);
             }
         }
     }
@@ -278,7 +351,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_http_error(Some(429), "{}"),
-            AiError::RateLimit(_)
+            AiError::RateLimit(..)
         ));
         assert!(matches!(
             classify_http_error(Some(404), "{}"),
@@ -306,7 +379,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_http_error(None, "Resource exhausted. Please try again later. 429"),
-            AiError::RateLimit(_)
+            AiError::RateLimit(..)
         ));
         assert!(matches!(
             classify_http_error(None, "something completely unexpected"),
@@ -338,7 +411,7 @@ mod tests {
             let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
                 if n < 2 {
-                    Err(AiError::RateLimit("429".into()))
+                    Err(AiError::RateLimit("429".into(), None))
                 } else {
                     Ok(7)
                 }
@@ -378,7 +451,7 @@ mod tests {
         let body = "<!DOCTYPE html><html><head><title>Sorry...</title></head><body>Our systems \
             have detected unusual traffic from your computer network.</body></html>";
         let err = classify_http_error(Some(429), body);
-        assert!(matches!(err, AiError::RateLimit(_)));
+        assert!(matches!(err, AiError::RateLimit(..)));
         let msg = err.to_string();
         assert!(msg.contains("HTML error page (HTTP 429)"));
         assert!(!msg.contains("<html>"));
@@ -417,10 +490,113 @@ mod tests {
     }
 
     #[test]
+    fn empty_body_gives_http_empty_message() {
+        let err = classify_http_error(Some(403), "");
+        assert_eq!(
+            err.to_string(),
+            "authentication/permission error: HTTP 403 (empty response)"
+        );
+        let err = classify_http_error(Some(429), "   ");
+        assert!(matches!(err, AiError::RateLimit(..)));
+        assert!(err.to_string().contains("HTTP 429 (empty response)"));
+        // без статус-кода пустое тело тоже не теряет сообщение.
+        assert_eq!(classify_http_error(None, "").to_string(), "empty response");
+    }
+
+    #[test]
+    fn parse_retry_after_values() {
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 10 "), Some(Duration::from_secs(10)));
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    #[test]
+    fn retry_after_header_extracted() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after_headers(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after_headers(&headers), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn classify_response_error_attaches_retry_after() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "3".parse().unwrap());
+        let err = classify_response_error(Some(429), &headers, "");
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(3)));
+        assert!(err.to_string().contains("HTTP 429 (empty response)"));
+        // не rate-limit — заголовок игнорируется.
+        let err = classify_response_error(Some(401), &headers, "");
+        assert_eq!(err.retry_after(), None);
+    }
+
+    #[test]
+    fn rate_limit_backoff_is_longer_and_respects_retry_after() {
+        let delay = Duration::from_millis(100);
+        // обычный error: delay × (attempt + 2).
+        assert_eq!(
+            backoff_duration(&AiError::Network("x".into()), delay, 0),
+            Duration::from_millis(200)
+        );
+        // rate-limit без Retry-After: ×10.
+        assert_eq!(
+            backoff_duration(&AiError::RateLimit("x".into(), None), delay, 0),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            backoff_duration(&AiError::RateLimit("x".into(), None), delay, 1),
+            Duration::from_secs(3)
+        );
+        // Retry-After больше расчётной паузы — ждём его.
+        assert_eq!(
+            backoff_duration(
+                &AiError::RateLimit("x".into(), Some(Duration::from_secs(5))),
+                delay,
+                0
+            ),
+            Duration::from_secs(5)
+        );
+        // потолок — 60 с.
+        assert_eq!(
+            backoff_duration(
+                &AiError::RateLimit("x".into(), Some(Duration::from_secs(300))),
+                delay,
+                0
+            ),
+            MAX_BACKOFF
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retry_sleeps_at_least_retry_after() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = tokio::time::Instant::now();
+        let res = with_retries(Duration::from_millis(1), || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(AiError::RateLimit(
+                        "429".into(),
+                        Some(Duration::from_millis(40)),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(res.is_ok());
+        assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
     fn error_codes_match_arch() {
         assert_eq!(AiError::Auth("x".into()).code(), "E_AUTH");
         assert_eq!(AiError::Network("x".into()).code(), "E_NETWORK");
-        assert_eq!(AiError::RateLimit("x".into()).code(), "E_RATE_LIMIT");
+        assert_eq!(AiError::RateLimit("x".into(), None).code(), "E_RATE_LIMIT");
         assert_eq!(
             AiError::ModelNotFound("x".into()).code(),
             "E_MODEL_NOT_FOUND"
