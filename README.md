@@ -71,4 +71,8 @@ test-rpy           # фикстуры реальных .rpy (testmod/ в git н�
 
 ## Лицензия
 
-MIT
+MIT — см. [LICENSE](LICENSE).
+
+Проект включает код декомпилятора [unrpyc](https://github.com/Shizmob/unrpyc)
+(MIT, Copyright (c) 2012–2024 Yuri K. Schlesner, CensoredUsername, Jackmcbarn) —
+каталоги `sidecar/unrpyc/unrpyc_lib/` и `legacy/utils/unrpyc_lib/`.
