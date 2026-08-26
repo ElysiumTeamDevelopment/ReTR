@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = ["crates/rpy-core", "crates/rpy-rpa", "crates/rpy-ai", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/rpyedit/rpyedit"
+
+[workspace.dependencies]
+rpy-core = { path = "crates/rpy-core" }
+rpy-rpa = { path = "crates/rpy-rpa" }
+rpy-ai = { path = "crates/rpy-ai" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex = "1"
+flate2 = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "time",
+    "io-util",
+    "sync",
+    "fs",
+] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+] }
+keyring = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+tauri = { version = "2" }
+tauri-build = { version = "2" }
+tauri-plugin-dialog = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+strip = true

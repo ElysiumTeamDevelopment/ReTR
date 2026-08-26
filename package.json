@@ -1,0 +1,9 @@
+{
+  "name": "rpyedit",
+  "private": true,
+  "scripts": {
+    "dev": "node frontend/node_modules/@tauri-apps/cli/tauri.js dev",
+    "build": "node frontend/node_modules/@tauri-apps/cli/tauri.js build",
+    "tauri": "node frontend/node_modules/@tauri-apps/cli/tauri.js"
+  }
+}

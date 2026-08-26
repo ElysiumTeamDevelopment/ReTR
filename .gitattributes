@@ -1,0 +1,10 @@
+# Детерминированный LF на всех ОС (согласовано с .editorconfig)
+* text=auto eol=lf
+
+# Ren'Py-скрипты и бинарные фикстуры — байт-в-байт (roundtrip-гарантия, EOL/BOM)
+*.rpy -text
+*.rpyc binary
+*.rpa binary
+*.png binary
+*.ico binary
+*.icns binary

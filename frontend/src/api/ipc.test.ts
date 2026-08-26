@@ -1,0 +1,85 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+import { api, IpcError } from "./ipc";
+
+describe("api ipc wrappers", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it("doc_open sends snake_case args", async () => {
+    invokeMock.mockResolvedValue({ doc_id: 1 });
+    await api.docOpen("/a.rpy", "translate");
+    expect(invokeMock).toHaveBeenCalledWith("doc_open", {
+      path: "/a.rpy",
+      mode_hint: "translate",
+    });
+  });
+
+  it("doc_edit_item maps docId/itemId/text", async () => {
+    invokeMock.mockResolvedValue({ warnings: [], item: {} });
+    await api.docEditItem(3, 7, "hi");
+    expect(invokeMock).toHaveBeenCalledWith("doc_edit_item", {
+      doc_id: 3,
+      item_id: 7,
+      text: "hi",
+    });
+  });
+
+  it("doc_search_next maps options", async () => {
+    invokeMock.mockResolvedValue({ item_id: null });
+    await api.docSearchNext(1, "q", true, false, 9);
+    expect(invokeMock).toHaveBeenCalledWith("doc_search_next", {
+      doc_id: 1,
+      query: "q",
+      regex: true,
+      case_sensitive: false,
+      from_item_id: 9,
+    });
+  });
+
+  it("doc_save_all takes no args", async () => {
+    invokeMock.mockResolvedValue([]);
+    await api.docSaveAll();
+    expect(invokeMock).toHaveBeenCalledWith("doc_save_all", undefined);
+  });
+
+  it("doc_delete_lines maps item ids array", async () => {
+    invokeMock.mockResolvedValue({ deleted: 2 });
+    await api.docDeleteLines(3, [7, 8]);
+    expect(invokeMock).toHaveBeenCalledWith("doc_delete_lines", {
+      doc_id: 3,
+      item_ids: [7, 8],
+    });
+  });
+
+  it("doc_set_markers maps item ids and set flag", async () => {
+    invokeMock.mockResolvedValue({ changed: 2 });
+    await api.docSetMarkers(3, [7, 8], true);
+    expect(invokeMock).toHaveBeenCalledWith("doc_set_markers", {
+      doc_id: 3,
+      item_ids: [7, 8],
+      set: true,
+    });
+  });
+
+  it("wraps backend {code,message} into IpcError", async () => {
+    invokeMock.mockRejectedValue({ code: "E_NOT_FOUND", message: "no doc" });
+    await expect(api.docGet(5)).rejects.toMatchObject({
+      code: "E_NOT_FOUND",
+      message: "no doc",
+    });
+    await expect(api.docGet(5)).rejects.toBeInstanceOf(IpcError);
+  });
+
+  it("wraps unknown rejection as E_INTERNAL", async () => {
+    invokeMock.mockRejectedValue(new Error("boom"));
+    await expect(api.docGet(5)).rejects.toMatchObject({ code: "E_INTERNAL", message: "boom" });
+  });
+});

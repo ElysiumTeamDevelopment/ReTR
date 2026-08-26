@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+      - name: Typecheck
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Test
+        working-directory: frontend
+        run: npm run test
+
+  sidecar:
+    name: Sidecar unrpyc (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build: pwsh -File sidecar/build/build.ps1
+          - os: ubuntu-latest
+            build: bash sidecar/build/build.sh
+          - os: macos-latest
+            build: bash sidecar/build/build.sh
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sidecar
+        run: ${{ matrix.build }}
+      - name: Smoke test (декомпиляция синтетического .rpyc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python sidecar/build/make_sample_rpyc.py "$RUNNER_TEMP/rpyc-smoke"
+          BIN=$(ls src-tauri/sidecar/rpyedit-unrpyc-*)
+          "$BIN" --json --clobber "$RUNNER_TEMP/rpyc-smoke/sample.rpyc" > "$RUNNER_TEMP/rpyc-smoke/protocol.txt"
+          grep -q '"status": "ok"' "$RUNNER_TEMP/rpyc-smoke/protocol.txt"
+          grep -q 'label start:' "$RUNNER_TEMP/rpyc-smoke/sample.rpy"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-${{ matrix.os }}
+          path: src-tauri/sidecar/rpyedit-unrpyc-*
+          if-no-files-found: error

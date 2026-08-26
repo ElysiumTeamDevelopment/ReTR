@@ -1,0 +1,14 @@
+[package]
+name = "rpy-rpa"
+description = "Reader/extractor for Ren'Py RPA-2.0/RPA-3.0 archives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+flate2 = { workspace = true }
+
+[lints]
+workspace = true

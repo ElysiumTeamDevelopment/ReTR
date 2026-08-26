@@ -1,0 +1,25 @@
+# Rust
+/target
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Sidecar unrpyc: собранные бинарники (в т.ч. стабы из build.rs) и артефакты PyInstaller
+src-tauri/sidecar/
+sidecar/build/dist/
+sidecar/build/work/
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# Реальный мод для тестов (~260 МБ .rpa): в git не хранится, тесты авто-скипаются без фикстур
+test-rpy/testmod/
+
+# OS
+.DS_Store
+Thumbs.db

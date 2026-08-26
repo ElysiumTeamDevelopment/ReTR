@@ -1,0 +1,296 @@
+//! Настройки (ARCH §7): JSON в app config dir, схема v2, pull-модель,
+//! односторонняя best-effort миграция не-ключевых полей из legacy.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModeMethod {
+    Auto,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowSettings {
+    pub w: u32,
+    pub h: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            w: 1200,
+            h: 800,
+            maximized: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub schema_version: u32,
+    /// None — спросить при первом запуске (welcome).
+    pub mode_selection_method: Option<ModeMethod>,
+    pub default_source_language: String,
+    pub default_target_language: String,
+    pub default_provider: Option<String>,
+    pub default_model: String,
+    pub openai_base_url: Option<String>,
+    pub ollama_url: String,
+    pub use_detected_target_lang: bool,
+    pub auto_prepare_project: bool,
+    pub context_lines: u32,
+    pub request_delay_ms: u32,
+    pub batch_delay_ms: u32,
+    pub allow_empty_strings: bool,
+    pub theme: String,
+    pub ui_language: String,
+    pub window: WindowSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            // null: спросить при первом запуске (welcome, как в legacy).
+            mode_selection_method: None,
+            default_source_language: "en".into(),
+            default_target_language: "ru".into(),
+            default_provider: Some("gemini".into()),
+            default_model: "gemini-2.0-flash".into(),
+            openai_base_url: None,
+            ollama_url: "http://localhost:11434".into(),
+            use_detected_target_lang: true,
+            auto_prepare_project: true,
+            context_lines: 15,
+            request_delay_ms: 1000,
+            batch_delay_ms: 100,
+            allow_empty_strings: true,
+            theme: "system".into(),
+            ui_language: "system".into(),
+            window: WindowSettings::default(),
+        }
+    }
+}
+
+pub struct SettingsStore {
+    settings: Settings,
+    path: Option<PathBuf>,
+}
+
+impl SettingsStore {
+    /// Загрузка из `config_dir/settings.json`; при отсутствии — best-effort
+    /// миграция из `~/.rpyedit/settings.json` (без ключевых полей).
+    pub fn load(config_dir: Option<PathBuf>) -> Self {
+        let path = config_dir.map(|d| d.join("settings.json"));
+        let settings = match path.as_ref() {
+            Some(p) => match std::fs::read_to_string(p).ok() {
+                Some(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                    tracing::warn!("failed to parse settings, using defaults: {e}");
+                    Settings::default()
+                }),
+                None => Self::migrate_legacy().unwrap_or_default(),
+            },
+            None => Settings::default(),
+        };
+        Self { settings, path }
+    }
+
+    fn migrate_legacy() -> Option<Settings> {
+        let legacy = dirs_home()?.join(".rpyedit").join("settings.json");
+        let text = std::fs::read_to_string(&legacy).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let mut s = Settings::default();
+        // Ключевые поля (api_key/api_key_set) намеренно не переносятся (безопасность).
+        if let Some(v) = value.get("mode_selection_method").and_then(|v| v.as_str()) {
+            s.mode_selection_method = match v {
+                "auto" => Some(ModeMethod::Auto),
+                "manual" => Some(ModeMethod::Manual),
+                _ => None,
+            };
+        } else if value
+            .get("mode_selection_method")
+            .map(|v| v.is_null())
+            .unwrap_or(false)
+        {
+            s.mode_selection_method = None;
+        }
+        if let Some(v) = value
+            .get("use_detected_target_lang")
+            .and_then(|v| v.as_bool())
+        {
+            s.use_detected_target_lang = v;
+        }
+        if let Some(v) = value.get("auto_prepare_project").and_then(|v| v.as_bool()) {
+            s.auto_prepare_project = v;
+        }
+        if let Some(v) = value.get("context_lines").and_then(|v| v.as_u64()) {
+            s.context_lines = v as u32;
+        }
+        if let Some(v) = value.get("model_name").and_then(|v| v.as_str()) {
+            s.default_model = v.to_string();
+        }
+        if let Some(v) = value.get("target_lang").and_then(|v| v.as_str()) {
+            if let Some(code) = legacy_lang_code(v) {
+                s.default_target_language = code.into();
+            }
+        }
+        if let Some(v) = value.get("source_lang").and_then(|v| v.as_str()) {
+            if let Some(code) = legacy_lang_code(v) {
+                s.default_source_language = code.into();
+            }
+        }
+        let mut window = WindowSettings::default();
+        if let Some(v) = value.get("window_size_w").and_then(|v| v.as_u64()) {
+            window.w = v as u32;
+        }
+        if let Some(v) = value.get("window_size_h").and_then(|v| v.as_u64()) {
+            window.h = v as u32;
+        }
+        if let Some(v) = value.get("window_maximized").and_then(|v| v.as_bool()) {
+            window.maximized = v;
+        }
+        s.window = window;
+        tracing::info!("migrated settings from legacy {:?}", legacy);
+        Some(s)
+    }
+
+    pub fn get(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Патч верхнего уровня (merge объектов), сохранение на диск.
+    pub fn patch(&mut self, patch: serde_json::Value) -> Result<&Settings, AppError> {
+        let mut current =
+            serde_json::to_value(&self.settings).map_err(|e| AppError::Internal(e.to_string()))?;
+        merge_value(&mut current, patch);
+        let settings: Settings = serde_json::from_value(current)
+            .map_err(|e| AppError::Validation(format!("invalid settings patch: {e}")))?;
+        self.settings = settings;
+        self.save()?;
+        Ok(&self.settings)
+    }
+
+    pub fn save(&self) -> Result<(), AppError> {
+        let Some(path) = &self.path else {
+            return Ok(()); // тестовый/без config dir — только память
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&self.settings)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+fn merge_value(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                match b.get_mut(&k) {
+                    Some(slot) if slot.is_object() && v.is_object() => merge_value(slot, v),
+                    _ => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+/// Legacy хранил полные имена языков; переводим известные в коды.
+fn legacy_lang_code(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "russian" | "русский" => Some("ru"),
+        "english" => Some("en"),
+        "ukrainian" => Some("uk"),
+        "spanish" => Some("es"),
+        "french" => Some("fr"),
+        "german" => Some("de"),
+        "portuguese" => Some("pt"),
+        "chinese" => Some("zh-CN"),
+        "japanese" => Some("ja"),
+        "korean" => Some("ko"),
+        s if s.len() <= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => None,
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_match_schema_v2() {
+        let s = Settings::default();
+        assert_eq!(s.schema_version, 2);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["schema_version"], 2);
+        assert!(v["mode_selection_method"].is_null());
+        assert_eq!(v["window"]["w"], 1200);
+    }
+
+    #[test]
+    fn patch_merges_top_level_and_nested() {
+        let mut store = SettingsStore {
+            settings: Settings::default(),
+            path: None,
+        };
+        let patched = store
+            .patch(serde_json::json!({
+                "mode_selection_method": "manual",
+                "context_lines": 5,
+                "window": { "maximized": true }
+            }))
+            .unwrap()
+            .clone();
+        assert_eq!(patched.mode_selection_method, Some(ModeMethod::Manual));
+        assert_eq!(patched.context_lines, 5);
+        assert!(patched.window.maximized);
+        assert_eq!(patched.window.w, 1200); // не затронуто
+    }
+
+    #[test]
+    fn invalid_patch_is_rejected() {
+        let mut store = SettingsStore {
+            settings: Settings::default(),
+            path: None,
+        };
+        let res = store.patch(serde_json::json!({ "allow_empty_strings": "nope" }));
+        assert!(matches!(res, Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn load_persists_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("rpyedit-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = SettingsStore::load(Some(dir.clone()));
+        store
+            .patch(serde_json::json!({ "context_lines": 7 }))
+            .unwrap();
+        drop(store);
+        let store2 = SettingsStore::load(Some(dir.clone()));
+        assert_eq!(store2.get().context_lines, 7);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
