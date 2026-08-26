@@ -26,6 +26,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "externalBin": ["sidecar/rpyedit-unrpyc"],
     "publisher": "SDV284",
     "homepage": "https://github.com/SDV284/rpyedit",
