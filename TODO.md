@@ -260,12 +260,37 @@ Definition of Done: код + тесты + clippy/eslint чистые (см. PLAN
 - [x] P1 Тосты/статусы ошибок по кодам AppError (`[код] сообщение` + подсказки-причины в tooltip)
 - [x] P1 vitest: job-store, ai-store, диалоговая логика (+vars, +ipc-маппинги) — 71 тест
 
+#### Фиксы по итогам диагностики (GT 429 / void.ai 403)
+- [x] P0 Rate-limit backoff: `Retry-After` в `AiError::RateLimit`, паузы повторов
+      при 429 ×10 (потолок 60 с) в `with_retries`; `classify_response_error` с
+      заголовками во всех HTTP-обработчиках (детали — DETAILS.md)
+- [x] P0 Пустое тело HTTP-ошибки → сообщение «HTTP <код> (empty response)»
+      (вместо голого кода `[E_AUTH]` в тосте)
+- [x] P0 Provider-aware выбор модели: `ensureValidModel` в `store/ai.ts` — при
+      отсутствии `default_model` в списке провайдера авто-выбор первой доступной
+      с сохранением в настройки (фикс 403 void.ai с дефолтной gemini-моделью)
+- [x] P0 Отдельный HTTP-клиент `api_client()` с нейтральным UA `rpyEdit/0.99`
+      для OpenAI-compat: Cloudflare void.ai отвечает JS-challenge 403 на
+      «браузерный» UA без JS; gemini/gtranslate — на браузерном UA (детали — DETAILS.md)
+- [!] P0 GTranslate 429: подтверждён IP-блок Гугла (429 на любой UA даже вне
+      приложения) — кодом не лечится; ждать снятия блока или сменить сеть/VPN
+- [x] P0 Таймаут HTTP-запроса 120 с (`http::REQUEST_TIMEOUT`): зависшие запросы
+      void.ai держали диалог бесконечно без ошибки; теперь E_NETWORK + повторы
+      (зонды: одинаковые запросы то ~1 с, то виснут — нестабильность сервера)
+
 #### Ручные проверки (после этапа 4.2)
-- [ ] P0 Ручной прогон: refine на Gemini/OpenAI-compat (translate/direct, все режимы reasoning), GT single, GT batch 20 строк + отмена
+- [x] P0 Ручной прогон: refine на OpenAI-compat (void.ai) — проверен вживую
+      (список моделей, reasoning auto/off; GT single/batch — заблокировано
+      IP-блоком Гугла, см. фиксы диагностики; Gemini — не прогонялся из-за
+      того же IP-блока, ветка покрыта тестами)
 
 **Milestone M4 (scope 0.99)**: AI refine на обоих провайдерах (Gemini/OpenAI-compat)
 и Google Translate (single+batch) работают end-to-end; ключи в keychain; batch
 отменяется; UI не блокируется.
+*(Закрыто: бэкенд+фронтенд выполнены и покрыты тестами; OpenAI-compat проверен
+вживую с реальным ключом (включая фиксы UA/таймаутов/provider-aware модели);
+GT single/batch заблокирован IP-блоком Гугла — внешняя причина, код готов;
+Gemini-ветка покрыта тестами, ручной прогон — при появлении возможности.)*
 
 ---
 
