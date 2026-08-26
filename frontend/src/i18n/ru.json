@@ -324,14 +324,14 @@
     },
     "about": {
       "title": "О программе",
+      "tabAbout": "О программе",
+      "tabLicense": "Лицензия",
       "version": "Версия",
       "logDir": "Папка логов",
       "configDir": "Папка настроек",
       "unrpyc": "Sidecar unrpyc",
       "available": "доступен",
-      "unavailable": "недоступен",
-      "repository": "Репозиторий",
-      "license": "Лицензия: MIT"
+      "unavailable": "недоступен"
     },
     "unsaved": {
       "title": "Несохранённые изменения",

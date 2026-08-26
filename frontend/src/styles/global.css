@@ -883,11 +883,39 @@ code {
   margin-bottom: 10px;
 }
 
-.about-dialog a {
-  color: var(--accent);
-  text-decoration: none;
+.about-tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
 }
 
-.about-dialog a:hover {
-  text-decoration: underline;
+.about-tabs button {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--fg-muted);
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.about-tabs button:hover {
+  color: var(--fg);
+}
+
+.about-tabs button.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.about-license {
+  margin: 0;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }

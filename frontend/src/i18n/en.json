@@ -324,14 +324,14 @@
     },
     "about": {
       "title": "About",
+      "tabAbout": "About",
+      "tabLicense": "License",
       "version": "Version",
       "logDir": "Log folder",
       "configDir": "Settings folder",
       "unrpyc": "unrpyc sidecar",
       "available": "available",
-      "unavailable": "unavailable",
-      "repository": "Repository",
-      "license": "License: MIT"
+      "unavailable": "unavailable"
     },
     "unsaved": {
       "title": "Unsaved changes",
