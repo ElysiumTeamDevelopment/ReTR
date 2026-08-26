@@ -124,7 +124,7 @@ src-tauri          # бэкенд Tauri v2: сессии, undo, настройк
 frontend           # фронтенд React 18 + TypeScript (Vite): i18n ru/en, темы
 sidecar            # обёртка unrpyc (Python, сборка PyInstaller)
 legacy             # исходники старой версии — референс для паритета
-test-rpy           # фикстуры реальных .rpy (testmod/ в git не хранится, ~260 МБ)
+test-rpy           # фикстуры реальных .rpy (в git не хранится, тесты авто-скипаются)
 ```
 
 ## Лицензия

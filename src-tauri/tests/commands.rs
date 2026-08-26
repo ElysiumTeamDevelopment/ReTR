@@ -662,15 +662,18 @@ fn app_about_returns_version_and_tools() {
 }
 
 /// Реальные .rpy из `test-rpy/` (direct + tl): открытие, детект режима,
-/// сохранение без правок байт-в-байт (критерий M2).
+/// сохранение без правок байт-в-байт (критерий M2). `test-rpy/` в git не
+/// хранится — без фикстур тест пропускается (как testmod-тесты).
 #[test]
 fn real_game_files_open_and_roundtrip() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-rpy");
     let mut samples: Vec<(PathBuf, &'static str)> = Vec::new();
     for (sub, expected_mode) in [("direct", "direct"), ("tl", "translate")] {
         let dir = root.join(sub);
-        let entries =
-            std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
         for entry in entries {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "rpy") {
@@ -678,7 +681,10 @@ fn real_game_files_open_and_roundtrip() {
             }
         }
     }
-    assert!(samples.len() >= 10, "test-rpy samples missing");
+    if samples.len() < 10 {
+        eprintln!("test-rpy отсутствует — тест пропущен");
+        return;
+    }
 
     let work = temp_dir("real-files");
     let (_app, webview) = build_app(None);

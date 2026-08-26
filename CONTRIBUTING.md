@@ -48,7 +48,8 @@ npm --prefix frontend run format:check
 
 ## Тесты на реальном материале
 
-- `test-rpy/` (в git): фикстуры direct/translate для roundtrip-тестов.
+- `test-rpy/` (НЕ в git): фикстуры direct/translate для roundtrip-тестов — тест
+  `src-tauri/tests/commands.rs::real_game_files_open_and_roundtrip` авто-скипается без них.
 - `test-rpy/testmod/` (НЕ в git, ~260 МБ): реальный мод RoseBonds — тесты
   `crates/rpy-rpa/tests/real_mod.rs` и пайплайн-тесты `src-tauri` авто-скипаются без него.
 - Sidecar-бинарник: тесты декомпиляции авто-скипаются, если бинарник не собран
