@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use rpy_ai::prompt::{ContextLine, PromptMode};
-use rpy_ai::provider::{AiProvider, RefineRequest};
-use rpy_ai::{gemini, ollama, openai_compat};
+use rpy_ai::provider::{AiProvider, Reasoning, RefineRequest};
+use rpy_ai::{gemini, openai_compat};
 use rpy_core::{DocId, Document, Item, ItemId, Mode};
 use serde::Serialize;
 use tauri::State;
@@ -91,18 +91,6 @@ fn build_provider(
             };
             Ok(Box::new(openai_compat::OpenAiCompatProvider::new(
                 base_url, key, model, delay,
-            )))
-        }
-        "ollama" => {
-            let model = if model.is_empty() {
-                settings.default_model.clone()
-            } else {
-                model.to_string()
-            };
-            Ok(Box::new(ollama::OllamaProvider::new(
-                settings.ollama_url.clone(),
-                model,
-                delay,
             )))
         }
         other => Err(AppError::Validation(format!("unknown provider: {other}"))),
@@ -200,11 +188,6 @@ pub async fn ai_providers(state: State<'_, AppState>) -> Result<ProvidersOk, App
             configured: openai_key && openai_base_url_set,
             models_cached: cache.get("openai_compat").cloned(),
         },
-        ProviderInfo {
-            id: "ollama".into(),
-            configured: true,
-            models_cached: cache.get("ollama").cloned(),
-        },
     ];
     Ok(ProvidersOk { providers })
 }
@@ -244,11 +227,19 @@ pub async fn ai_refine(
     instruction: String,
     provider: String,
     model: String,
+    reasoning: Option<String>,
 ) -> Result<RefineOk, AppError> {
     validate_provider(&provider)?;
     if instruction.trim().is_empty() {
         return Err(AppError::Validation("empty instruction".into()));
     }
+    let reasoning = match reasoning {
+        Some(r) if !r.trim().is_empty() => Reasoning::parse(&r),
+        _ => {
+            let store = lock(&state.settings);
+            store.get().default_reasoning
+        }
+    };
     // Снапшот под замком (без удержания на время сетевых запросов).
     let snapshot = {
         let session = lock(&state.session);
@@ -287,6 +278,7 @@ pub async fn ai_refine(
         target_lang,
         character_tag: char_tag,
         context,
+        reasoning,
     };
     let raw = provider_impl.refine(&req).await?;
     let suggestion = rpy_ai::sanitize::clean_response(&raw);

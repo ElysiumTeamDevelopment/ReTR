@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import type { ProviderId, Settings } from "../../api/types";
+import type { ProviderId, ReasoningMode, Settings } from "../../api/types";
 import { Modal } from "../common/Modal";
-import { PROVIDERS } from "../../store/ai";
+import { PROVIDERS, REASONING_MODES } from "../../store/ai";
 import { useSettingsStore } from "../../store/settings";
 import { useUiStore } from "../../store/ui";
 
@@ -15,8 +15,8 @@ type Draft = Pick<
   | "allow_empty_strings"
   | "default_provider"
   | "default_model"
+  | "default_reasoning"
   | "openai_base_url"
-  | "ollama_url"
 >;
 
 function draftOf(s: Settings): Draft {
@@ -29,8 +29,8 @@ function draftOf(s: Settings): Draft {
     allow_empty_strings: s.allow_empty_strings,
     default_provider: s.default_provider,
     default_model: s.default_model,
+    default_reasoning: s.default_reasoning,
     openai_base_url: s.openai_base_url,
-    ollama_url: s.ollama_url,
   };
 }
 
@@ -146,19 +146,26 @@ export function SettingsDialog() {
           />
         </label>
         <label className="field">
+          <span>Default reasoning</span>
+          <select
+            value={draft.default_reasoning}
+            onChange={(e) =>
+              setDraft({ ...draft, default_reasoning: e.target.value as ReasoningMode })
+            }
+          >
+            {REASONING_MODES.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
           <span>OpenAI-compatible endpoint (base URL)</span>
           <input
             value={draft.openai_base_url ?? ""}
             placeholder="https://api.openai.com"
             onChange={(e) => setDraft({ ...draft, openai_base_url: e.target.value || null })}
-          />
-        </label>
-        <label className="field">
-          <span>Ollama URL</span>
-          <input
-            value={draft.ollama_url}
-            placeholder="http://localhost:11434"
-            onChange={(e) => setDraft({ ...draft, ollama_url: e.target.value })}
           />
         </label>
         <button

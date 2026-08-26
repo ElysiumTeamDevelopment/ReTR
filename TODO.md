@@ -223,34 +223,36 @@ Definition of Done: код + тесты + clippy/eslint чистые (см. PLAN
 - [x] P0 `provider.rs`: trait AiProvider { list_models, refine } + AiError (Auth/Network/RateLimit/ModelNotFound/Blocked/Other)
 - [x] P0 `provider.rs`: trait TranslateProvider { translate, languages }
 - [x] P0 `sanitize.rs`: очистка ответа (кавычки/```/пробелы), validate_vars (`[...]`)
-- [x] P0 `gemini.rs`: REST v1beta list models (generateContent-фильтр) + generateContent, safety BLOCK_NONE, ретраи×3, backoff
-- [x] P0 `openai_compat.rs`: base_url + key, /v1/chat/completions, list /v1/models (все 3 провайдера нужны к 0.99)
-- [x] P0 `ollama.rs`: /api/tags, /api/chat; обработка «не запущен» (все 3 провайдера нужны к 0.99)
-- [x] P0 `prompt.rs`: промпты translate/direct (порт legacy: контекст ±N, char tag, правила тегов/переменных, ONLY output)
+- [x] P0 `gemini.rs`: REST v1beta list models (generateContent-фильтр) + generateContent, safety BLOCK_NONE, ретраи×3, backoff; reasoning через thinkingConfig.thinkingBudget
+- [x] P0 `openai_compat.rs`: base_url + key, /v1/chat/completions, list /v1/models; reasoning — best-effort поля (reasoning_effort/reasoning/thinking/enable_thinking)
+- [x] P0 `http.rs`: общий HTTP-клиент с браузерным User-Agent (Google gtx / Cloudflare без него блокируют); детект HTML-страниц в ошибках
+- [x] P0 `provider.rs`: enum Reasoning (Auto/Off/Low/Medium/High) + параметр refine
+- [x] P0 `prompt.rs`: промпты translate/direct, system/user-разнос (порт legacy: контекст ±N, char tag, правила тегов/переменных, ONLY output)
 - [x] P0 `gtranslate.rs`: REST translate_a/single (client=gtx); ретраи; статическая таблица языков (ru/en-имена)
 - [x] P0 `batch.rs`: batch Google Translate — sequential с delay, cancel-токен, отчёт (success/errors/warnings/details); batch AI-перевод через LLM — Фаза 6
 - [x] P1 `netmon.rs`: фоновый монитор сети TTL 30 с, событие app://net_status
-- [x] P0 Тесты: sanitize, validate_vars, prompt-сборка, классификация ошибок (без сети) — 54 теста
+- [x] P0 Удалён `ollama.rs` (провайдер Ollama исключён из scope 0.99)
+- [x] P0 Тесты: sanitize, validate_vars, prompt-сборка, классификация ошибок, reasoning/chat-body/http (без сети)
 - [ ] P2 wiremock-тесты HTTP-слоя провайдеров
 
 #### src-tauri
-- [x] P0 Команды ai_providers, ai_list_models (кэш 5 мин), ai_refine
+- [x] P0 Команды ai_providers, ai_list_models (кэш 5 мин), ai_refine (+reasoning)
 - [x] P0 Команды translate_languages, translate_text, translate_batch (+job), translate_batch_cancel
-- [x] P0 Настройки провайдеров: default_provider/model, openai_base_url, ollama_url
+- [x] P0 Настройки провайдеров: default_provider/model/reasoning, openai_base_url (schema_version 3; ollama_url удалён)
 - [x] P0 `apikey_set/status/delete` через keyring; маска `...abcd` в статусе; никогда не логировать
 - [x] P0 События job://item_updated → точечное обновление таблицы фронтом
-- [x] P1 Интеграционные тесты ai/translate-команд (mock-рантайм Tauri) — 7 новых
+- [x] P1 Интеграционные тесты ai/translate-команд (mock-рантайм Tauri)
 
 **Критерий этапа 4.1**: `cargo test --workspace` зелёный; все команды ARCH §5.4
 зарегистрированы; ключи только в keyring; batch-перевод работает job'ом с отменой.
-*(Выполнено: 54 теста rpy-ai + 34 lib + 30 интеграционных rpy-app; fmt/clippy -D warnings чистые.
+*(Выполнено: 59 тестов rpy-ai + 35 lib + 30 интеграционных rpy-app; fmt/clippy -D warnings чистые.
 Ручная проверка провайдеров с реальными ключами — вместе с этапом 4.2.)*
 
 ### Этап 4.2 — Фронтенд ✅
 
 - [x] P0 ApiKeyDialog (провайдер, ключ, show/hide, удаление с подтверждением)
 - [x] P0 SettingsDialog: секция AI (провайдер, endpoint, модель, кнопка API Keys…)
-- [x] P0 TopBar: выбор Target/Source языка (статическая таблица), провайдер, модель (кэш list)
+- [x] P0 TopBar: выбор Target/Source языка (статическая таблица), провайдер, модель (кэш list), режим reasoning (persist)
 - [x] P0 AIEditDialog: Original/Current/Instruction/Suggestion/Apply (+предупреждение переменных)
 - [x] P0 TranslateDialog: source/target отображение, Translate, Apply (+переменные)
 - [x] P0 BatchProgressDialog: прогресс, Cancel, итоговый отчёт (details ≤10) — batch GT
@@ -259,11 +261,11 @@ Definition of Done: код + тесты + clippy/eslint чистые (см. PLAN
 - [x] P1 vitest: job-store, ai-store, диалоговая логика (+vars, +ipc-маппинги) — 71 тест
 
 #### Ручные проверки (после этапа 4.2)
-- [ ] P0 Ручной прогон: refine на Gemini/OpenAI-compat/Ollama (translate/direct), GT single, GT batch 20 строк + отмена
-- [ ] P1 Ollama-прогон refine на локальной модели
+- [ ] P0 Ручной прогон: refine на Gemini/OpenAI-compat (translate/direct, все режимы reasoning), GT single, GT batch 20 строк + отмена
 
-**Milestone M4 (scope 0.99)**: AI refine на трёх провайдерах и Google Translate
-(single+batch) работают end-to-end; ключи в keychain; batch отменяется; UI не блокируется.
+**Milestone M4 (scope 0.99)**: AI refine на обоих провайдерах (Gemini/OpenAI-compat)
+и Google Translate (single+batch) работают end-to-end; ключи в keychain; batch
+отменяется; UI не блокируется.
 
 ---
 

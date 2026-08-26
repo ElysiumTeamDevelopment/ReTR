@@ -1,6 +1,6 @@
 [package]
 name = "rpy-ai"
-description = "AI providers (Gemini/OpenAI-compat/Ollama), Google Translate, batch engine"
+description = "AI providers (Gemini/OpenAI-compat), Google Translate, batch engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use rpy_ai::Reasoning;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -41,8 +42,8 @@ pub struct Settings {
     pub default_target_language: String,
     pub default_provider: Option<String>,
     pub default_model: String,
+    pub default_reasoning: Reasoning,
     pub openai_base_url: Option<String>,
-    pub ollama_url: String,
     pub use_detected_target_lang: bool,
     pub auto_prepare_project: bool,
     pub context_lines: u32,
@@ -57,15 +58,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             // null: спросить при первом запуске (welcome, как в legacy).
             mode_selection_method: None,
             default_source_language: "en".into(),
             default_target_language: "ru".into(),
             default_provider: Some("gemini".into()),
             default_model: "gemini-2.0-flash".into(),
+            default_reasoning: Reasoning::Auto,
             openai_base_url: None,
-            ollama_url: "http://localhost:11434".into(),
             use_detected_target_lang: true,
             auto_prepare_project: true,
             context_lines: 15,
@@ -241,13 +242,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_settings_match_schema_v2() {
+    fn default_settings_match_schema_v3() {
         let s = Settings::default();
-        assert_eq!(s.schema_version, 2);
+        assert_eq!(s.schema_version, 3);
         let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["schema_version"], 3);
         assert!(v["mode_selection_method"].is_null());
+        assert_eq!(v["default_reasoning"], "auto");
+        assert!(v.get("ollama_url").is_none());
         assert_eq!(v["window"]["w"], 1200);
+    }
+
+    #[test]
+    fn old_settings_with_ollama_url_still_load() {
+        let json = r#"{"schema_version":2,"ollama_url":"http://localhost:11434"}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.default_reasoning, Reasoning::Auto);
+        assert_eq!(s.default_provider.as_deref(), Some("gemini"));
     }
 
     #[test]

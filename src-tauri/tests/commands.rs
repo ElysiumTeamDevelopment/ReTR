@@ -632,7 +632,8 @@ fn settings_get_set_persist() {
     let (_app, webview) = build_app(Some(cfg.clone()));
 
     let got: Value = invoke_ok(&webview, "settings_get", Value::Null);
-    assert_eq!(got["settings"]["schema_version"], 2);
+    assert_eq!(got["settings"]["schema_version"], 3);
+    assert_eq!(got["settings"]["default_reasoning"], "auto");
 
     let set: Value = invoke_ok(
         &webview,
@@ -1121,7 +1122,7 @@ fn apikey_validates_provider_and_key() {
     );
     assert_eq!(err["code"], "E_VALIDATION");
 
-    // Ollama работает без ключа — сохранение ключа отклоняется.
+    // Ollama удалён из провайдеров — сохраняется как «неизвестный».
     let err = invoke_err(
         &webview,
         "apikey_set",
@@ -1143,13 +1144,11 @@ fn ai_providers_reflects_keyring_and_settings() {
 
     let res: Value = invoke_ok(&webview, "ai_providers", Value::Null);
     let providers = res["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 3);
+    assert_eq!(providers.len(), 2);
     let by_id = |id: &str| providers.iter().find(|p| p["id"] == id).unwrap().clone();
 
     assert_eq!(by_id("gemini")["configured"], false);
     assert_eq!(by_id("openai_compat")["configured"], false);
-    // Ollama не требует ключа — всегда configured.
-    assert_eq!(by_id("ollama")["configured"], true);
 
     invoke_ok::<Value>(
         &webview,
@@ -1232,6 +1231,30 @@ fn ai_refine_validates_inputs() {
         json!({
             "doc_id": doc_id, "item_id": item_id,
             "instruction": "покороче", "provider": "gemini", "model": ""
+        }),
+    );
+    assert_eq!(err["code"], "E_AUTH");
+
+    // Reasoning принимается (off) — та же ветка E_AUTH, без ошибки валидации.
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": item_id,
+            "instruction": "покороче", "provider": "gemini", "model": "",
+            "reasoning": "off"
+        }),
+    );
+    assert_eq!(err["code"], "E_AUTH");
+
+    // Неизвестный reasoning не роняет команду (fallback на настройку/_auto).
+    let err = invoke_err(
+        &webview,
+        "ai_refine",
+        json!({
+            "doc_id": doc_id, "item_id": item_id,
+            "instruction": "покороче", "provider": "gemini", "model": "",
+            "reasoning": "bogus"
         }),
     );
     assert_eq!(err["code"], "E_AUTH");

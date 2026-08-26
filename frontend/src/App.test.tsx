@@ -32,14 +32,14 @@ const fixtures = vi.hoisted(() => {
     modified: false,
   };
   const settings = {
-    schema_version: 2,
+    schema_version: 3,
     mode_selection_method: "auto",
     default_source_language: "en",
     default_target_language: "ru",
     default_provider: null,
     default_model: "",
+    default_reasoning: "auto",
     openai_base_url: null,
-    ollama_url: "http://localhost:11434",
     use_detected_target_lang: true,
     auto_prepare_project: true,
     context_lines: 15,

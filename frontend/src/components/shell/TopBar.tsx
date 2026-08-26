@@ -1,5 +1,5 @@
-import type { ProviderId } from "../../api/types";
-import { PROVIDERS, useAiStore } from "../../store/ai";
+import type { ProviderId, ReasoningMode } from "../../api/types";
+import { PROVIDERS, REASONING_MODES, useAiStore } from "../../store/ai";
 
 /** Панель глобальных настроек перевода/ИИ (паритет legacy «Global Settings»). */
 export function TopBar() {
@@ -76,6 +76,20 @@ export function TopBar() {
                 {m}
               </option>
             ))}
+        </select>
+      </label>
+      <label className="top-bar-field">
+        <span>Reasoning:</span>
+        <select
+          value={ai.reasoning}
+          title="Reasoning (chain-of-thought) effort for AI providers that support it. Off speeds up models that otherwise think for a long time."
+          onChange={(e) => void ai.setReasoning(e.target.value as ReasoningMode)}
+        >
+          {REASONING_MODES.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
         </select>
       </label>
       <button

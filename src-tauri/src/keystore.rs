@@ -11,7 +11,7 @@ use crate::lock;
 pub const KEYRING_SERVICE: &str = "rpyedit";
 
 /// Известные провайдеры (id совпадают с ARCH §5.4).
-pub const PROVIDERS: &[&str] = &["gemini", "openai_compat", "ollama"];
+pub const PROVIDERS: &[&str] = &["gemini", "openai_compat"];
 
 pub fn is_known_provider(id: &str) -> bool {
     PROVIDERS.contains(&id)
@@ -124,7 +124,7 @@ mod tests {
     fn known_providers() {
         assert!(is_known_provider("gemini"));
         assert!(is_known_provider("openai_compat"));
-        assert!(is_known_provider("ollama"));
+        assert!(!is_known_provider("ollama"));
         assert!(!is_known_provider("unknown"));
     }
 }

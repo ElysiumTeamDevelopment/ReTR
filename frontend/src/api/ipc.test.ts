@@ -69,15 +69,16 @@ describe("api ipc wrappers", () => {
     });
   });
 
-  it("ai_refine maps doc/item/instruction/provider/model", async () => {
+  it("ai_refine maps doc/item/instruction/provider/model/reasoning", async () => {
     invokeMock.mockResolvedValue({ suggestion: "x", warnings: [] });
-    await api.aiRefine(3, 7, "fix it", "ollama", "llama3");
+    await api.aiRefine(3, 7, "fix it", "gemini", "gemini-2.0-flash", "low");
     expect(invokeMock).toHaveBeenCalledWith("ai_refine", {
       doc_id: 3,
       item_id: 7,
       instruction: "fix it",
-      provider: "ollama",
-      model: "llama3",
+      provider: "gemini",
+      model: "gemini-2.0-flash",
+      reasoning: "low",
     });
   });
 

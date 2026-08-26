@@ -56,6 +56,7 @@ export function AiEditDialog() {
         instruction.trim() || DEFAULT_INSTRUCTION,
         ai.provider,
         ai.model,
+        ai.reasoning,
       );
       setSuggestion(res.suggestion);
       setWarnings(res.warnings);

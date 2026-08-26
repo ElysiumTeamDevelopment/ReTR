@@ -2,18 +2,33 @@
 
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
-import type { Language, ProviderId, ProviderInfo } from "../api/types";
+import type { Language, ProviderId, ProviderInfo, ReasoningMode } from "../api/types";
 import { useSettingsStore, settingsRef } from "./settings";
 import { useUiStore } from "./ui";
 
 export const PROVIDERS: { id: ProviderId; label: string }[] = [
   { id: "gemini", label: "Google Gemini" },
   { id: "openai_compat", label: "OpenAI-compatible" },
-  { id: "ollama", label: "Ollama (local)" },
+];
+
+export const REASONING_MODES: { id: ReasoningMode; label: string }[] = [
+  { id: "auto", label: "Auto (model default)" },
+  { id: "off", label: "Off (fast)" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
 ];
 
 export function providerLabel(id: ProviderId): string {
   return PROVIDERS.find((p) => p.id === id)?.label ?? id;
+}
+
+function normalizeProvider(id: string | null | undefined): ProviderId {
+  return PROVIDERS.some((p) => p.id === id) ? (id as ProviderId) : "gemini";
+}
+
+function normalizeReasoning(id: string | null | undefined): ReasoningMode {
+  return REASONING_MODES.some((m) => m.id === id) ? (id as ReasoningMode) : "auto";
 }
 
 interface AiState {
@@ -23,6 +38,7 @@ interface AiState {
   model: string;
   models: string[];
   modelsLoading: boolean;
+  reasoning: ReasoningMode;
   sourceLang: string;
   targetLang: string;
   netOnline: boolean | null;
@@ -33,6 +49,7 @@ interface AiState {
   loadModels: (provider?: ProviderId) => Promise<void>;
   setProvider: (provider: ProviderId) => Promise<void>;
   setModel: (model: string) => Promise<void>;
+  setReasoning: (mode: ReasoningMode) => Promise<void>;
   setSourceLang: (code: string) => Promise<void>;
   setTargetLang: (code: string) => Promise<void>;
   setNetStatus: (online: boolean) => void;
@@ -55,16 +72,20 @@ export const useAiStore = create<AiState>()((set, get) => ({
   model: "",
   models: [],
   modelsLoading: false,
+  reasoning: "auto",
   sourceLang: "en",
   targetLang: "ru",
   netOnline: null,
 
   init: async () => {
     const settings = settingsRef();
-    const provider = (settings?.default_provider as ProviderId | null) ?? "gemini";
+    // Провайдер из настроек может оказаться устаревшим (например, удалённый
+    // ollama) — нормализуем к известному.
+    const provider = normalizeProvider(settings?.default_provider);
     set({
       provider,
       model: settings?.default_model ?? "",
+      reasoning: normalizeReasoning(settings?.default_reasoning),
       sourceLang: settings?.default_source_language ?? "en",
       targetLang: settings?.default_target_language ?? "ru",
     });
@@ -127,6 +148,11 @@ export const useAiStore = create<AiState>()((set, get) => ({
     await useSettingsStore.getState().setPatch({ default_model: model });
   },
 
+  setReasoning: async (mode) => {
+    set({ reasoning: mode });
+    await useSettingsStore.getState().setPatch({ default_reasoning: mode });
+  },
+
   setSourceLang: async (code) => {
     set({ sourceLang: code });
     await useSettingsStore.getState().setPatch({ default_source_language: code });
@@ -141,8 +167,6 @@ export const useAiStore = create<AiState>()((set, get) => ({
 
   isConfigured: (provider) => {
     const id = provider ?? get().provider;
-    // Ollama не требует ключа; остальные — по флагу из ai_providers.
-    if (id === "ollama") return true;
     return get().providers.find((p) => p.id === id)?.configured ?? false;
   },
 }));

@@ -39,11 +39,6 @@ fn validate_key_provider(provider: &str) -> Result<(), AppError> {
             "unknown provider: {provider}"
         )));
     }
-    if provider == "ollama" {
-        return Err(AppError::Validation(
-            "ollama does not require an API key".to_string(),
-        ));
-    }
     Ok(())
 }
 

@@ -20,6 +20,7 @@ import type {
   ProjectPrepareOk,
   ProvidersOk,
   ProviderId,
+  ReasoningMode,
   RefineOk,
   ReplaceAllOk,
   ReplaceOneOk,
@@ -170,6 +171,7 @@ export const api = {
     instruction: string,
     provider: ProviderId,
     model: string,
+    reasoning: ReasoningMode,
   ) =>
     call<RefineOk>("ai_refine", {
       doc_id: docId,
@@ -177,6 +179,7 @@ export const api = {
       instruction,
       provider,
       model,
+      reasoning,
     }),
 
   translateLanguages: () => call<LanguagesOk>("translate_languages"),

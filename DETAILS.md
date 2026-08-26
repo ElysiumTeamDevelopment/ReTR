@@ -408,6 +408,58 @@
   если текущая модель не в списке — показывается отдельным пунктом.
 
 **Осталось по этапу 4.2:**
-- Ручные прогоны с реальными ключами (Gemini/OpenAI-compat/Ollama refine, GT single,
+- Ручные прогоны с реальными ключами (Gemini/OpenAI-compat refine, GT single,
   GT batch 20 строк + отмена) — `npm run tauri dev`.
 - Визуальная проверка TopBar/диалогов (визуальный прогон GUI Фазы 2/3 ещё не закрыт).
+
+---
+
+## Заметки сессии (Фаза 4, фиксы: User-Agent, удаление Ollama, reasoning)
+
+**Претензии пользователя и принятые решения:**
+
+1. **Google Translate «rate limit / страница Sorry…» и Cloudflare-страницы на
+   OpenAI-compat.** Причина: все HTTP-клиенты создавались `reqwest::Client::new()`
+   и слали `User-Agent: reqwest/…`, который Google gtx и Cloudflare-защита
+   блокируют. Решение — новый модуль `rpy-ai::http` с общим клиентом
+   (`shared_client()`): браузерный User-Agent (Chrome) + `connect_timeout` 15 с;
+   используется в gemini/openai_compat/gtranslate. Дополнительно в
+   `provider::classify_http_error` и `gtranslate` добавлен детект HTML-страниц
+   (`looks_like_html`): вместо куска разметки в тост попадает короткое сообщение
+   «server returned an HTML … page — likely bot protection or rate limit», а
+   успешный по статусу HTML-ответ gtx трактуется как `RateLimit`.
+
+2. **Ollama удалён из scope 0.99** (нет возможности протестировать). Удалены
+   `crates/rpy-ai/src/ollama.rs`, ветки `build_provider`/`ai_providers`,
+   спец-случай в `apikey_*` и `keystore::PROVIDERS`, поле `ollama_url` в
+   настройках, весь фронтенд (PROVIDERS, isConfigured, SettingsDialog,
+   ApiKeyDialog). `PROVIDERS = ["gemini", "openai_compat"]`.
+
+3. **Reasoning-режимы для CoT-моделей** («долго думают и выдают чушь»). Добавлен
+   `rpy_ai::provider::Reasoning` (`Auto/Off/Low/Medium/High`, serde lowercase,
+   `parse()` для строк с fallback на `Auto`):
+   - **Gemini** → `generationConfig.thinkingConfig.thinkingBudget`:
+     Off=0, Low=2048, Medium=8192, High=-1 (динамический), Auto → поле не шлётся.
+   - **OpenAI-compat** → best-effort набор vendor-полей разом (пользователь
+     использует несколько разных серверов): `reasoning_effort` (OpenAI/vLLM/LM Studio),
+     `reasoning` (OpenRouter), `thinking` (DeepSeek), `enable_thinking` (Qwen3).
+     Off шлёт только disable-поля без `reasoning_effort` (у OpenAI нет значения «off»).
+     Auto не шлёт ничего. Непонятные серверу поля обычно игнорируются.
+   - Промпт разнесён на **system** (роль + жёсткие правила: ONLY output, без
+     пояснений/кавычек/маркдауна, теги `{…}` и переменные `[…]` не трогать) и
+     **user** (данные: original/current/instruction/context). Gemini — `systemInstruction`,
+     OpenAI-compat — первое сообщение `role: system`.
+
+**Миграция настроек:** `schema_version` поднят 2 → 3; добавлено `default_reasoning`
+(default `auto`), удалено `ollama_url`. Старые settings.json читаются: serde
+игнорирует неизвестные поля, `default_reasoning` добирается из default;
+`default_provider: "ollama"` на фронте нормализуется к `gemini`
+(`normalizeProvider`/`normalizeReasoning` в `store/ai.ts`).
+
+**UI:** селектор Reasoning в TopBar (рядом с моделью, persist в `default_reasoning`)
+и в SettingsDialog; `ai_refine` принимает опциональный `reasoning` (пусто → настройка).
+
+**Верификация:** `cargo test --workspace` (59 rpy-ai + 35 lib + 30 интеграционных
+rpy-app), `cargo fmt`, `cargo clippy -- -D warnings`; фронтенд — typecheck/eslint/
+prettier/vite build/vitest (71 тест) — всё зелёное. Ручные прогоны провайдеров с
+реальными ключами и проверка reasoning — следующим шагом (см. TODO Фаза 4).

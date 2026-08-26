@@ -5,9 +5,43 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::prompt::{ContextLine, PromptMode};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reasoning {
+    #[default]
+    Auto,
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl Reasoning {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
 
 /// Классифицированная ошибка ИИ/перевода (ARCH §5 коды: E_AUTH, E_NETWORK,
 /// E_RATE_LIMIT, E_MODEL_NOT_FOUND, E_BLOCKED).
@@ -53,6 +87,7 @@ pub struct RefineRequest {
     pub target_lang: String,
     pub character_tag: Option<String>,
     pub context: Vec<ContextLine>,
+    pub reasoning: Reasoning,
 }
 
 impl<'a> From<&'a RefineRequest> for crate::prompt::RefineInput<'a> {
@@ -139,9 +174,33 @@ fn extract_error_message(body: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Похоже на HTML-страницу (страницы блокировки Google/Cloudflare вместо JSON).
+pub fn looks_like_html(body: &str) -> bool {
+    let head: String = body
+        .trim_start()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head")
+}
+
 /// Классификация HTTP-ошибки: статус-код первичен, затем ключевые слова legacy.
+/// HTML-страницы вместо JSON дают короткое понятное сообщение, а не кусок разметки.
 pub fn classify_http_error(status: Option<u16>, body: &str) -> AiError {
-    let message = extract_error_message(body).unwrap_or_else(|| body.to_string());
+    let message = if looks_like_html(body) {
+        match status {
+            Some(code) => format!(
+                "server returned an HTML error page (HTTP {code}) instead of JSON — \
+                 likely bot protection or rate limit"
+            ),
+            None => "server returned an HTML page instead of JSON — \
+                     likely bot protection or rate limit"
+                .to_string(),
+        }
+    } else {
+        extract_error_message(body).unwrap_or_else(|| body.to_string())
+    };
     let trimmed: String = if message.chars().count() > 300 {
         format!("{}…", message.chars().take(300).collect::<String>())
     } else {
@@ -312,6 +371,49 @@ mod tests {
         .await;
         assert!(matches!(res, Err(AiError::Other(_))));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn html_body_gives_short_message() {
+        let body = "<!DOCTYPE html><html><head><title>Sorry...</title></head><body>Our systems \
+            have detected unusual traffic from your computer network.</body></html>";
+        let err = classify_http_error(Some(429), body);
+        assert!(matches!(err, AiError::RateLimit(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("HTML error page (HTTP 429)"));
+        assert!(!msg.contains("<html>"));
+
+        let err = classify_http_error(None, "<html><body>Just a moment...</body></html>");
+        assert!(err.to_string().contains("HTML page instead of JSON"));
+    }
+
+    #[test]
+    fn looks_like_html_variants() {
+        assert!(looks_like_html("<!doctype html>..."));
+        assert!(looks_like_html("  <HTML>..."));
+        assert!(looks_like_html("<head>"));
+        assert!(!looks_like_html(r#"{"error": "x"}"#));
+        assert!(!looks_like_html("plain text"));
+    }
+
+    #[test]
+    fn reasoning_parse_known_and_unknown() {
+        assert_eq!(Reasoning::parse("off"), Reasoning::Off);
+        assert_eq!(Reasoning::parse(" Low "), Reasoning::Low);
+        assert_eq!(Reasoning::parse("MEDIUM"), Reasoning::Medium);
+        assert_eq!(Reasoning::parse("high"), Reasoning::High);
+        assert_eq!(Reasoning::parse("auto"), Reasoning::Auto);
+        assert_eq!(Reasoning::parse(""), Reasoning::Auto);
+        assert_eq!(Reasoning::parse("bogus"), Reasoning::Auto);
+        assert_eq!(Reasoning::High.as_str(), "high");
+        assert_eq!(Reasoning::default(), Reasoning::Auto);
+    }
+
+    #[test]
+    fn reasoning_serde_lowercase() {
+        let v: Reasoning = serde_json::from_str(r#""low""#).unwrap();
+        assert_eq!(v, Reasoning::Low);
+        assert_eq!(serde_json::to_string(&Reasoning::Off).unwrap(), r#""off""#);
     }
 
     #[test]

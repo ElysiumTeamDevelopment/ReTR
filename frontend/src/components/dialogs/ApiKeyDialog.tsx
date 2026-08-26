@@ -5,7 +5,7 @@ import { PROVIDERS, providerLabel, useAiStore } from "../../store/ai";
 import { useUiStore } from "../../store/ui";
 import { Modal } from "../common/Modal";
 
-/** Ключи — только в keyring (ARCH §6.6); ollama ключа не требует. */
+/** Ключи — только в keyring (ARCH §6.6). */
 const KEY_PROVIDERS: ProviderId[] = ["gemini", "openai_compat"];
 
 export function ApiKeyDialog() {
@@ -154,7 +154,6 @@ export function ApiKeyDialog() {
         <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
         Show key
       </label>
-      <p className="panel-hint">Ollama runs locally and does not require an API key.</p>
     </Modal>
   );
 }

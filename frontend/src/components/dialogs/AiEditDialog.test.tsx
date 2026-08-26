@@ -89,6 +89,7 @@ describe("AiEditDialog", () => {
       model: "gemini-2.0-flash",
       models: ["gemini-2.0-flash"],
       modelsLoading: false,
+      reasoning: "auto",
       sourceLang: "en",
       targetLang: "ru",
       netOnline: true,
@@ -119,6 +120,7 @@ describe("AiEditDialog", () => {
         expect.stringContaining("Improve the text"),
         "gemini",
         "gemini-2.0-flash",
+        "auto",
       ),
     );
     await waitFor(() => expect(screen.getByDisplayValue("Привет!")).toBeInTheDocument());
@@ -148,6 +150,7 @@ describe("AiEditDialog", () => {
         "Make it shorter",
         "gemini",
         "gemini-2.0-flash",
+        "auto",
       ),
     );
     await waitFor(() => expect(screen.getByText("missing variable: [x]")).toBeInTheDocument());

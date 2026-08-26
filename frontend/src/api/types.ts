@@ -165,6 +165,8 @@ export interface SessionStateOk {
 
 export type ModeMethod = "auto" | "manual";
 
+export type ReasoningMode = "auto" | "off" | "low" | "medium" | "high";
+
 export interface WindowSettings {
   w: number;
   h: number;
@@ -178,8 +180,8 @@ export interface Settings {
   default_target_language: string;
   default_provider: string | null;
   default_model: string;
+  default_reasoning: ReasoningMode;
   openai_base_url: string | null;
-  ollama_url: string;
   use_detected_target_lang: boolean;
   auto_prepare_project: boolean;
   context_lines: number;
@@ -247,7 +249,7 @@ export interface JobFinishedPayload {
 
 // --- Фаза 4: ИИ и перевод (ARCH §5.4, §5.5, scope 0.99) ---
 
-export type ProviderId = "gemini" | "openai_compat" | "ollama";
+export type ProviderId = "gemini" | "openai_compat";
 
 export interface ProviderInfo {
   id: ProviderId;

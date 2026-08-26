@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::prompt::build_refine_prompt;
+use crate::http::shared_client;
+use crate::prompt::{build_refine_prompt, RefinePrompt};
 use crate::provider::{
     classify_body_error, classify_http_error, classify_transport_error, with_retries, AiError,
-    AiProvider, RefineRequest,
+    AiProvider, Reasoning, RefineRequest,
 };
 
 pub struct OpenAiCompatProvider {
@@ -60,7 +61,7 @@ impl OpenAiCompatProvider {
     ) -> Self {
         let base = normalize_base_url(&base_url.into());
         Self {
-            client: reqwest::Client::new(),
+            client: shared_client().clone(),
             base_url: base,
             api_key: api_key.into(),
             model: model.into(),
@@ -93,13 +94,13 @@ impl OpenAiCompatProvider {
         Ok(models)
     }
 
-    async fn chat_once(&self, prompt: &str) -> Result<String, AiError> {
+    async fn chat_once(
+        &self,
+        prompt: &RefinePrompt,
+        reasoning: Reasoning,
+    ) -> Result<String, AiError> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let body = serde_json::json!({
-            "model": self.model,
-            "stream": false,
-            "messages": [{ "role": "user", "content": prompt }]
-        });
+        let body = chat_body(&self.model, prompt, reasoning);
         let resp = self
             .client
             .post(&url)
@@ -124,6 +125,42 @@ impl OpenAiCompatProvider {
             .ok_or_else(|| AiError::Blocked("empty response from model".to_string()))?;
         Ok(content)
     }
+}
+
+/// Reasoning-поля под основные OpenAI-совместимые серверы разом (best effort):
+/// `reasoning_effort` (OpenAI/vLLM/LM Studio), `reasoning` (OpenRouter),
+/// `thinking` (DeepSeek), `enable_thinking` (Qwen3). Непонятные серверу поля
+/// обычно игнорируются; Auto не шлёт ничего.
+fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            { "role": "system", "content": prompt.system },
+            { "role": "user", "content": prompt.user }
+        ]
+    });
+    match reasoning {
+        Reasoning::Auto => {}
+        Reasoning::Off => {
+            body["reasoning"] = serde_json::json!({ "enabled": false });
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            body["enable_thinking"] = serde_json::json!(false);
+        }
+        level => {
+            let effort = match level {
+                Reasoning::Low => "low",
+                Reasoning::Medium => "medium",
+                Reasoning::High => "high",
+                _ => unreachable!("handled above"),
+            };
+            body["reasoning_effort"] = serde_json::json!(effort);
+            body["reasoning"] = serde_json::json!({ "effort": effort });
+            body["thinking"] = serde_json::json!({ "type": "enabled" });
+            body["enable_thinking"] = serde_json::json!(true);
+        }
+    }
+    body
 }
 
 fn normalize_base_url(url: &str) -> String {
@@ -151,7 +188,10 @@ impl AiProvider for OpenAiCompatProvider {
         req: &'a RefineRequest,
     ) -> Pin<Box<dyn Future<Output = Result<String, AiError>> + Send + 'a>> {
         let prompt = build_refine_prompt(&req.into());
-        Box::pin(async move { with_retries(self.request_delay, || self.chat_once(&prompt)).await })
+        let reasoning = req.reasoning;
+        Box::pin(async move {
+            with_retries(self.request_delay, || self.chat_once(&prompt, reasoning)).await
+        })
     }
 }
 
@@ -186,6 +226,52 @@ mod tests {
         let mut ids: Vec<_> = parsed.data.into_iter().map(|m| m.id).collect();
         ids.sort();
         assert_eq!(ids, vec!["gpt-4o", "gpt-4o-mini"]);
+    }
+
+    fn sample_prompt() -> RefinePrompt {
+        RefinePrompt {
+            system: "SYSTEM".into(),
+            user: "USER".into(),
+        }
+    }
+
+    #[test]
+    fn chat_body_has_system_and_user_messages() {
+        let body = chat_body("m", &sample_prompt(), Reasoning::Auto);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "SYSTEM");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "USER");
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn chat_body_off_disables_vendor_fields() {
+        let body = chat_body("m", &sample_prompt(), Reasoning::Off);
+        assert_eq!(body["reasoning"]["enabled"], false);
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["enable_thinking"], false);
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn chat_body_levels_set_vendor_fields() {
+        for (level, effort) in [
+            (Reasoning::Low, "low"),
+            (Reasoning::Medium, "medium"),
+            (Reasoning::High, "high"),
+        ] {
+            let body = chat_body("m", &sample_prompt(), level);
+            assert_eq!(body["reasoning_effort"], effort);
+            assert_eq!(body["reasoning"]["effort"], effort);
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["enable_thinking"], true);
+        }
     }
 
     #[test]

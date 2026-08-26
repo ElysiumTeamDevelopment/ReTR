@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::prompt::build_refine_prompt;
+use crate::http::shared_client;
+use crate::prompt::{build_refine_prompt, RefinePrompt};
 use crate::provider::{
     classify_body_error, classify_http_error, classify_transport_error, with_retries, AiError,
-    AiProvider, RefineRequest,
+    AiProvider, Reasoning, RefineRequest,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -81,7 +82,7 @@ impl GeminiProvider {
         request_delay: Duration,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: shared_client().clone(),
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: api_key.into(),
             model: model.into(),
@@ -142,13 +143,18 @@ impl GeminiProvider {
         Ok(models)
     }
 
-    async fn generate_once(&self, prompt: &str) -> Result<String, AiError> {
+    async fn generate_once(
+        &self,
+        prompt: &RefinePrompt,
+        reasoning: Reasoning,
+    ) -> Result<String, AiError> {
         let url = format!(
             "{}/models/{}:generateContent?key={}",
             self.base_url, self.model, self.api_key
         );
-        let body = serde_json::json!({
-            "contents": [{ "parts": [{ "text": prompt }] }],
+        let mut body = serde_json::json!({
+            "contents": [{ "parts": [{ "text": prompt.user }] }],
+            "systemInstruction": { "parts": [{ "text": prompt.system }] },
             "safetySettings": [
                 { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
                 { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" },
@@ -156,6 +162,13 @@ impl GeminiProvider {
                 { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE" }
             ]
         });
+        // thinkingBudget: 0 — выключить, -1 — динамический (модель решает сама).
+        // Для Auto ничего не шлём — поведение модели по умолчанию.
+        if let Some(budget) = thinking_budget(reasoning) {
+            body["generationConfig"] = serde_json::json!({
+                "thinkingConfig": { "thinkingBudget": budget }
+            });
+        }
         let resp = self
             .client
             .post(&url)
@@ -198,6 +211,16 @@ impl GeminiProvider {
     }
 }
 
+fn thinking_budget(reasoning: Reasoning) -> Option<i64> {
+    match reasoning {
+        Reasoning::Auto => None,
+        Reasoning::Off => Some(0),
+        Reasoning::Low => Some(2048),
+        Reasoning::Medium => Some(8192),
+        Reasoning::High => Some(-1),
+    }
+}
+
 impl AiProvider for GeminiProvider {
     fn id(&self) -> &'static str {
         "gemini"
@@ -214,9 +237,13 @@ impl AiProvider for GeminiProvider {
         req: &'a RefineRequest,
     ) -> Pin<Box<dyn Future<Output = Result<String, AiError>> + Send + 'a>> {
         let prompt = build_refine_prompt(&req.into());
-        Box::pin(
-            async move { with_retries(self.request_delay, || self.generate_once(&prompt)).await },
-        )
+        let reasoning = req.reasoning;
+        Box::pin(async move {
+            with_retries(self.request_delay, || {
+                self.generate_once(&prompt, reasoning)
+            })
+            .await
+        })
     }
 }
 
@@ -276,9 +303,19 @@ mod tests {
             target_lang: "ru".into(),
             character_tag: None,
             context: vec![],
+            reasoning: Reasoning::Auto,
         };
         let input: crate::prompt::RefineInput<'_> = (&req).into();
         let p = build_refine_prompt(&input);
-        assert!(p.contains("Current Text:\n\"\"\"\nТекст\n\"\"\""));
+        assert!(p.user.contains("Current Text:\n\"\"\"\nТекст\n\"\"\""));
+    }
+
+    #[test]
+    fn thinking_budget_mapping() {
+        assert_eq!(thinking_budget(Reasoning::Auto), None);
+        assert_eq!(thinking_budget(Reasoning::Off), Some(0));
+        assert_eq!(thinking_budget(Reasoning::Low), Some(2048));
+        assert_eq!(thinking_budget(Reasoning::Medium), Some(8192));
+        assert_eq!(thinking_budget(Reasoning::High), Some(-1));
     }
 }

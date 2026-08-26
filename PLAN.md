@@ -25,8 +25,9 @@
 
 **Линии версий:**
 - **0.99** — первый публичный релиз: фазы 0–3 (редактор, проект, декомпиляция)
-  + минимальный ИИ/машинный перевод (фаза 4): Google Translate одиночный и batch;
-  AI refine через Gemini / OpenAI-совместимые / Ollama; ключи в keyring. Тег `v0.99.0`.
+   + минимальный ИИ/машинный перевод (фаза 4): Google Translate одиночный и batch;
+   AI refine через Gemini / OpenAI-совместимые; выбор режима reasoning; ключи в keyring.
+   Тег `v0.99.0`.
 - **1.X** — «глубокий» перевод (фаза 6): batch AI-перевод файла/проекта через LLM,
   глоссарии персонажей/терминов, память переводов и консистентность.
   TMX/PO-обмен и diff-view — будущий бэклог (§8).
@@ -40,8 +41,9 @@
 1. Портирование функциональности legacy без переноса её багов.
 2. Надёжный lossless-парсер Ren'Py с roundtrip-гарантией (файл не портится при сохранении).
 3. Всю тяжёлую работу (сеть, парсинг, декомпиляция) выполнять асинхронно в Rust-бэкенде.
-4. ИИ-помощь (scope 0.99): refine текста через Gemini / OpenAI-совместимые API /
-   Ollama; Google Translate для быстрого перевода (одиночного и пакетного).
+4. ИИ-помощь (scope 0.99): refine текста через Gemini / OpenAI-совместимые API
+   (с выбором режима reasoning); Google Translate для быстрого перевода
+   (одиночного и пакетного).
 
 ### 1.1. Не-цели (0.99)
 
@@ -128,15 +130,15 @@
 отчёт processed/skipped/errors совпадает по смыслу с legacy.
 
 ### M4 — ИИ и перевод 0.99 (Фаза 4, ~5–7 дней)
-- AI refine через все три провайдера (Gemini / OpenAI-compat / Ollama),
-  Google Translate (одиночный + batch) — минимальный scope первого релиза.
+- AI refine через обоих провайдеров (Gemini / OpenAI-compat) с выбором режима
+  reasoning, Google Translate (одиночный + batch) — минимальный scope первого релиза.
 - Фаза разбита на два этапа: **4.1 — бэкенд** (rpy-ai + src-tauri, без UI) и
   **4.2 — фронтенд** (диалоги/панели поверх готовых команд).
 
 Критерий этапа 4.1: `cargo test --workspace` зелёный; команды ARCH §5.4 работают;
 ключи в keyring; GT batch — job с отменой и точечными событиями.
-Критерий этапа 4.2: AI-диалог работает со всеми тремя провайдерами; GT batch
-с прогрессом и отменой; ошибки сети/авторизации дают понятные сообщения;
+Критерий этапа 4.2: AI-диалог работает с обоими провайдерами (Gemini / OpenAI-compat);
+GT batch с прогрессом и отменой; ошибки сети/авторизации дают понятные сообщения;
 нет блокировок UI.
 
 ### M5 — Релиз 0.99 (Фаза 5, ~4–5 дней)
@@ -233,13 +235,18 @@ Playwright-сценарии зелёные, тег `v0.99.0`.
 #### Этап 4.1 — Бэкенд (rpy-ai + src-tauri)
 1. `rpy-ai::provider`: trait'ы `AiProvider`, `TranslateProvider`; ошибки с классификацией
    (Auth/Network/RateLimit/ModelNotFound/Blocked/Other) — портировать ключевые слова
-   legacy в типизированные коды.
+   legacy в типизированные коды. Общий HTTP-клиент с браузерным User-Agent (без него
+   Google gtx и Cloudflare-эндпоинты отвечают страницами блокировки) и детект
+   HTML-страниц в ошибках.
 2. GeminiProvider: REST `generativelanguage.googleapis.com` (list models, generateContent),
-   safety settings BLOCK_NONE, ретраи (3 попытки, backoff), rate-limit delay из настроек.
-3. OpenAiCompatProvider: base_url + api_key (для OpenAI-совместимых и локальных серверов).
-4. OllamaProvider: `localhost:11434` (/api/tags, /api/generate или /api/chat).
-5. Prompt builder: порт промптов legacy (translate/direct варианты, контекст ±N строк,
-   character tag, правила сохранения `{тегов}` и `[переменных]`, «ONLY output text»).
+   safety settings BLOCK_NONE, ретраи (3 попытки, backoff), rate-limit delay из настроек;
+   reasoning через `generationConfig.thinkingConfig.thinkingBudget`.
+3. OpenAiCompatProvider: base_url + api_key (для OpenAI-совместимых серверов);
+   reasoning — best-effort поля `reasoning_effort`/`reasoning`/`thinking`/`enable_thinking`.
+4. Prompt builder: system/user-разнос (роль+правила в system, данные в user); порт
+   промптов legacy (translate/direct варианты, контекст ±N строк, character tag,
+   правила сохранения `{тегов}` и `[переменных]`, «ONLY output text»).
+5. `rpy-ai::provider::Reasoning`: enum Auto/Off/Low/Medium/High, параметр `ai_refine`.
 6. GoogleTranslateProvider: REST-эндпоинт `translate.googleapis.com/translate_a/single`
    (client=gtx); список языков — статическая таблица (не сетевой вызов при старте!).
 7. Batch-движок **Google Translate** (`translate_batch`): job_id, cancel-токен,
@@ -248,7 +255,7 @@ Playwright-сценарии зелёные, тег `v0.99.0`.
 8. Команды IPC: `ai_providers`, `ai_list_models` (кэш 5 мин), `ai_refine`,
    `translate_languages`, `translate_text`, `translate_batch` (+cancel),
    `apikey_set/status/delete` (keyring); событие `job://item_updated`.
-9. Настройки провайдеров: default_provider/model, openai_base_url, ollama_url.
+9. Настройки провайдеров: default_provider/model/reasoning, openai_base_url.
 10. Статус сети: фоновый монитор (TTL 30 c), событие `app://net-status`.
 11. Тесты: sanitize/validate_vars/prompt/классификация ошибок; интеграционные
     тесты команд (mock-рантайм Tauri).
@@ -259,11 +266,13 @@ Playwright-сценарии зелёные, тег `v0.99.0`.
 13. `translate_text` + GoogleTranslateDialog.
 14. Настройки провайдеров: UI-экран (провайдер, endpoint, модель, ключ — только в keyring),
     ApiKeyDialog.
-15. TopBar: выбор языков (статическая таблица) и модели (кэш `ai_list_models`).
+15. TopBar: выбор языков (статическая таблица), модели (кэш `ai_list_models`) и режима
+    reasoning (persist в `default_reasoning`).
 16. BatchProgressDialog: прогресс, Cancel, итоговый отчёт batch GT.
 
-Scope 0.99: все три LLM-провайдера нужны к первому релизу; batch — только
-Google Translate. «Глубокий» перевод (batch AI, глоссарии, память переводов) — фаза 6.
+Scope 0.99: оба LLM-провайдера (Gemini, OpenAI-compat) нужны к первому релизу;
+batch — только Google Translate. «Глубокий» перевод (batch AI, глоссарии, память
+переводов) — фаза 6.
 
 ### Фаза 5 — Полировка и релиз
 1. i18n: вынести все строки (ru/en); язык из настройки/ОС.

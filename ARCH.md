@@ -64,19 +64,19 @@ rpyedit/
 │  ├─ rpy-rpa/
 │  │  ├─ src/ (lib.rs, header.rs, pickle_subset.rs, extract.rs)
 │  │  └─ tests/ (+ генератор синтетических .rpa)
-│  └─ rpy-ai/
-│     ├─ src/
-│     │  ├─ lib.rs
-│     │  ├─ provider.rs       # trait'ы + классификация ошибок
-│     │  ├─ gemini.rs         # REST v1beta
-│     │  ├─ openai_compat.rs  # любой /v1/chat/completions-совместимый API
-│     │  ├─ ollama.rs
-│     │  ├─ gtranslate.rs     # client=gtx REST + статическая таблица языков
-│     │  ├─ prompt.rs         # сборка промптов (translate/direct)
-│     │  ├─ batch.rs          # job-движок перевода
-│     │  ├─ sanitize.rs       # очистка ответа модели, validate_vars
-│     │  └─ netmon.rs         # кэш статуса сети (TTL)
-│     └─ tests/
+ │  └─ rpy-ai/
+ │     ├─ src/
+ │     │  ├─ lib.rs
+ │     │  ├─ provider.rs       # trait'ы + классификация ошибок + Reasoning
+ │     │  ├─ http.rs           # общий HTTP-клиент (браузерный User-Agent)
+ │     │  ├─ gemini.rs         # REST v1beta
+ │     │  ├─ openai_compat.rs  # любой /v1/chat/completions-совместимый API
+ │     │  ├─ gtranslate.rs     # client=gtx REST + статическая таблица языков
+ │     │  ├─ prompt.rs         # сборка промптов (translate/direct, system/user)
+ │     │  ├─ batch.rs          # job-движок перевода
+ │     │  ├─ sanitize.rs       # очистка ответа модели, validate_vars
+ │     │  └─ netmon.rs         # кэш статуса сети (TTL)
+ │     └─ tests/
 ├─ src-tauri/
 │  ├─ Cargo.toml
 │  ├─ tauri.conf.json
@@ -373,9 +373,9 @@ unrpa_available, unrpyc_available, duration_ms }`.
 
 ### 5.4. ИИ / перевод (`commands/ai.rs`, `commands/translate.rs`) — scope 0.99
 
-| `ai_providers` | — | `[{ id: "gemini"\|"openai_compat"\|"ollama", configured: bool, models_cached? }]` |
+| `ai_providers` | — | `[{ id: "gemini"\|"openai_compat", configured: bool, models_cached? }]` |
 | `ai_list_models` | `provider` | `{ models: String[] }` (кэш 5 мин) |
-| `ai_refine` | `doc_id, item_id, instruction, provider, model` | `{ suggestion }` — контекст собирается в Rust (`prompt.rs`, ±`context_lines`) |
+| `ai_refine` | `doc_id, item_id, instruction, provider, model, reasoning?` | `{ suggestion }` — контекст собирается в Rust (`prompt.rs`, ±`context_lines`); `reasoning` = `auto\|off\|low\|medium\|high` (пусто/нет → настройка `default_reasoning`) |
 | `translate_languages` | — | `{ languages: [{ code, name }] }` (статическая таблица) |
 | `translate_text` | `text, source, target` | `{ translation }` |
 | `translate_batch` | `doc_id, item_ids[], source, target` | `{ job_id }` — в 0.99 выполняется через Google Translate |
@@ -452,18 +452,18 @@ DocId монотонно растёт; закрытие вкладки удал�
 
 ## 7. Настройки
 
-### 7.1. Схема (`Settings`, serde, версия `schema_version: 2`)
+### 7.1. Схема (`Settings`, serde, версия `schema_version: 3`)
 
 ```jsonc
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "mode_selection_method": "auto",        // "auto" | "manual" | null (спросить при первом запуске)
   "default_source_language": "en",
   "default_target_language": "ru",
-  "default_provider": "gemini",           // gemini | openai_compat | ollama | null
+  "default_provider": "gemini",           // gemini | openai_compat | null
   "default_model": "gemini-2.0-flash",
+  "default_reasoning": "auto",            // auto | off | low | medium | high
   "openai_base_url": null,                // для openai_compat
-  "ollama_url": "http://localhost:11434",
   "use_detected_target_lang": true,
   "auto_prepare_project": true,
   "context_lines": 15,

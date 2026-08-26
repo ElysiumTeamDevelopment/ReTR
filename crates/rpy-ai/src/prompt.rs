@@ -123,59 +123,77 @@ fn render_context(mode: PromptMode, input: &RefineInput<'_>) -> String {
     out
 }
 
-/// Полный промпт refine (translate/direct варианты — дословный порт legacy).
-pub fn build_refine_prompt(input: &RefineInput<'_>) -> String {
+/// Промпт refine, разнесённый на системное сообщение (роль + правила) и
+/// пользовательское (данные: тексты, инструкция, контекст).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefinePrompt {
+    pub system: String,
+    pub user: String,
+}
+
+pub fn build_refine_prompt(input: &RefineInput<'_>) -> RefinePrompt {
     let character_info = match input.character_tag {
         Some(tag) => format!("The character speaking is '{tag}'."),
         None => "This is narration or menu text.".to_string(),
     };
     let context_prompt = render_context(input.mode, input);
+    let output_rule = match input.mode {
+        PromptMode::Translate => "Output ONLY the refined translation text",
+        PromptMode::Direct => "Output ONLY the refined text",
+    };
     let constraints = format!(
         "Constraints:\n\
          - Preserve the original meaning and intent.\n\
          - Maintain the character's voice and tone (if applicable).\n\
          - Ensure grammatical correctness and natural phrasing in the *{target}* language.\n\
-         - Keep Ren'Py tags (like {{w}}, {{p}}) and text variables (like [variable_name]) unchanged.\n",
+         - Keep Ren'Py tags (like {{w}}, {{p}}) and text variables (like [variable_name]) unchanged.\n\
+         - {output_rule}: no explanations, no quotation marks, no markdown, no prefixes or labels.\n",
         target = input.target_lang
     );
     match input.mode {
         PromptMode::Translate => {
             let original = input.original_text.unwrap_or(input.current_text);
             let source = input.source_lang.unwrap_or_default();
-            format!(
+            let system = format!(
                 "You are an expert editor revising translations for a Ren'Py visual novel script.\n\
                  Your task is to refine the 'Current Translation' based on the 'Original Text' and the 'User Instruction', considering the provided 'Context'.\n\
                  {character_info}\n\
                  Source Language: {source}\n\
                  Target Language: {target}\n\n\
-                 Original Text:\n\"\"\"\n{original}\n\"\"\"\n\n\
+                 {constraints}",
+                target = input.target_lang,
+            );
+            let user = format!(
+                "Original Text:\n\"\"\"\n{original}\n\"\"\"\n\n\
                  Current Translation:\n\"\"\"\n{current}\n\"\"\"\n\n\
                  User Instruction:\n\"\"\"\n{instruction}\n\"\"\"\n\n\
                  {context_prompt}\
-                 {constraints}\
-                 - ONLY output the refined translation text, without any explanations or quotation marks around it.\n\n\
                  Refined Translation ({target}):\n",
                 target = input.target_lang,
                 current = input.current_text,
                 instruction = input.instruction,
-            )
+            );
+            RefinePrompt { system, user }
         }
         PromptMode::Direct => {
-            format!(
+            let system = format!(
                 "You are an expert editor revising a script for a Ren'Py visual novel.\n\
                  Your task is to refine the 'Current Text' based on the 'User Instruction', considering the provided 'Context'.\n\
                  {character_info}\n\
                  Language: {target}\n\n\
-                 Current Text:\n\"\"\"\n{current}\n\"\"\"\n\n\
+                 {constraints}",
+                target = input.target_lang,
+            );
+            let user = format!(
+                "Current Text:\n\"\"\"\n{current}\n\"\"\"\n\n\
                  User Instruction:\n\"\"\"\n{instruction}\n\"\"\"\n\n\
                  {context_prompt}\
-                 {constraints}\
-                 - ONLY output the refined text, without any explanations or quotation marks around it.\n\n\
                  Refined Text ({target}):\n",
                 target = input.target_lang,
                 current = input.current_text,
                 instruction = input.instruction,
-            )
+            );
+            RefinePrompt { system, user }
         }
     }
 }
@@ -201,17 +219,26 @@ mod tests {
             context: &[],
         };
         let p = build_refine_prompt(&input);
-        assert!(p.contains("expert editor revising translations"));
-        assert!(p.contains("The character speaking is 'e'."));
-        assert!(p.contains("Source Language: en"));
-        assert!(p.contains("Target Language: ru"));
-        assert!(p.contains("Original Text:\n\"\"\"\nHello there\n\"\"\""));
-        assert!(p.contains("Current Translation:\n\"\"\"\nПривет\n\"\"\""));
-        assert!(p.contains("User Instruction:\n\"\"\"\nmake it friendlier\n\"\"\""));
-        assert!(p.contains("Keep Ren'Py tags (like {w}, {p})"));
-        assert!(p.contains("[variable_name]"));
-        assert!(p.contains("ONLY output the refined translation text"));
-        assert!(p.ends_with("Refined Translation (ru):\n"));
+        assert!(p.system.contains("expert editor revising translations"));
+        assert!(p.system.contains("The character speaking is 'e'."));
+        assert!(p.system.contains("Source Language: en"));
+        assert!(p.system.contains("Target Language: ru"));
+        assert!(p.system.contains("Keep Ren'Py tags (like {w}, {p})"));
+        assert!(p.system.contains("[variable_name]"));
+        assert!(p
+            .system
+            .contains("Output ONLY the refined translation text"));
+        assert!(!p.system.contains("Original Text:"));
+        assert!(p
+            .user
+            .contains("Original Text:\n\"\"\"\nHello there\n\"\"\""));
+        assert!(p
+            .user
+            .contains("Current Translation:\n\"\"\"\nПривет\n\"\"\""));
+        assert!(p
+            .user
+            .contains("User Instruction:\n\"\"\"\nmake it friendlier\n\"\"\""));
+        assert!(p.user.ends_with("Refined Translation (ru):\n"));
     }
 
     #[test]
@@ -227,12 +254,14 @@ mod tests {
             context: &[],
         };
         let p = build_refine_prompt(&input);
-        assert!(p.contains("expert editor revising a script"));
-        assert!(p.contains("This is narration or menu text."));
-        assert!(p.contains("Language: ru"));
-        assert!(!p.contains("Source Language"));
-        assert!(!p.contains("Original Text:"));
-        assert!(p.ends_with("Refined Text (ru):\n"));
+        assert!(p.system.contains("expert editor revising a script"));
+        assert!(p.system.contains("This is narration or menu text."));
+        assert!(p.system.contains("Language: ru"));
+        assert!(p.system.contains("Output ONLY the refined text"));
+        assert!(!p.system.contains("Source Language"));
+        assert!(!p.user.contains("Original Text:"));
+        assert!(p.user.contains("Current Text:\n\"\"\"\nТекст\n\"\"\""));
+        assert!(p.user.ends_with("Refined Text (ru):\n"));
     }
 
     #[test]
@@ -275,11 +304,17 @@ mod tests {
             context: &context,
         };
         let p = build_refine_prompt(&input);
-        assert!(p.contains("   L5: Original Line (en): [e] Original line\n\n"));
-        assert!(p.contains(">> L6: Original (en): [e] Hello\n"));
-        assert!(p.contains(">> L6: Current Translation (ru): [e] Привет\n\n"));
+        assert!(p
+            .user
+            .contains("   L5: Original Line (en): [e] Original line\n\n"));
+        assert!(p.user.contains(">> L6: Original (en): [e] Hello\n"));
+        assert!(p
+            .user
+            .contains(">> L6: Current Translation (ru): [e] Привет\n\n"));
         // сырые строки обрезаются до 75 символов + "..."
-        assert!(p.contains(&format!("   L7: Raw Line: [m] {}...", "x".repeat(75))));
+        assert!(p
+            .user
+            .contains(&format!("   L7: Raw Line: [m] {}...", "x".repeat(75))));
     }
 
     #[test]
@@ -312,9 +347,9 @@ mod tests {
             context: &context,
         };
         let p = build_refine_prompt(&input);
-        assert!(p.contains(">> L2: Editable Text (ru): [e] Текст\n\n"));
+        assert!(p.user.contains(">> L2: Editable Text (ru): [e] Текст\n\n"));
         // direct: сырая строка без tag_prefix (паритет с legacy).
-        assert!(p.contains("   L3: Raw Line:     jump somewhere\n\n"));
+        assert!(p.user.contains("   L3: Raw Line:     jump somewhere\n\n"));
     }
 
     #[test]
