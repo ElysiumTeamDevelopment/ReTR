@@ -16,6 +16,14 @@ use tauri::webview::InvokeRequest;
 type MockApp = tauri::App<MockRuntime>;
 type MockWebview = tauri::WebviewWindow<MockRuntime>;
 
+/// Локальный протокол IPC-запросов: на Windows/Android — `http://tauri.localhost`,
+/// на остальных ОС — `tauri://localhost` (см. `tauri_protocol_url` в tauri). С другим
+/// URL mock-рантайм считает запрос remote и отклоняет его по ACL («Plugin not found»).
+#[cfg(any(windows, target_os = "android"))]
+const LOCAL_URL: &str = "http://tauri.localhost";
+#[cfg(not(any(windows, target_os = "android")))]
+const LOCAL_URL: &str = "tauri://localhost";
+
 fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
     let app = mock_builder()
         .manage(state)
@@ -95,7 +103,7 @@ fn invoke_cmd<T: DeserializeOwned>(
         cmd: cmd.into(),
         callback: CallbackFn(0),
         error: CallbackFn(1),
-        url: "http://tauri.localhost".parse().unwrap(),
+        url: LOCAL_URL.parse().unwrap(),
         body: InvokeBody::Json(Value::Object(map)),
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_string(),
