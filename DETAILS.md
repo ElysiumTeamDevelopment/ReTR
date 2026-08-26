@@ -707,3 +707,71 @@ rpy-ai 67 тестов, fmt/clippy чистые; временный зонд у�
 **Верификация сессии:** `cargo test --workspace` зелёный (rpy-app 36 lib + 31 инт.,
 rpy-ai 67, rpy-core, rpy-rpa), `cargo fmt --check`, `cargo clippy -- -D warnings`;
 фронт — typecheck/eslint/prettier/vite build/vitest 76 — зелёные.
+
+---
+
+## Заметки сессии (лицензия, чистка репо, первый прогон CI/Release)
+
+**Лицензия в About и закрытый репозиторий:**
+- Репозиторий остаётся **приватным** (MIT этого не требует — лицензия приложена
+  к бандлам через `licenseFile` и показана в программе). Ссылка на репозиторий
+  из AboutDialog убрана (для посторонних она мёртвая).
+- AboutDialog переведён на вкладки «О программе» / «Лицензия»; полный текст MIT
+  встроен константой в компонент (не переводится).
+- Из SettingsDialog убраны поля «язык по умолчанию»: TopBar редактирует те же
+  поля настроек дропдаунами и сразу персистит (`store/ai.ts`), а свободный ввод
+  без валидации мог сломать запросы. Сами `default_source/target_language` в схеме
+  остались — бэкенд берёт их как fallback (`commands/ai.rs`, `commands/doc.rs`).
+
+**Чистка репозитория от реальных .rpy:**
+- `test-rpy/` (29 файлов из игр/модов — чужой контент) убран из git: `git rm --cached`,
+  `test-rpy/` целиком в .gitignore, файлы остались на диске как локальные фикстуры.
+  Тест `real_game_files_open_and_roundtrip` авто-скипается без фикстур (паттерн
+  testmod-тестов). README/CONTRIBUTING обновлены. **В истории git файлы остались**
+  (репо приватное; при желании вырезать полностью — `git filter-repo` + force-push).
+
+**Первый реальный прогон CI — фикс mock-рантайма на Linux/macOS:**
+- CI-матрица до этого ни разу не проходила: ubuntu/macos валили все 28 интеграционных
+  тестов `"<команда> not allowed. Plugin not found"`, windows проходил.
+- Корень: в `tests/commands.rs` IPC-запрос слался с `url: "http://tauri.localhost"`.
+  Tauri считает origin локальным по `tauri_protocol_url`: на Windows/Android это
+  `http://tauri.localhost`, на остальных ОС — `tauri://localhost` (см.
+  `tauri::manager::tauri_protocol_url` и `is_local_url`). На unix запрос попадал
+  в ветку «remote origin» → ACL-проверка с пустым `Resolved::default()` из
+  `mock_context` → отказ. Фикс: константа `LOCAL_URL` под платформой.
+
+**Первый прогон release.yml — три фикса:**
+1. **`frontendDist`**: `./frontend/dist` резолвится от папки `tauri.conf.json`
+   (`src-tauri/frontend/dist` — не существует) → «Unable to find your web assets».
+   Исправлено на `../frontend/dist`. Dev-режим не страдал (использует `devUrl`),
+   прод-сборка запускалась впервые.
+2. **`bundle.createUpdaterArtifacts: true`**: tauri-cli ≥ 2.9 не создаёт updater-
+   артефакты (`.sig`/zip'ы) без этого флага — только секрета `TAURI_SIGNING_PRIVATE_KEY`
+   уже недостаточно. tauri-action видит отсутствие `.sig` и пишет «Signature not
+   found for the updater JSON. Skipping upload...» (без latest.json). Значение
+   `true` = v2-формат (unzipped: `.exe.sig`, `.AppImage.sig` и т.д.); tauri-action
+   понимает его через `unzippedSigs` (читает этот же флаг из конфига).
+3. **Секреты**: `UPDATER_PRIVATE_KEY` добавлен в репозиторий из
+   `%TEMP%\opencode\rpyedit-updater.key` (ключ без пароля; `UPDATER_PRIVATE_KEY_PASSWORD`
+   не создавался — несуществующий секрет резолвится в пустую строку, что и нужно).
+
+**Итог сборки v0.99.0 (черновик):** NSIS `.exe` + MSI (win x64), `.deb`/`.rpm`/
+AppImage (linux amd64), `.dmg` + `.app.tar.gz` (macOS **только aarch64** —
+macos-latest раннер arm64; Intel-маков нет в матрице), все с `.sig`, `latest.json`
+с платформами `windows-x86_64[-msi|-nsis]`, `linux-x86_64[-appimage|-deb|-rpm]`,
+`darwin-aarch64[-app]`; URL вида `releases/download/v0.99.0/...` (заработают после
+публикации — до неё updater-эндпоинт 404, это норма для черновика).
+CI на main зелёный (все 3 ОС).
+
+**Замечания на будущее:**
+- `windows-x86_64` в latest.json указывает на **MSI** (приоритет tauri-action по
+  умолчанию; NSIS-вариант есть как `windows-x86_64-nsis`). Если захочется обновлять
+  через NSIS — вход `updaterJsonPreferNsis: true` у tauri-action.
+- macOS x86_64 не собирается; при необходимости добавить в матрицу `macos-13`.
+- Предупреждение CI: identifier `com.rpyedit.app` заканчивается на `.app` —
+  косметика для macOS; не меняем (совместимость 1:1 с legacy, PLAN.md).
+- Тег v0.99.0 пересоздавался (force-push) по мере фиксов сборки; после публикации
+  релиза тег не двигать.
+
+**Осталось:** визуальный GUI-прогон (регрессия на реальных проектах) и публикация
+черновика релиза.
