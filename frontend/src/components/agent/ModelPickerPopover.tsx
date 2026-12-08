@@ -23,11 +23,6 @@ const REASONING_OPTIONS: ReadonlyArray<{
   { value: "high", label: "Высокий", shortLabel: "Высок.", desc: "Глубокий анализ и правки" },
 ];
 
-const HARNESS_FALLBACK_MODELS: Record<string, readonly string[]> = {
-  claude_code: ["sonnet", "opus", "haiku"],
-  codex: ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "o3"],
-};
-
 export function reasoningShortLabel(mode: ReasoningMode): string {
   return REASONING_OPTIONS.find((o) => o.value === mode)?.shortLabel ?? "Авто";
 }
@@ -61,8 +56,8 @@ function harnessReasoningHint(kind: DriverKind): string {
 function formatHarnessVersion(h: HarnessDetectedInfo): string {
   if (!h.installed) return "нет";
   if (!h.version) return "CLI";
-  const cleaned = h.version.replace(/^v/i, "").split(/\s+/)[0] ?? "";
-  return cleaned ? `v${cleaned}` : "CLI";
+  const match = h.version.match(/v?(\d+\.\d+(?:\.\d+)*)/i);
+  return match ? `v${match[1]}` : "CLI";
 }
 
 function fmtCtx(limit: number | undefined | null): string | null {
@@ -142,7 +137,6 @@ export function ModelPickerPopover({
       for (const m of harnessModels[activeHarness.id] ?? []) push(m);
       push(currentModel);
       push(activeHarness.default_model);
-      for (const m of HARNESS_FALLBACK_MODELS[activeHarness.id] ?? []) push(m);
       return out;
     }
     if (!activeEp) return [];
@@ -199,6 +193,26 @@ export function ModelPickerPopover({
     if (!open) return;
     updatePosition();
   }, [open, updatePosition]);
+
+  useEffect(() => {
+    if (!open || !activeHarness) return;
+    if (
+      activeHarness.installed &&
+      activeHarness.supports_model_listing &&
+      !(harnessModels[activeHarness.id]?.length) &&
+      !harnessModelsLoading[activeHarness.id] &&
+      !harnessModelsError[activeHarness.id]
+    ) {
+      void fetchHarnessModels(activeHarness.id, { silent: true });
+    }
+  }, [
+    open,
+    activeHarness,
+    harnessModels,
+    harnessModelsLoading,
+    harnessModelsError,
+    fetchHarnessModels,
+  ]);
 
   useEffect(() => {
     if (!open) return;

@@ -1325,44 +1325,73 @@ async fn run_codex_turn(
     acc: &mut TurnAccumulator<'_>,
     cancel: CancellationToken,
 ) -> Result<(), AgentError> {
-    let mut args = vec![
-        "exec".to_string(),
-        "--json".to_string(),
-        "--sandbox".to_string(),
-        "read-only".to_string(),
-        "--skip-git-repo-check".to_string(),
-        "-C".to_string(),
-        sandbox_dir.to_string_lossy().to_string(),
-        "-c".to_string(),
-        format!(
-            "mcp_servers.retr.url={}",
-            serde_json::to_string(mcp_url).unwrap_or_default()
-        ),
-        "-c".to_string(),
-        format!(
-            "mcp_servers.retr.http_headers={{Authorization={}}}",
-            serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
-        ),
-    ];
-    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("-m".to_string());
-        args.push(m.to_string());
-    }
-    if let Some(eff) = map_reasoning_effort(reasoning) {
-        args.push("-c".to_string());
-        args.push(format!("model_reasoning_effort=\"{eff}\""));
-    }
-    args.extend(profile.extra_args.iter().cloned());
-
-    let full_prompt = if let Some(ext_id) = external_session_id.filter(|s| !s.trim().is_empty()) {
-        args.push("resume".to_string());
-        args.push(ext_id.to_string());
-        args.push("-".to_string());
-        prompt.to_string()
-    } else {
-        args.push("-".to_string());
-        format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}")
-    };
+    let (args, full_prompt) =
+        if let Some(ext_id) = external_session_id.filter(|s| !s.trim().is_empty()) {
+            let mut a = vec![
+                "exec".to_string(),
+                "resume".to_string(),
+                "--json".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--trust".to_string(),
+                "-c".to_string(),
+                format!(
+                    "mcp_servers.retr.url={}",
+                    serde_json::to_string(mcp_url).unwrap_or_default()
+                ),
+                "-c".to_string(),
+                format!(
+                    "mcp_servers.retr.http_headers={{Authorization={}}}",
+                    serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
+                ),
+            ];
+            if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+                a.push("-m".to_string());
+                a.push(m.to_string());
+            }
+            if let Some(eff) = map_reasoning_effort(reasoning) {
+                a.push("-c".to_string());
+                a.push(format!("model_reasoning_effort=\"{eff}\""));
+            }
+            a.extend(profile.extra_args.iter().cloned());
+            a.push(ext_id.to_string());
+            a.push("-".to_string());
+            (a, prompt.to_string())
+        } else {
+            let mut a = vec![
+                "exec".to_string(),
+                "--json".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--trust".to_string(),
+                "-C".to_string(),
+                sandbox_dir.to_string_lossy().to_string(),
+                "-c".to_string(),
+                format!(
+                    "mcp_servers.retr.url={}",
+                    serde_json::to_string(mcp_url).unwrap_or_default()
+                ),
+                "-c".to_string(),
+                format!(
+                    "mcp_servers.retr.http_headers={{Authorization={}}}",
+                    serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
+                ),
+            ];
+            if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+                a.push("-m".to_string());
+                a.push(m.to_string());
+            }
+            if let Some(eff) = map_reasoning_effort(reasoning) {
+                a.push("-c".to_string());
+                a.push(format!("model_reasoning_effort=\"{eff}\""));
+            }
+            a.extend(profile.extra_args.iter().cloned());
+            a.push("-".to_string());
+            (
+                a,
+                format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}"),
+            )
+        };
 
     let mut cmd = build_cli_command(binary, &args);
     cmd.current_dir(sandbox_dir);
@@ -1551,7 +1580,8 @@ async fn run_pi_turn(
                 "url": mcp_url,
                 "headers": {
                     "Authorization": format!("Bearer {mcp_token}")
-                }
+                },
+                "exposure": "direct"
             }
         }
     });
@@ -1598,6 +1628,7 @@ async fn run_pi_turn(
     args.push(prompt.to_string());
 
     let mut cmd = build_cli_command(binary, &args);
+    cmd.stdin(std::process::Stdio::null());
     cmd.current_dir(sandbox_dir);
     let mut child = cmd
         .spawn()
@@ -1666,6 +1697,10 @@ async fn run_pi_turn(
 
 async fn parse_pi_event(v: &Value, pi_err: &mut Option<String>, acc: &mut TurnAccumulator<'_>) {
     match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        "turn_start" => {
+            // Если pi запустил авто-ретрай после временной ошибки, очищаем прошлую ошибку.
+            *pi_err = None;
+        }
         "session" => {
             if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
                 acc.external_session_id = Some(id.to_string());

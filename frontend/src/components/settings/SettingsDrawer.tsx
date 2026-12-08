@@ -1234,6 +1234,11 @@ export function SettingsDrawer() {
                                       </button>
                                     );
                                   })}
+                                  {filteredModels.length > 80 && (
+                                    <div className="hud-muted" style={{ padding: "4px 6px" }}>
+                                      Показано 80 из {filteredModels.length} — уточните поиск выше
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
