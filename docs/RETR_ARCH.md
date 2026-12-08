@@ -228,9 +228,45 @@ CREATE TABLE glossary (
     notes              TEXT
 );
 
+-- Сессии чата внутри проекта (неограниченное число основных сессий + дочерние чаты субагентов/воркеров чанков)
+CREATE TABLE chat_sessions (
+    id                  INTEGER PRIMARY KEY,
+    title               TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'main', -- 'main' | 'subagent' | 'batch_worker'
+    parent_session_id   INTEGER REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    batch_job_id        INTEGER REFERENCES batch_jobs(id) ON DELETE SET NULL,
+    batch_chunk_id      INTEGER REFERENCES batch_chunks(id) ON DELETE SET NULL,
+    driver_kind         TEXT,               -- 'builtin_api' | 'acp' | 'claude_code' | 'codex' | 'pi_rpc'
+    profile_id          TEXT,
+    model               TEXT,
+    external_session_id TEXT,               -- ID сессии внешнего harness'а для resume
+    status              TEXT NOT NULL DEFAULT 'idle', -- 'idle' | 'running' | 'completed' | 'failed' | 'cancelled'
+    tokens_in           INTEGER NOT NULL DEFAULT 0,
+    tokens_out          INTEGER NOT NULL DEFAULT 0,
+    context_used        INTEGER NOT NULL DEFAULT 0,
+    context_limit       INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX idx_chat_sessions_parent ON chat_sessions(parent_session_id);
+
+-- Персистентная история сообщений, вызовов инструментов и карточек в каждой сессии / чате субагента
+CREATE TABLE chat_messages (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    run_id          INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    role            TEXT NOT NULL,          -- 'user' | 'assistant' | 'tool' | 'system'
+    content         TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT,                   -- вызовы MCP-инструментов и их результаты
+    attachments_json TEXT,                  -- прикреплённые entry_id / scene / file
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX idx_chat_messages_session ON chat_messages(session_id, id);
+
 -- Журнал запусков агента и батч-перевода
 CREATE TABLE agent_runs (
     id              INTEGER PRIMARY KEY,
+    session_id      INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
     driver_kind     TEXT NOT NULL,          -- 'builtin_api' | 'batch' | 'acp' | 'claude_code' | 'codex' | 'pi_rpc'
     model           TEXT,
     summary         TEXT,
@@ -501,14 +537,15 @@ ReTR проектируется так, чтобы **минимизироват�
 
 ### 8.2. Основной режим — Agent Focus (по умолчанию)
 Устраняет «пустую таблицу на пол-экрана» при открытии и выносит общение с агентом на первый план:
-- **Левая колонка (Проекты переводов):** список открытых/недавних игр и модов с прогрессом (`%`), бейджами `+N staged` / `⚠ K QA`, кнопкой `+ Добавить проект` и списком сессий/чатов внутри активного проекта.
-- **Центральная область (Чат с агентом):**
-  - Стриминговая лента диалога с карточками вызовов инструментов (`read_scene`, `stage_edits`, `run_qa`) и **интерактивными карточками правок** (`+48 реплик · 0 QA-ошибок` с кнопками `Accept Clean → Draft`, `Открыть в редакторе` и `Откатить`).
+- **Левая колонка (Проекты и мульти-сессии):** список открытых/недавних игр и модов с прогрессом (`%`), бейджами `+N staged` / `⚠ K QA` и кнопкой `+ Открыть`. Внутри каждого проекта можно создавать **неограниченное число сессий** (`+ Новая сессия`: напр. *«Акт 1»*, *«Сборка Библии»*, *«Вычитка UI»*), переименовывать/архивировать их и раскрывать вложенные **дочерние чаты субагентов и воркеров чанков** (`↳ чанк 4/12 · sleepover`).
+- **Центральная область (Чат с агентом и просмотр субагентов):**
+  - Стриминговая лента активной сессии с карточками вызовов инструментов (`read_scene`, `stage_edits`, `run_qa`), **интерактивными карточками правок** (`+48 реплик · 0 QA-ошибок` с кнопками `Accept Clean → Draft`, `Открыть в редакторе` и `Откатить`) и кликабельными карточками запущенных субагентов.
+  - **Инспекция чатов субагентов:** клик по субагенту в дереве проекта, в карточке чата или в **Floating HUD** открывает полный живой транскрипт этого субагента (промпт чанка, tool calls, QA-ретраи и итог) с хлебными крошками возврата к родительской сессии (`← Ночёвка / чанк 4/12`) и кнопками остановки / уточнения.
   - Внизу — M3-композер с выбором драйвера (`API Endpoint` / `Antigravity` / `Claude Code` / `Codex` / `OpenCode` / `pi`) и модели.
 - **Плавающий HUD (Popover в правом верхнем углу по клику):**
   - Segmented-переключатель режима UI (**Agent ↔ Workbench**);
   - Быстрые действия: **Открыть папку в Проводнике**, **Библия перевода** (выдвижной drawer/view Правил, Персонажей и Глоссария), **Чекпоинты**;
-  - **Телеметрия:** заполненность **контекстного окна**, активные **субагенты / воркеры чанков** (`BatchWorker` + дочерние задачи с паузой/отменой) и **статус лимитов аккаунта** для внешних harness'ов (строго из официальных событий протокола harness'а + локальный счётчик ReTR, в соответствии с §7.4).
+  - **Телеметрия:** заполненность **контекстного окна**, активные **субагенты / воркеры чанков** (`BatchWorker` + дочерние задачи с паузой/отменой и **кликом для открытия их чата**) и **статус лимитов аккаунта** для внешних harness'ов (строго из официальных событий протокола harness'а + локальный счётчик ReTR, в соответствии с §7.4).
 
 ### 8.3. Расширенный режим — ITE Workbench (VSCode-like)
 Переключается мгновенно из Floating HUD или хоткеем (`Ctrl+Shift+E`) поверх того же состояния `ProjectDb`:
@@ -523,7 +560,7 @@ ReTR проектируется так, чтобы **минимизироват�
   - Если у строки есть записи в `staged_edits` — прямо в ячейке рендерится **inline diff** (было / стало + причина от агента + переключатель вариантов `1/N` + бейдж `stale` при конфликте + мини-кнопки `✓ Draft` / `✓✓ Approve` / `✕`), без модалок.
   - **`Ctrl+K`:** по 1..N выделенным строкам открывается компактная строка инструкции прямо над выделением → правка попадает в `staged_edits` как inline diff.
   - Фикс UX из 0.99: черновик активной ячейки хранится в Zustand-сторе (не теряется при скролле), а весь файл загружается без сломанной 5k-пагинации.
-- **Правая колонка (сворачиваемая, Чат / Инспектор / Чекпоинты):** компактная версия чата агента, инспектор контекста/TM выбранной строки и история чекпоинтов с откатом в 1 клик.
+- **Правая колонка (сворачиваемая, `Ctrl+L`, в стиле Cursor — Чат / Инспектор):** компактная ресайзибельная версия чата агента с переключателем сессий (`+ Новая сессия`), просмотром дочерних чатов субагентов, чипом контекста `@файл #строка` и вкладкой **Инспектор** (AST-ремарки, метаданные и Translation Memory выбранной строки).
 
 ---
 
@@ -568,10 +605,10 @@ ReTR проектируется так, чтобы **минимизироват�
 
 ### Этап 3 — Единый `API Endpoint`, `ReTR MCP Server`, встроенный Агент и `BatchEngine` (~2 недели)
 - Рефакторинг `rpy-ai` в единый **`API Endpoint`** (профили OpenAI-compat, Gemini, Anthropic, Local + SSE-стриминг + tool calling + экран настроек эндпоинтов).
-- Расширить `retr-qa` и `retr-project`: таблицы `qa_resolutions` и `qa_suppression_rules` (§5.1 — резолв/игнор с привязкой к `rev`, проектные правила исключений с чекпоинтами и защитой критичных `Error` от молчаливого скрытия агентом) + UI-действия в панели QA.
+- Расширить `retr-qa` и `retr-project`: таблицы `qa_resolutions` и `qa_suppression_rules` (§5.1 — резолв/игнор с привязкой к `rev`, проектные правила исключений с чекпоинтами и защитой критичных `Error` от молчаливого скрытия агентом), а также `chat_sessions` / `chat_messages` (мульти-сессии внутри каждого проекта и полные транскрипты субагентов/воркеров чанков).
 - Создать `crates/retr-mcp` (13 инструментов §6 + локальный Streamable HTTP + stdio-мост).
-- Создать `crates/retr-agent`: `BuiltinApiDriver` + `BatchEngine` (чанки по сценам, авто-QA ретраи, пауза/возобновление, чекпоинты).
-- Правая панель UI и Agent Focus: стриминговый чат с карточками вызовов инструментов, кнопка авто-сбора Библии, управление батчем, **inline `Ctrl+K`**.
+- Создать `crates/retr-agent`: `BuiltinApiDriver` + `BatchEngine` (чанки по сценам, авто-QA ретраи, пауза/возобновление, чекпоинты, запись транскрипта каждого воркера как дочерней `chat_session`).
+- Agent Focus, Floating HUD и правая панель Workbench: мульти-сессии (`+ Новая сессия`), живой просмотр чатов субагентов, стриминговый чат с карточками вызовов инструментов, кнопка авто-сбора Библии, управление батчем, **inline `Ctrl+K`**, UI-действия для QA-правил.
 
 **Критерий приёмки:** в ReTR можно подключить любой OpenAI-compat/Gemini/Anthropic/локальный endpoint, попросить агента в чате проанализировать игру в Библию, перевести сцену или запустить батч по файлу — правки появляются как inline diff с QA-статусом и мерджатся одной кнопкой.
 
