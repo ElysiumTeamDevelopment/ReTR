@@ -12,11 +12,60 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::prompts::{build_inline_edit_prompt, extract_json_array, SYSTEM_PROMPT_TRANSLATOR};
+use crate::prompts::{
+    build_compaction_prompt, build_inline_edit_prompt, extract_json_array, SYSTEM_PROMPT_TRANSLATOR,
+};
 use crate::{AgentError, AgentEvent, EntryAttachment};
 
-const MAX_TOOL_TURNS: usize = 16;
-const MAX_HISTORY_MESSAGES: usize = 40;
+/// Потолок шагов tool-calling по умолчанию (200 — не зажимает умные модели; 0 = без лимита).
+pub const DEFAULT_MAX_TOOL_TURNS: usize = 200;
+const DOOM_LOOP_REPEAT_LIMIT: usize = 4;
+const KEEP_RECENT_ON_COMPACT: usize = 6;
+const MAX_HISTORY_MESSAGES: usize = 60;
+
+/// Конфигурация агентского хода (передаётся из пользовательских настроек).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentRunConfig {
+    /// Максимум шагов tool-loop за ход (`0` = без лимита).
+    pub max_tool_turns: usize,
+    /// Реальный размер контекстного окна выбранной модели (если известен).
+    pub context_limit: Option<i64>,
+    /// Включена ли авто-суммаризация после завершения хода.
+    pub auto_compact_enabled: bool,
+    /// Порог авто-суммаризации в % от `context_limit` (50..95).
+    pub auto_compact_threshold_pct: u8,
+}
+
+impl Default for AgentRunConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_turns: DEFAULT_MAX_TOOL_TURNS,
+            context_limit: None,
+            auto_compact_enabled: true,
+            auto_compact_threshold_pct: 80,
+        }
+    }
+}
+
+/// Оценочное окно модели по её имени, если провайдер не вернул `context_limit`.
+pub fn fallback_context_limit(model: &str, protocol: rpy_ai::ApiProtocol) -> i64 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("gemini-2.") || lower.contains("gemini-3") || lower.contains("gemini-1.5") {
+        1_048_576
+    } else if lower.contains("gpt-4.1") {
+        1_047_576
+    } else if lower.contains("claude") {
+        200_000
+    } else if lower.contains("gemma-4") || lower.contains("gpt-4o") || lower.contains("deepseek") {
+        128_000
+    } else {
+        match protocol {
+            rpy_ai::ApiProtocol::GeminiNative => 1_048_576,
+            rpy_ai::ApiProtocol::Anthropic => 200_000,
+            rpy_ai::ApiProtocol::OpenAiCompat => 128_000,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InlineEditRequest {
@@ -53,6 +102,64 @@ impl BuiltinApiDriver {
             user_prompt,
             attachments,
             None,
+            AgentRunConfig::default(),
+            events_tx,
+            cancel,
+        )
+        .await
+    }
+
+    /// Запускает ход агента с пользовательской конфигурацией (`max_tool_turns`, `context_limit`, авто-компакция).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_chat_turn_with_config(
+        db_path: &Path,
+        mcp: Arc<McpService>,
+        endpoint: ApiEndpoint,
+        api_key: Option<String>,
+        model_override: Option<String>,
+        session_id: i64,
+        user_prompt: String,
+        attachments: Vec<EntryAttachment>,
+        reuse_user_message_id: Option<i64>,
+        config: AgentRunConfig,
+        events_tx: mpsc::Sender<AgentEvent>,
+        cancel: CancellationToken,
+    ) -> Result<String, AgentError> {
+        let (prompt, atts) = if let Some(msg_id) = reuse_user_message_id {
+            let db = ProjectDb::open(db_path)?;
+            let msg = db.get_chat_message(msg_id)?;
+            if msg.session_id != session_id || msg.role != "user" {
+                return Err(AgentError::Other(
+                    "невозможно повторить: указанное сообщение не принадлежит пользователю в этой сессии".into(),
+                ));
+            }
+            let saved_atts: Vec<EntryAttachment> = msg
+                .attachments_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            (
+                msg.content,
+                if attachments.is_empty() {
+                    saved_atts
+                } else {
+                    attachments
+                },
+            )
+        } else {
+            (user_prompt, attachments)
+        };
+        Self::run_chat_turn_inner(
+            db_path,
+            mcp,
+            endpoint,
+            api_key,
+            model_override,
+            session_id,
+            prompt,
+            atts,
+            reuse_user_message_id,
+            config,
             events_tx,
             cancel,
         )
@@ -73,35 +180,104 @@ impl BuiltinApiDriver {
         events_tx: mpsc::Sender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<String, AgentError> {
-        let (prompt, attachments) = {
-            let db = ProjectDb::open(db_path)?;
-            let msg = db.get_chat_message(existing_user_message_id)?;
-            if msg.session_id != session_id || msg.role != "user" {
-                return Err(AgentError::Other(
-                    "невозможно повторить: указанное сообщение не принадлежит пользователю в этой сессии".into(),
-                ));
-            }
-            let atts: Vec<EntryAttachment> = msg
-                .attachments_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
-            (msg.content, atts)
-        };
-        Self::run_chat_turn_inner(
+        Self::run_chat_turn_with_config(
             db_path,
             mcp,
             endpoint,
             api_key,
             model_override,
             session_id,
-            prompt,
-            attachments,
+            String::new(),
+            Vec::new(),
             Some(existing_user_message_id),
+            AgentRunConfig::default(),
             events_tx,
             cancel,
         )
         .await
+    }
+
+    /// Выполняет суммаризацию контекста сессии (`/compact` или авто-компакция после завершения хода).
+    /// Сжимает старую переписку в структурированную сводку, сохраняя всю видимую историю в UI.
+    pub async fn compact_session(
+        db_path: &Path,
+        endpoint: ApiEndpoint,
+        api_key: Option<String>,
+        model_override: Option<String>,
+        session_id: i64,
+        keep_recent: usize,
+        events_tx: Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<String, AgentError> {
+        let model_name = model_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&endpoint.default_model)
+            .to_string();
+
+        let (prev_summary, until_msg_id, transcript) = {
+            let db = ProjectDb::open(db_path)?;
+            let sess = db.get_chat_session(session_id)?;
+            let all_msgs = db.list_chat_messages(session_id)?;
+            let since = sess.compacted_until_msg_id.unwrap_or(0);
+            let active_msgs: Vec<_> = all_msgs
+                .into_iter()
+                .filter(|m| m.id > since && (m.role == "user" || m.role == "assistant"))
+                .collect();
+            if active_msgs.len() < 2 {
+                return Err(AgentError::Other(
+                    "Недостаточно сообщений для сжатия контекста.".into(),
+                ));
+            }
+            let cut = if active_msgs.len() > keep_recent {
+                active_msgs.len() - keep_recent
+            } else {
+                active_msgs.len()
+            };
+            let to_compact = &active_msgs[..cut];
+            let until_id = to_compact.last().map(|m| m.id).unwrap_or(since);
+            let mut buf = String::new();
+            for m in to_compact {
+                let role_lbl = if m.role == "user" {
+                    "Пользователь"
+                } else {
+                    "Агент"
+                };
+                buf.push_str(&format!("### {role_lbl}\n{}\n\n", m.content.trim()));
+            }
+            (sess.compacted_summary, until_id, buf)
+        };
+
+        let prompt = build_compaction_prompt(prev_summary.as_deref(), &transcript);
+        let client = EndpointClient::new(endpoint, api_key);
+        let resp = client
+            .chat_stream(
+                Some(&model_name),
+                &[
+                    LlmMessage::System {
+                        content: "Ты лаконично суммируешь рабочие сессии локализации Ren'Py, сохраняя все решения и прогресс.".into(),
+                    },
+                    LlmMessage::User { content: prompt },
+                ],
+                &[],
+                |_| {},
+            )
+            .await?;
+
+        let summary = resp.text.trim().to_string();
+        let est_tokens = ((summary.len() as i64) / 3).max(64);
+        {
+            let db = ProjectDb::open(db_path)?;
+            db.record_session_compaction(session_id, &summary, until_msg_id, est_tokens)?;
+        }
+        if let Some(tx) = events_tx {
+            let _ = tx
+                .send(AgentEvent::Compacted {
+                    session_id,
+                    summary: summary.clone(),
+                })
+                .await;
+        }
+        Ok(summary)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -115,6 +291,7 @@ impl BuiltinApiDriver {
         user_prompt: String,
         attachments: Vec<EntryAttachment>,
         reuse_user_message_id: Option<i64>,
+        config: AgentRunConfig,
         events_tx: mpsc::Sender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<String, AgentError> {
@@ -123,8 +300,15 @@ impl BuiltinApiDriver {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&endpoint.default_model)
             .to_string();
+        let effective_context_limit = endpoint
+            .context_limit
+            .or(config.context_limit)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| fallback_context_limit(&model_name, endpoint.protocol));
 
         // 1. Фиксируем user-сообщение (или переиспользуем существующее при retry/edit) и старт `agent_run` в SQLite.
+        // Важно для KV-кэша: системный промпт статичен, порядок инструментов фиксирован,
+        // а все прошлые сообщения добавляются строго append-only без перезаписи на ходу.
         let (run_id, mut llm_messages) = {
             let db = ProjectDb::open(db_path)?;
             let run_id = db.start_agent_run(
@@ -149,13 +333,41 @@ impl BuiltinApiDriver {
                     attach_json.as_deref(),
                 )?;
             }
-            db.update_chat_session_telemetry(session_id, "running", 0, 0, None, Some(200_000))?;
+            db.update_chat_session_telemetry(
+                session_id,
+                "running",
+                0,
+                0,
+                None,
+                Some(effective_context_limit),
+            )?;
 
+            let sess = db.get_chat_session(session_id)?;
             let mut msgs = vec![LlmMessage::System {
                 content: SYSTEM_PROMPT_TRANSLATOR.to_string(),
             }];
 
-            let history = db.list_chat_messages(session_id)?;
+            if let Some(ref summary) = sess.compacted_summary {
+                if !summary.trim().is_empty() {
+                    msgs.push(LlmMessage::User {
+                        content: format!(
+                            "[Сводка предыдущей части сессии после сжатия контекста]\n{}",
+                            summary.trim()
+                        ),
+                    });
+                    msgs.push(LlmMessage::Assistant {
+                        content: "Принято, продолжаю работу с учётом этой сводки.".to_string(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+            }
+
+            let compacted_until = sess.compacted_until_msg_id.unwrap_or(0);
+            let history: Vec<_> = db
+                .list_chat_messages(session_id)?
+                .into_iter()
+                .filter(|m| m.id > compacted_until && (m.role == "user" || m.role == "assistant"))
+                .collect();
             let start_idx = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
             for m in &history[start_idx..] {
                 match m.role.as_str() {
@@ -200,17 +412,33 @@ impl BuiltinApiDriver {
             (run_id, msgs)
         };
 
-        let client = EndpointClient::new(endpoint, api_key);
+        let client = EndpointClient::new(endpoint.clone(), api_key.clone());
         let tools = tool_definitions();
         let session_key = format!("chat_session:{session_id}");
         let mut total_in = 0i64;
         let mut total_out = 0i64;
+        let mut total_cache_read = 0i64;
         let mut last_context_used = 0i64;
         let mut final_text = String::new();
-        let mut collected_tools: Vec<Value> = Vec::new();
+        // Хронологические блоки ответа: текст и вызовы инструментов ровно в том порядке, в каком они происходили.
+        let mut timeline_blocks: Vec<Value> = Vec::new();
+        let mut last_call_sig: Option<String> = None;
+        let mut repeated_sig_count: usize = 0;
 
         let loop_res: Result<(), AgentError> = async {
-            for _step in 0..MAX_TOOL_TURNS {
+            let mut step: usize = 0;
+            loop {
+                if config.max_tool_turns > 0 && step >= config.max_tool_turns {
+                    let notice = format!(
+                        "\n\n> Достигнут лимит шагов инструментов ({}) за один ход. Вы можете продолжить диалог или увеличить/отключить лимит в Настройках → Агент и контекст.",
+                        config.max_tool_turns
+                    );
+                    final_text.push_str(&notice);
+                    timeline_blocks.push(json!({ "type": "text", "text": notice.trim() }));
+                    break;
+                }
+                step += 1;
+
                 if cancel.is_cancelled() {
                     return Err(AgentError::Cancelled);
                 }
@@ -233,6 +461,7 @@ impl BuiltinApiDriver {
 
                 total_in += resp.usage.input_tokens;
                 total_out += resp.usage.output_tokens;
+                total_cache_read += resp.usage.cache_read_tokens;
                 if resp.usage.input_tokens > 0 {
                     last_context_used = resp.usage.input_tokens + resp.usage.output_tokens;
                 }
@@ -242,20 +471,50 @@ impl BuiltinApiDriver {
                         tokens_in: total_in,
                         tokens_out: total_out,
                         context_used: last_context_used,
+                        context_limit: effective_context_limit,
+                        cache_read_tokens: total_cache_read,
                     })
                     .await;
 
-                if !resp.text.is_empty() {
+                if !resp.text.trim().is_empty() {
                     if !final_text.is_empty() && !final_text.ends_with('\n') {
                         final_text.push('\n');
                     }
                     final_text.push_str(&resp.text);
+                    timeline_blocks.push(json!({
+                        "type": "text",
+                        "text": resp.text,
+                    }));
                 }
 
                 if resp.tool_calls.is_empty() {
                     break;
                 }
 
+                // Детектор зацикливания (doom-loop): если модель 4 раза подряд повторяет
+                // абсолютно идентичный набор вызовов инструментов с теми же аргументами.
+                let sig = serde_json::to_string(
+                    &resp
+                        .tool_calls
+                        .iter()
+                        .map(|t| (&t.name, &t.arguments))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_default();
+                if last_call_sig.as_deref() == Some(sig.as_str()) {
+                    repeated_sig_count += 1;
+                } else {
+                    last_call_sig = Some(sig);
+                    repeated_sig_count = 1;
+                }
+                if repeated_sig_count >= DOOM_LOOP_REPEAT_LIMIT {
+                    let notice = "\n\n> Обнаружено зацикливание одинаковых вызовов инструментов — ход остановлен автоматически, чтобы не тратить токены.";
+                    final_text.push_str(notice);
+                    timeline_blocks.push(json!({ "type": "text", "text": notice.trim() }));
+                    break;
+                }
+
+                // Append-only для сохранения Prompt Cache (KV-кэша): предыдущие сообщения и ToolResult не изменяются!
                 llm_messages.push(LlmMessage::Assistant {
                     content: resp.text,
                     tool_calls: resp.tool_calls.clone(),
@@ -293,7 +552,8 @@ impl BuiltinApiDriver {
                         Err(err) => (false, json!({ "error": err }).to_string(), err),
                     };
 
-                    collected_tools.push(json!({
+                    timeline_blocks.push(json!({
+                        "type": "tool",
                         "id": tc.id,
                         "name": tc.name,
                         "ok": ok,
@@ -324,10 +584,16 @@ impl BuiltinApiDriver {
         let db = ProjectDb::open(db_path)?;
         match loop_res {
             Ok(()) => {
-                let tools_json = if collected_tools.is_empty() {
+                let tools_json = if timeline_blocks.is_empty() {
                     None
                 } else {
-                    Some(serde_json::to_string(&collected_tools).unwrap_or_default())
+                    Some(
+                        serde_json::to_string(&json!({
+                            "version": 2,
+                            "blocks": timeline_blocks,
+                        }))
+                        .unwrap_or_default(),
+                    )
                 };
                 db.append_chat_message(
                     session_id,
@@ -348,8 +614,32 @@ impl BuiltinApiDriver {
                     } else {
                         None
                     },
-                    None,
+                    Some(effective_context_limit),
                 )?;
+                let _ = db.add_session_cache_read_tokens(session_id, total_cache_read);
+                drop(db);
+
+                // Авто-суммаризация строго МЕЖДУ ходами (никогда не ломает KV-кэш внутри цикла!).
+                if config.auto_compact_enabled
+                    && effective_context_limit > 0
+                    && last_context_used > 0
+                {
+                    let pct = config.auto_compact_threshold_pct.clamp(50, 95) as i64;
+                    let threshold = (effective_context_limit * pct) / 100;
+                    if last_context_used >= threshold {
+                        let _ = Self::compact_session(
+                            db_path,
+                            endpoint,
+                            api_key,
+                            model_override,
+                            session_id,
+                            KEEP_RECENT_ON_COMPACT,
+                            Some(events_tx.clone()),
+                        )
+                        .await;
+                    }
+                }
+
                 let _ = events_tx
                     .send(AgentEvent::Done {
                         session_id,

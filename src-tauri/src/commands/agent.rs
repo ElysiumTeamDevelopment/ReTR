@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
-    AgentEvent, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment, InlineEditRequest,
+    AgentEvent, AgentRunConfig, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment,
+    InlineEditRequest,
 };
 use retr_mcp::McpService;
 use retr_project::{
@@ -14,7 +15,7 @@ use retr_project::{
     MessageRewindResult, ProjectDb, ProjectOverview, QaAction, QaResolutionRow,
     QaSuppressionRuleInput, QaSuppressionRuleRow, StageEditsReport,
 };
-use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient};
+use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient, ModelInfo};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::mpsc;
@@ -261,9 +262,56 @@ pub async fn retr_endpoint_probe_models(
         reasoning: rpy_ai::Reasoning::Auto,
         max_concurrency: 1,
         request_delay_ms: 0,
+        context_limit: None,
     };
     let client = EndpointClient::new(ep, key);
     Ok(client.list_models().await?)
+}
+
+/// Возвращает список моделей вместе с реальным `context_limit` от провайдера.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_list_models_info(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<ModelInfo>, AppError> {
+    let (ep, key) = resolve_endpoint_and_key(&state, Some(&id))?;
+    let client = EndpointClient::new(ep, key);
+    Ok(client.list_models_info().await?)
+}
+
+/// Загружает модели вместе с `context_limit` прямо из формы эндпоинта (до сохранения).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_probe_models_info(
+    state: State<'_, AppState>,
+    protocol: ApiProtocol,
+    base_url: String,
+    api_key: Option<String>,
+    endpoint_id: Option<String>,
+) -> Result<Vec<ModelInfo>, AppError> {
+    let key = match api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => Some(k.to_string()),
+        None => match endpoint_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => state.keys.get(&endpoint_key_name(id))?,
+            None => None,
+        },
+    };
+    let ep = ApiEndpoint {
+        id: endpoint_id.unwrap_or_else(|| "probe".to_string()),
+        name: "probe".to_string(),
+        protocol,
+        base_url: base_url.trim().to_string(),
+        default_model: String::new(),
+        reasoning: rpy_ai::Reasoning::Auto,
+        max_concurrency: 1,
+        request_delay_ms: 0,
+        context_limit: None,
+    };
+    let client = EndpointClient::new(ep, key);
+    Ok(client.list_models_info().await?)
 }
 
 // ── 2. QA Resolutions & Suppression Rules (RETR_ARCH §5.1) ──────────────────
@@ -522,6 +570,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
                 model_override: model,
                 attachments: Vec::new(),
                 reuse_user_message_id: Some(message_id),
+                context_limit: None,
             },
         )?;
     }
@@ -539,6 +588,7 @@ struct ChatTurnArgs {
     model_override: Option<String>,
     attachments: Vec<EntryAttachment>,
     reuse_user_message_id: Option<i64>,
+    context_limit: Option<i64>,
 }
 
 fn spawn_chat_turn<R: Runtime>(
@@ -554,8 +604,18 @@ fn spawn_chat_turn<R: Runtime>(
         model_override,
         attachments,
         reuse_user_message_id,
+        context_limit,
     } = args;
     let (db_path, _) = active_db_path_and_lang(state)?;
+    let run_cfg = {
+        let s = lock(&state.settings).get().clone();
+        AgentRunConfig {
+            max_tool_turns: s.agent_max_tool_turns,
+            context_limit,
+            auto_compact_enabled: s.auto_compact_enabled,
+            auto_compact_threshold_pct: s.auto_compact_threshold_pct.clamp(50, 95),
+        }
+    };
 
     // Отменяем предыдущий незавершённый ход в этой же сессии, если он был.
     let cancel = CancellationToken::new();
@@ -613,40 +673,28 @@ fn spawn_chat_turn<R: Runtime>(
     let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(trigger));
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = if let Some(msg_id) = reuse_user_message_id {
-            BuiltinApiDriver::run_chat_turn_for_existing_message(
-                &db_path,
-                mcp,
-                endpoint,
-                api_key,
-                model_override,
-                session_id,
-                msg_id,
-                tx,
-                cancel,
-            )
-            .await
-        } else {
-            BuiltinApiDriver::run_chat_turn(
-                &db_path,
-                mcp,
-                endpoint,
-                api_key,
-                model_override,
-                session_id,
-                prompt,
-                attachments,
-                tx,
-                cancel,
-            )
-            .await
-        };
+        let _ = BuiltinApiDriver::run_chat_turn_with_config(
+            &db_path,
+            mcp,
+            endpoint,
+            api_key,
+            model_override,
+            session_id,
+            prompt,
+            attachments,
+            reuse_user_message_id,
+            run_cfg,
+            tx,
+            cancel,
+        )
+        .await;
         let st = app_done.state::<AppState>();
         lock(&st.chat_cancels).remove(&session_id);
     });
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_agent_send<R: Runtime>(
     app: AppHandle<R>,
@@ -656,6 +704,7 @@ pub async fn retr_agent_send<R: Runtime>(
     endpoint_id: Option<String>,
     model: Option<String>,
     attachments: Option<Vec<EntryAttachment>>,
+    context_limit: Option<i64>,
 ) -> Result<(), AppError> {
     if prompt.trim().is_empty() {
         return Err(AppError::Validation("empty prompt".into()));
@@ -672,6 +721,7 @@ pub async fn retr_agent_send<R: Runtime>(
             model_override: model,
             attachments: attachments.unwrap_or_default(),
             reuse_user_message_id: None,
+            context_limit,
         },
     )
 }
@@ -685,6 +735,7 @@ pub async fn retr_agent_retry<R: Runtime>(
     session_id: i64,
     endpoint_id: Option<String>,
     model: Option<String>,
+    context_limit: Option<i64>,
 ) -> Result<(), AppError> {
     let last_user = {
         let guard = lock(&state.retr);
@@ -711,8 +762,37 @@ pub async fn retr_agent_retry<R: Runtime>(
             model_override: model,
             attachments: Vec::new(),
             reuse_user_message_id: Some(last_user.id),
+            context_limit,
         },
     )
+}
+
+/// Ручная суммаризация контекста сессии (`/compact`): сжимает историю в структурированную сводку,
+/// оставляя полную историю видимой в UI с разделителем.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_compact_session<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session_id: i64,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+) -> Result<String, AppError> {
+    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
+    let app_emit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = app_emit.emit("agent://event", &ev);
+        }
+    });
+    BuiltinApiDriver::compact_session(&db_path, ep, key, model, session_id, 6, Some(tx))
+        .await
+        .map_err(|e| match e {
+            retr_agent::AgentError::Ai(ai) => AppError::from(ai),
+            retr_agent::AgentError::Project(p) => AppError::from(p),
+            other => AppError::Internal(other.to_string()),
+        })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -749,6 +829,7 @@ pub async fn retr_agent_build_bible<R: Runtime>(
             model_override: model,
             attachments: Vec::new(),
             reuse_user_message_id: None,
+            context_limit: None,
         },
     )
 }

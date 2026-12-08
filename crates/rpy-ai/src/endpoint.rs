@@ -43,6 +43,17 @@ pub struct ApiEndpoint {
     pub max_concurrency: u8,
     #[serde(default = "default_delay_ms")]
     pub request_delay_ms: u64,
+    /// Ручное переопределение контекстного окна модели (полезно для локальных Ollama/LM Studio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<i64>,
+}
+
+/// Метаданные модели, полученные из API провайдера (включая реальный `context_limit`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<i64>,
 }
 
 /// Описание инструмента (MCP tool -> LLM tool calling).
@@ -90,6 +101,8 @@ pub enum LlmMessage {
 pub struct TokenUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -142,16 +155,26 @@ impl EndpointClient {
         &self.endpoint
     }
 
-    /// Список доступных моделей эндпоинта.
+    /// Список доступных моделей эндпоинта (только ID).
     pub async fn list_models(&self) -> Result<Vec<String>, AiError> {
+        Ok(self
+            .list_models_info()
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect())
+    }
+
+    /// Список доступных моделей эндпоинта вместе с реальным `context_limit` из API провайдера.
+    pub async fn list_models_info(&self) -> Result<Vec<ModelInfo>, AiError> {
         match self.endpoint.protocol {
-            ApiProtocol::OpenAiCompat => self.list_openai_models().await,
-            ApiProtocol::GeminiNative => self.list_gemini_models().await,
-            ApiProtocol::Anthropic => self.list_anthropic_models().await,
+            ApiProtocol::OpenAiCompat => self.list_openai_models_info().await,
+            ApiProtocol::GeminiNative => self.list_gemini_models_info().await,
+            ApiProtocol::Anthropic => self.list_anthropic_models_info().await,
         }
     }
 
-    async fn list_openai_models(&self) -> Result<Vec<String>, AiError> {
+    async fn list_openai_models_info(&self) -> Result<Vec<ModelInfo>, AiError> {
         let base = normalize_base_url(&self.endpoint.base_url);
         let url = format!("{base}/v1/models");
         let mut req = self.client.get(&url);
@@ -171,24 +194,32 @@ impl EndpointClient {
         }
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| AiError::Other(format!("invalid models response: {e}")))?;
-        let mut models: Vec<String> = parsed
+        let mut models: Vec<ModelInfo> = parsed
             .get("data")
             .and_then(|d| d.as_array())
             .map(|arr| {
                 arr.iter()
                     .filter_map(|m| {
-                        m.get("id")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
+                        let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+                        let context_limit = m
+                            .get("context_length")
+                            .or_else(|| m.get("max_context_length"))
+                            .or_else(|| {
+                                m.get("top_provider")
+                                    .and_then(|tp| tp.get("context_length"))
+                            })
+                            .and_then(|v| v.as_i64())
+                            .filter(|&n| n > 0);
+                        Some(ModelInfo { id, context_limit })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        models.sort();
+        models.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(models)
     }
 
-    async fn list_gemini_models(&self) -> Result<Vec<String>, AiError> {
+    async fn list_gemini_models_info(&self) -> Result<Vec<ModelInfo>, AiError> {
         let base = normalize_gemini_base_url(&self.endpoint.base_url);
         let key = self
             .api_key
@@ -214,7 +245,7 @@ impl EndpointClient {
         }
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| AiError::Other(format!("invalid gemini models response: {e}")))?;
-        let mut models: Vec<String> = parsed
+        let mut models: Vec<ModelInfo> = parsed
             .get("models")
             .and_then(|m| m.as_array())
             .map(|arr| {
@@ -229,9 +260,15 @@ impl EndpointClient {
                             })
                     })
                     .filter_map(|m| {
-                        m.get("name")
+                        let id = m
+                            .get("name")
                             .and_then(|n| n.as_str())
-                            .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                            .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())?;
+                        let context_limit = m
+                            .get("inputTokenLimit")
+                            .and_then(|v| v.as_i64())
+                            .filter(|&n| n > 0);
+                        Some(ModelInfo { id, context_limit })
                     })
                     .collect()
             })
@@ -251,13 +288,13 @@ impl EndpointClient {
                     4
                 }
             };
-            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
         });
-        models.dedup();
+        models.dedup_by(|a, b| a.id == b.id);
         Ok(models)
     }
 
-    async fn list_anthropic_models(&self) -> Result<Vec<String>, AiError> {
+    async fn list_anthropic_models_info(&self) -> Result<Vec<ModelInfo>, AiError> {
         let base = self.endpoint.base_url.trim_end_matches('/');
         let base = if base.is_empty() {
             "https://api.anthropic.com"
@@ -289,20 +326,25 @@ impl EndpointClient {
         }
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| AiError::Other(format!("invalid anthropic models response: {e}")))?;
-        let mut models: Vec<String> = parsed
+        let mut models: Vec<ModelInfo> = parsed
             .get("data")
             .and_then(|d| d.as_array())
             .map(|arr| {
                 arr.iter()
                     .filter_map(|m| {
-                        m.get("id")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
+                        let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+                        let context_limit = m
+                            .get("context_window")
+                            .or_else(|| m.get("max_input_tokens"))
+                            .and_then(|v| v.as_i64())
+                            .filter(|&n| n > 0)
+                            .or(Some(200_000));
+                        Some(ModelInfo { id, context_limit })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        models.sort();
+        models.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(models)
     }
 
@@ -489,6 +531,13 @@ impl EndpointClient {
                     if let Some(po) = u.get("completion_tokens").and_then(|x| x.as_i64()) {
                         usage.output_tokens = po;
                     }
+                    if let Some(cr) = u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|x| x.as_i64())
+                    {
+                        usage.cache_read_tokens = cr;
+                    }
                 }
                 if let Some(delta) = v
                     .get("choices")
@@ -612,6 +661,9 @@ impl EndpointClient {
                     if let Some(po) = u.get("candidatesTokenCount").and_then(|x| x.as_i64()) {
                         usage.output_tokens = po;
                     }
+                    if let Some(cr) = u.get("cachedContentTokenCount").and_then(|x| x.as_i64()) {
+                        usage.cache_read_tokens = cr;
+                    }
                 }
                 if let Some(parts) = v
                     .get("candidates")
@@ -726,6 +778,11 @@ impl EndpointClient {
                         if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
                             if let Some(i) = u.get("input_tokens").and_then(|x| x.as_i64()) {
                                 usage.input_tokens = i;
+                            }
+                            if let Some(cr) =
+                                u.get("cache_read_input_tokens").and_then(|x| x.as_i64())
+                            {
+                                usage.cache_read_tokens = cr;
                             }
                         }
                     }
@@ -1105,17 +1162,28 @@ pub fn build_anthropic_chat_body(
         "stream": true,
     });
     if !system_chunks.is_empty() {
-        body["system"] = json!(system_chunks.join("\n\n"));
+        // Статический system-блок с cache_control для сохранения KV-кэша Anthropic между шагами.
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_chunks.join("\n\n"),
+            "cache_control": { "type": "ephemeral" }
+        }]);
     }
     if !tools.is_empty() {
+        let last_idx = tools.len() - 1;
         let api_tools: Vec<Value> = tools
             .iter()
-            .map(|t| {
-                json!({
+            .enumerate()
+            .map(|(i, t)| {
+                let mut tool = json!({
                     "name": t.name,
                     "description": t.description,
                     "input_schema": t.parameters,
-                })
+                });
+                if i == last_idx {
+                    tool["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                tool
             })
             .collect();
         body["tools"] = Value::Array(api_tools);
@@ -1164,6 +1232,7 @@ mod tests {
             reasoning: Reasoning::Auto,
             max_concurrency: 2,
             request_delay_ms: 0,
+            context_limit: None,
         };
         let client = EndpointClient::new(ep, None);
         let mut streamed = String::new();
@@ -1203,6 +1272,7 @@ mod tests {
             reasoning: Reasoning::Auto,
             max_concurrency: 2,
             request_delay_ms: 0,
+            context_limit: None,
         };
         let client = EndpointClient::new(ep, Some("test-key".into()));
         let res = client
@@ -1241,6 +1311,7 @@ mod tests {
             reasoning: Reasoning::Auto,
             max_concurrency: 2,
             request_delay_ms: 0,
+            context_limit: None,
         };
         let client = EndpointClient::new(ep, Some("sk-ant-test".into()));
         let res = client

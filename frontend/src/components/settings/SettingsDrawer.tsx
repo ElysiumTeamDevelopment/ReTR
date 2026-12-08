@@ -13,6 +13,16 @@ import {
 import { DEFAULT_LOGO_VARIANT, LOGO_VARIANTS, RetrLogo } from "../brand/RetrLogo";
 import { IconClose, IconPlus, IconTrash } from "../common/Icons";
 
+type SettingsTab = "endpoints" | "agent" | "appearance" | "project" | "harnesses";
+
+const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string; desc: string }> = [
+  { id: "endpoints", label: "API Endpoints", desc: "Ключи, URL и модели" },
+  { id: "agent", label: "Агент и контекст", desc: "Шаги, кэш, автосжатие" },
+  { id: "appearance", label: "Оформление", desc: "Тема, масштаб, логотип" },
+  { id: "project", label: "Проект и Ren'Py", desc: "Папка tl, экспорт, о ReTR" },
+  { id: "harnesses", label: "Внешние Harness'ы", desc: "Этап 4 · CLI / ACP" },
+];
+
 const THEME_OPTIONS: ReadonlyArray<{ id: Theme; label: string; swatch: string }> = [
   { id: "graphite", label: "Graphite", swatch: "#141417" },
   { id: "obsidian", label: "Obsidian", swatch: "#12151a" },
@@ -20,12 +30,19 @@ const THEME_OPTIONS: ReadonlyArray<{ id: Theme; label: string; swatch: string }>
   { id: "system", label: "System", swatch: "linear-gradient(135deg, #141417 50%, #eceef2 50%)" },
 ];
 
+function fmtCtx(limit: number | undefined | null): string | null {
+  if (!limit || limit <= 0) return null;
+  if (limit >= 1_000_000) return `${(limit / 1_000_000).toFixed(limit % 1_000_000 === 0 ? 0 : 1)}M`;
+  return `${Math.round(limit / 1000)}k`;
+}
+
 export function SettingsDrawer() {
   const open = useRetrStore((s) => s.settingsOpen);
   const setOpen = useRetrStore((s) => s.setSettingsOpen);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
   const endpointModels = useRetrStore((s) => s.endpointModels);
+  const endpointModelLimits = useRetrStore((s) => s.endpointModelLimits);
   const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
   const endpointModelsError = useRetrStore((s) => s.endpointModelsError);
   const loadEndpoints = useRetrStore((s) => s.loadEndpoints);
@@ -39,8 +56,11 @@ export function SettingsDrawer() {
   const settings = useSettingsStore((s) => s.settings);
   const setPatch = useSettingsStore((s) => s.setPatch);
 
+  const [tab, setTab] = useState<SettingsTab>("endpoints");
   const [about, setAbout] = useState<AboutOk | null>(null);
   const [tlLangDraft, setTlLangDraft] = useState("russian");
+  const [maxTurnsDraft, setMaxTurnsDraft] = useState("200");
+  const [compactPctDraft, setCompactPctDraft] = useState(80);
 
   // Add/edit endpoint form
   const [epFormOpen, setEpFormOpen] = useState(false);
@@ -51,6 +71,7 @@ export function SettingsDrawer() {
   const [epUrl, setEpUrl] = useState("");
   const [epModel, setEpModel] = useState("");
   const [epKey, setEpKey] = useState("");
+  const [epCtxOverride, setEpCtxOverride] = useState("");
   const [customModelMode, setCustomModelMode] = useState(false);
   const [probeModels, setProbeModels] = useState<string[]>([]);
   const [probeLoading, setProbeLoading] = useState(false);
@@ -63,7 +84,11 @@ export function SettingsDrawer() {
 
   useEffect(() => {
     if (!open) return;
-    if (settings) setTlLangDraft(settings.default_tl_language || "russian");
+    if (settings) {
+      setTlLangDraft(settings.default_tl_language || "russian");
+      setMaxTurnsDraft(String(settings.agent_max_tool_turns ?? 200));
+      setCompactPctDraft(settings.auto_compact_threshold_pct ?? 80);
+    }
     void loadEndpoints();
     void api.appAbout().then(setAbout).catch(() => {});
     const onKey = (e: KeyboardEvent) => {
@@ -76,12 +101,14 @@ export function SettingsDrawer() {
   if (!open || !settings) return null;
 
   const currentTheme = normalizeTheme(settings.theme);
+  const currentDensity = settings.ui_density === "compact" ? "compact" : "comfortable";
   const currentLogo = settings.logo_variant || DEFAULT_LOGO_VARIANT;
 
   const resetFormState = () => {
     setEditingId(null);
     setEditingHasKey(false);
     setCustomModelMode(false);
+    setEpCtxOverride("");
     setProbeModels([]);
     setProbeError(null);
     setProbeCount(null);
@@ -106,6 +133,7 @@ export function SettingsDrawer() {
     setEpProtocol(ep.protocol);
     setEpUrl(ep.base_url);
     setEpModel(ep.default_model);
+    setEpCtxOverride(ep.context_limit ? String(ep.context_limit) : "");
     setEpKey("");
     const cached = endpointModels[ep.id] ?? [];
     setProbeModels(cached);
@@ -148,6 +176,7 @@ export function SettingsDrawer() {
       editingId ??
       (endpoints.some((x) => x.id === slug) ? `${slug}-${Date.now() % 1000}` : slug);
     const fallbackModel = buildModelOptions(epProtocol, probeModels, epModel)[0] ?? "default";
+    const parsedCtx = Number.parseInt(epCtxOverride.trim(), 10);
     const payload: ApiEndpoint = {
       id,
       name: epName.trim(),
@@ -157,6 +186,7 @@ export function SettingsDrawer() {
       reasoning: "auto",
       max_concurrency: 2,
       request_delay_ms: 150,
+      context_limit: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,
     };
     const ok = await upsertEndpoint(payload, epKey.trim() || null);
     if (ok) {
@@ -180,473 +210,659 @@ export function SettingsDrawer() {
 
   return (
     <div
-      className="drawer-backdrop"
+      className="settings-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
     >
-      <aside className="drawer-panel" role="dialog" aria-label="Настройки ReTR" data-testid="settings-drawer">
-        <div className="drawer-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <RetrLogo variant={currentLogo} size={20} />
-            <span className="drawer-title">Настройки ReTR</span>
+      <section
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Настройки ReTR"
+        data-testid="settings-drawer"
+      >
+        <div className="settings-modal-head">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <RetrLogo variant={currentLogo} size={22} />
+            <div>
+              <div className="drawer-title">Настройки ReTR</div>
+              <div className="hud-muted">Подключения, агент, оформление и параметры проекта</div>
+            </div>
           </div>
-          <button type="button" className="icon-btn" onClick={() => setOpen(false)} aria-label="Закрыть">
-            <IconClose size={13} />
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setOpen(false)}
+            aria-label="Закрыть настройки"
+          >
+            <IconClose size={14} />
           </button>
         </div>
 
-        <div className="drawer-body">
-          {/* API Endpoints (Stage 3 — unified OpenAI-compat, Gemini, Anthropic, Local) */}
-          <section className="set-section">
-            <div className="hud-row">
-              <span className="set-section-title">API Endpoints (Агент и Батч)</span>
+        <div className="settings-modal-body">
+          {/* Left Tab Navigation */}
+          <nav className="settings-nav" role="tablist" aria-label="Разделы настроек">
+            {SETTINGS_TABS.map((t) => (
               <button
+                key={t.id}
                 type="button"
-                className="m3-btn tonal sm"
-                onClick={() => {
-                  if (epFormOpen) {
-                    setEpFormOpen(false);
-                    resetFormState();
-                  } else {
-                    applyPreset(ENDPOINT_PRESETS[0]);
-                  }
-                }}
-                data-testid="add-endpoint-btn"
+                role="tab"
+                aria-selected={tab === t.id}
+                className={`settings-nav-item ${tab === t.id ? "active" : ""}`}
+                onClick={() => setTab(t.id)}
+                data-testid={`settings-tab-${t.id}`}
               >
-                <IconPlus size={11} /> Добавить
+                <span className="settings-nav-label">{t.label}</span>
+                <span className="settings-nav-desc">{t.desc}</span>
               </button>
-            </div>
+            ))}
+          </nav>
 
-            <div className="chip-row">
-              {ENDPOINT_PRESETS.map((p) => (
-                <button
-                  key={p.label}
-                  type="button"
-                  className="filter-chip"
-                  onClick={() => applyPreset(p)}
-                >
-                  + {p.label}
-                </button>
-              ))}
-            </div>
-
-            {epFormOpen && (
-              <form className="bible-form" onSubmit={(e) => void handleSaveEndpoint(e)}>
+          {/* Right Content Pane */}
+          <div className="settings-pane">
+            {tab === "endpoints" && (
+              <section className="set-section">
                 <div className="hud-row">
-                  <strong style={{ fontSize: 11.5 }}>
-                    {editingId ? "Редактирование эндпоинта" : "Новый API Endpoint"}
-                  </strong>
-                  <span className="hud-muted">{protocolShortLabel(epProtocol)}</span>
-                </div>
-                <div className="form-grid-2">
-                  <input
-                    className="m3-input"
-                    placeholder="Название (напр. Google Gemini)"
-                    value={epName}
-                    onChange={(e) => setEpName(e.target.value)}
-                    required
-                  />
-                  <select
-                    className="m3-select"
-                    value={epProtocol}
-                    onChange={(e) => {
-                      const nextProto = e.target.value as ApiProtocol;
-                      setEpProtocol(nextProto);
-                      setProbeModels([]);
-                      setProbeCount(null);
-                      setProbeError(null);
-                      const matched = ENDPOINT_PRESETS.find((p) => p.protocol === nextProto);
-                      if (matched && !editingId) {
-                        setEpUrl(matched.base_url);
-                        setEpModel(matched.default_model);
-                      }
-                    }}
-                  >
-                    <option value="gemini_native">Google Gemini Native</option>
-                    <option value="open_ai_compat">OpenAI-compatible</option>
-                    <option value="anthropic">Anthropic Messages</option>
-                  </select>
-                </div>
-                <input
-                  className="m3-input"
-                  placeholder="Base URL (напр. https://generativelanguage.googleapis.com/v1beta)"
-                  value={epUrl}
-                  onChange={(e) => setEpUrl(e.target.value)}
-                  required
-                />
-                <input
-                  className="m3-input"
-                  type="password"
-                  placeholder={
-                    editingHasKey
-                      ? "API-ключ уже сохранён (введите новый, чтобы заменить)"
-                      : "API-ключ (хранится в OS Keyring; пусто для Ollama/LM Studio)"
-                  }
-                  value={epKey}
-                  onChange={(e) => setEpKey(e.target.value)}
-                />
-
-                {/* Model selector + live fetch right inside the form */}
-                <div className="ep-model-row">
-                  {customModelMode ? (
-                    <input
-                      className="m3-input"
-                      style={{ flex: 1, minWidth: 0 }}
-                      placeholder="ID модели (напр. gemini-2.5-flash)"
-                      value={epModel}
-                      onChange={(e) => setEpModel(e.target.value)}
-                    />
-                  ) : (
-                    <select
-                      className="m3-select"
-                      style={{ flex: 1, minWidth: 0 }}
-                      value={epModel || formModelOptions[0] || ""}
-                      onChange={(e) => setEpModel(e.target.value)}
-                      data-testid="form-model-select"
-                    >
-                      {formModelOptions.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                  <span className="set-section-title">API Endpoints (Агент и Батч)</span>
                   <button
                     type="button"
                     className="m3-btn tonal sm"
-                    disabled={probeLoading || !epUrl.trim()}
-                    onClick={() => void handleProbeFormModels()}
-                    title="Загрузить актуальный список моделей с API"
-                    data-testid="probe-models-btn"
-                  >
-                    {probeLoading ? "Загрузка…" : "↻ Модели"}
-                  </button>
-                  <button
-                    type="button"
-                    className="m3-btn ghost sm"
-                    onClick={() => setCustomModelMode((v) => !v)}
-                    title={customModelMode ? "Выбрать из списка" : "Ввести ID модели вручную"}
-                  >
-                    {customModelMode ? "Список" : "Вручную"}
-                  </button>
-                </div>
-
-                {probeError && <div className="ep-status-err">{probeError}</div>}
-                {!probeError && probeCount !== null && (
-                  <div className="ep-status-ok">
-                    ✓ Загружено моделей с API: {probeCount}. Выберите нужную в списке выше.
-                  </div>
-                )}
-
-                <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                  <button
-                    type="button"
-                    className="m3-btn ghost sm"
                     onClick={() => {
-                      setEpFormOpen(false);
-                      resetFormState();
+                      if (epFormOpen) {
+                        setEpFormOpen(false);
+                        resetFormState();
+                      } else {
+                        applyPreset(ENDPOINT_PRESETS[0]);
+                      }
                     }}
+                    data-testid="add-endpoint-btn"
                   >
-                    Отмена
-                  </button>
-                  <button type="submit" className="m3-btn primary sm">
-                    {editingId ? "Сохранить изменения" : "Сохранить эндпоинт"}
+                    <IconPlus size={12} /> Добавить
                   </button>
                 </div>
-              </form>
-            )}
 
-            {endpoints.length === 0 ? (
-              <div className="hud-muted">
-                Эндпоинты не настроены. Выберите пресет выше (Google Gemini, OpenRouter, Anthropic
-                или локальный Ollama / LM Studio). Ключи хранятся только в связке ключей ОС.
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {endpoints.map((ep) => {
-                  const isActive = ep.id === activeEndpointId;
-                  const loaded = endpointModels[ep.id] ?? [];
-                  const isLoading = Boolean(endpointModelsLoading[ep.id]);
-                  const loadErr = endpointModelsError[ep.id] ?? null;
-                  const options = buildModelOptions(ep.protocol, loaded, ep.default_model);
-                  const panelOpen = expandedModelsEpId === ep.id;
-                  const filteredList = (loaded.length > 0 ? loaded : options).filter((m) =>
-                    !modelSearch.trim()
-                      ? true
-                      : m.toLowerCase().includes(modelSearch.trim().toLowerCase()),
-                  );
+                <div className="chip-row">
+                  {ENDPOINT_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className="filter-chip"
+                      onClick={() => applyPreset(p)}
+                    >
+                      + {p.label}
+                    </button>
+                  ))}
+                </div>
 
-                  return (
-                    <div key={ep.id} className="bible-card" data-testid={`endpoint-card-${ep.id}`}>
-                      <div className="hud-row">
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <button
-                            type="button"
-                            className={`badge ${isActive ? "ok" : ""}`}
-                            onClick={() => void setActiveEndpoint(ep.id)}
-                          >
-                            {isActive ? "✓ Активен" : "Выбрать"}
-                          </button>
-                          <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {ep.name}
-                          </strong>
-                          <span className="badge">{protocolShortLabel(ep.protocol)}</span>
-                        </div>
-                        <div style={{ display: "flex", gap: 3, alignItems: "center" }}>
-                          <button
-                            type="button"
-                            className="m3-btn ghost sm"
-                            onClick={() => openEditEndpoint(ep)}
-                          >
-                            Изменить
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title="Удалить эндпоинт"
-                            onClick={() => void deleteEndpoint(ep.id)}
-                          >
-                            <IconTrash size={12} />
-                          </button>
-                        </div>
-                      </div>
+                {epFormOpen && (
+                  <form className="bible-form" onSubmit={(e) => void handleSaveEndpoint(e)}>
+                    <div className="hud-row">
+                      <strong>
+                        {editingId ? "Редактирование эндпоинта" : "Новый API Endpoint"}
+                      </strong>
+                      <span className="hud-muted">{protocolShortLabel(epProtocol)}</span>
+                    </div>
+                    <div className="form-grid-2">
+                      <input
+                        className="m3-input"
+                        placeholder="Название (напр. Google Gemini)"
+                        value={epName}
+                        onChange={(e) => setEpName(e.target.value)}
+                        required
+                      />
+                      <select
+                        className="m3-select"
+                        value={epProtocol}
+                        onChange={(e) => {
+                          const nextProto = e.target.value as ApiProtocol;
+                          setEpProtocol(nextProto);
+                          setProbeModels([]);
+                          setProbeCount(null);
+                          setProbeError(null);
+                          const matched = ENDPOINT_PRESETS.find((p) => p.protocol === nextProto);
+                          if (matched && !editingId) {
+                            setEpUrl(matched.base_url);
+                            setEpModel(matched.default_model);
+                          }
+                        }}
+                      >
+                        <option value="gemini_native">Google Gemini Native</option>
+                        <option value="open_ai_compat">OpenAI-compatible</option>
+                        <option value="anthropic">Anthropic Messages</option>
+                      </select>
+                    </div>
+                    <input
+                      className="m3-input"
+                      placeholder="Base URL (напр. https://generativelanguage.googleapis.com/v1beta)"
+                      value={epUrl}
+                      onChange={(e) => setEpUrl(e.target.value)}
+                      required
+                    />
+                    <div className="form-grid-2">
+                      <input
+                        className="m3-input"
+                        type="password"
+                        placeholder={
+                          editingHasKey
+                            ? "Ключ сохранён (введите новый для замены)"
+                            : "API-ключ (OS Keyring; пусто для Ollama)"
+                        }
+                        value={epKey}
+                        onChange={(e) => setEpKey(e.target.value)}
+                      />
+                      <input
+                        className="m3-input"
+                        type="number"
+                        min={4096}
+                        step={1024}
+                        placeholder="Окно контекста (авто из API)"
+                        title="Оставьте пустым для автоматического определения из API (удобно задать вручную для Ollama/LM Studio)"
+                        value={epCtxOverride}
+                        onChange={(e) => setEpCtxOverride(e.target.value)}
+                      />
+                    </div>
 
-                      {/* Inline model picker right on the card */}
-                      <div className="ep-model-row">
+                    <div className="ep-model-row">
+                      {customModelMode ? (
+                        <input
+                          className="m3-input"
+                          style={{ flex: 1, minWidth: 0 }}
+                          placeholder="ID модели (напр. gemini-2.5-flash)"
+                          value={epModel}
+                          onChange={(e) => setEpModel(e.target.value)}
+                        />
+                      ) : (
                         <select
                           className="m3-select"
-                          style={{ flex: 1, minWidth: 0, fontSize: 11.5 }}
-                          value={ep.default_model}
-                          onChange={(e) => void setEndpointDefaultModel(ep.id, e.target.value)}
-                          aria-label={`Модель для ${ep.name}`}
-                          data-testid={`endpoint-model-select-${ep.id}`}
+                          style={{ flex: 1, minWidth: 0 }}
+                          value={epModel || formModelOptions[0] || ""}
+                          onChange={(e) => setEpModel(e.target.value)}
+                          data-testid="form-model-select"
                         >
-                          {options.map((m) => (
+                          {formModelOptions.map((m) => (
                             <option key={m} value={m}>
                               {m}
                             </option>
                           ))}
                         </select>
-                        <button
-                          type="button"
-                          className={`m3-btn ${panelOpen ? "tonal" : "ghost"} sm`}
-                          disabled={isLoading}
-                          onClick={() => void handleCardModelsClick(ep)}
-                          data-testid={`endpoint-models-btn-${ep.id}`}
-                        >
-                          {isLoading
-                            ? "Загрузка…"
-                            : loaded.length > 0
-                              ? `Модели (${loaded.length})`
-                              : "↻ Модели"}
-                        </button>
-                      </div>
-
-                      {loadErr && (
-                        <div className="ep-status-err" data-testid={`endpoint-models-err-${ep.id}`}>
-                          {loadErr}
-                        </div>
                       )}
+                      <button
+                        type="button"
+                        className="m3-btn tonal sm"
+                        disabled={probeLoading || !epUrl.trim()}
+                        onClick={() => void handleProbeFormModels()}
+                        title="Загрузить актуальный список моделей с API"
+                        data-testid="probe-models-btn"
+                      >
+                        {probeLoading ? "Загрузка…" : "↻ Модели"}
+                      </button>
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => setCustomModelMode((v) => !v)}
+                      >
+                        {customModelMode ? "Список" : "Вручную"}
+                      </button>
+                    </div>
 
-                      {panelOpen && (
-                        <div
-                          className="ep-models-panel"
-                          data-testid={`endpoint-models-panel-${ep.id}`}
-                        >
-                          <div className="ep-model-row">
-                            <input
-                              className="m3-input"
-                              style={{ flex: 1, minWidth: 0 }}
-                              placeholder="Поиск модели… (напр. flash, pro)"
-                              value={modelSearch}
-                              onChange={(e) => setModelSearch(e.target.value)}
-                            />
-                            <button
-                              type="button"
-                              className="m3-btn ghost sm"
-                              disabled={isLoading}
-                              onClick={() => void fetchEndpointModels(ep.id)}
-                              title="Обновить список с сервера"
-                            >
-                              ↻
-                            </button>
-                          </div>
-                          {isLoading ? (
-                            <div className="hud-muted">Запрашиваю список моделей у API…</div>
-                          ) : filteredList.length === 0 ? (
-                            <div className="hud-muted">
-                              {loaded.length === 0
-                                ? "Не удалось получить модели. Проверьте API-ключ и URL."
-                                : "Ничего не найдено по фильтру."}
+                    {probeError && <div className="ep-status-err">{probeError}</div>}
+                    {!probeError && probeCount !== null && (
+                      <div className="ep-status-ok">
+                        ✓ Загружено моделей с API: {probeCount}. Выберите нужную в списке выше.
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => {
+                          setEpFormOpen(false);
+                          resetFormState();
+                        }}
+                      >
+                        Отмена
+                      </button>
+                      <button type="submit" className="m3-btn primary sm">
+                        {editingId ? "Сохранить изменения" : "Сохранить эндпоинт"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {endpoints.length === 0 ? (
+                  <div className="hud-muted">
+                    Эндпоинты не настроены. Выберите пресет выше (Google Gemini, OpenRouter,
+                    Anthropic или локальный Ollama / LM Studio). Ключи хранятся только в связке
+                    ключей ОС.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {endpoints.map((ep) => {
+                      const isActive = ep.id === activeEndpointId;
+                      const loaded = endpointModels[ep.id] ?? [];
+                      const limits = endpointModelLimits[ep.id] ?? {};
+                      const isLoading = Boolean(endpointModelsLoading[ep.id]);
+                      const loadErr = endpointModelsError[ep.id] ?? null;
+                      const options = buildModelOptions(ep.protocol, loaded, ep.default_model);
+                      const panelOpen = expandedModelsEpId === ep.id;
+                      const filteredList = (loaded.length > 0 ? loaded : options).filter((m) =>
+                        !modelSearch.trim()
+                          ? true
+                          : m.toLowerCase().includes(modelSearch.trim().toLowerCase()),
+                      );
+                      const ctxLabel = fmtCtx(ep.context_limit ?? limits[ep.default_model]);
+
+                      return (
+                        <div key={ep.id} className="bible-card" data-testid={`endpoint-card-${ep.id}`}>
+                          <div className="hud-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                              <button
+                                type="button"
+                                className={`badge ${isActive ? "ok" : ""}`}
+                                onClick={() => void setActiveEndpoint(ep.id)}
+                              >
+                                {isActive ? "✓ Активен" : "Выбрать"}
+                              </button>
+                              <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {ep.name}
+                              </strong>
+                              <span className="badge">{protocolShortLabel(ep.protocol)}</span>
+                              {ctxLabel && <span className="badge">{ctxLabel} ctx</span>}
                             </div>
-                          ) : (
-                            <div className="ep-models-list">
-                              {filteredList.slice(0, 60).map((m) => {
-                                const selected = m === ep.default_model;
+                            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                              <button
+                                type="button"
+                                className="m3-btn ghost sm"
+                                onClick={() => openEditEndpoint(ep)}
+                              >
+                                Изменить
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                title="Удалить эндпоинт"
+                                onClick={() => void deleteEndpoint(ep.id)}
+                              >
+                                <IconTrash size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="ep-model-row">
+                            <select
+                              className="m3-select"
+                              style={{ flex: 1, minWidth: 0 }}
+                              value={ep.default_model}
+                              onChange={(e) => void setEndpointDefaultModel(ep.id, e.target.value)}
+                              aria-label={`Модель для ${ep.name}`}
+                              data-testid={`endpoint-model-select-${ep.id}`}
+                            >
+                              {options.map((m) => {
+                                const ml = fmtCtx(limits[m]);
                                 return (
-                                  <button
-                                    key={m}
-                                    type="button"
-                                    className={`ep-model-item ${selected ? "active" : ""}`}
-                                    onClick={() => {
-                                      void setEndpointDefaultModel(ep.id, m);
-                                      setExpandedModelsEpId(null);
-                                    }}
-                                  >
-                                    <span className="hud-mono">{m}</span>
-                                    {selected && <span className="badge ok">✓</span>}
-                                  </button>
+                                  <option key={m} value={m}>
+                                    {ml ? `${m} (${ml})` : m}
+                                  </option>
                                 );
                               })}
+                            </select>
+                            <button
+                              type="button"
+                              className={`m3-btn ${panelOpen ? "tonal" : "ghost"} sm`}
+                              disabled={isLoading}
+                              onClick={() => void handleCardModelsClick(ep)}
+                              data-testid={`endpoint-models-btn-${ep.id}`}
+                            >
+                              {isLoading
+                                ? "Загрузка…"
+                                : loaded.length > 0
+                                  ? `Модели (${loaded.length})`
+                                  : "↻ Модели"}
+                            </button>
+                          </div>
+
+                          {loadErr && (
+                            <div className="ep-status-err" data-testid={`endpoint-models-err-${ep.id}`}>
+                              {loadErr}
                             </div>
                           )}
+
+                          {panelOpen && (
+                            <div
+                              className="ep-models-panel"
+                              data-testid={`endpoint-models-panel-${ep.id}`}
+                            >
+                              <div className="ep-model-row">
+                                <input
+                                  className="m3-input"
+                                  style={{ flex: 1, minWidth: 0 }}
+                                  placeholder="Поиск модели… (напр. flash, pro, gemma)"
+                                  value={modelSearch}
+                                  onChange={(e) => setModelSearch(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="m3-btn ghost sm"
+                                  disabled={isLoading}
+                                  onClick={() => void fetchEndpointModels(ep.id)}
+                                  title="Обновить список с сервера"
+                                >
+                                  ↻
+                                </button>
+                              </div>
+                              {isLoading ? (
+                                <div className="hud-muted">Запрашиваю список моделей у API…</div>
+                              ) : filteredList.length === 0 ? (
+                                <div className="hud-muted">
+                                  {loaded.length === 0
+                                    ? "Не удалось получить модели. Проверьте API-ключ и URL."
+                                    : "Ничего не найдено по фильтру."}
+                                </div>
+                              ) : (
+                                <div className="ep-models-list">
+                                  {filteredList.slice(0, 80).map((m) => {
+                                    const selected = m === ep.default_model;
+                                    const ml = fmtCtx(limits[m]);
+                                    return (
+                                      <button
+                                        key={m}
+                                        type="button"
+                                        className={`ep-model-item ${selected ? "active" : ""}`}
+                                        onClick={() => {
+                                          void setEndpointDefaultModel(ep.id, m);
+                                          setExpandedModelsEpId(null);
+                                        }}
+                                      >
+                                        <span className="hud-mono">{m}</span>
+                                        <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                                          {ml && <span className="hud-muted">{ml}</span>}
+                                          {selected && <span className="badge ok">✓</span>}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="hud-row">
+                            <span className="hud-mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {ep.base_url}
+                            </span>
+                            <span className={`badge ${ep.key_present ? "ok" : "warn"}`}>
+                              {ep.key_present ? `key ${ep.masked_tail ?? "OK"}` : "без ключа"}
+                            </span>
+                          </div>
                         </div>
-                      )}
-
-                      <div className="hud-row">
-                        <span className="hud-mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {ep.base_url}
-                        </span>
-                        <span className={`badge ${ep.key_present ? "ok" : "warn"}`}>
-                          {ep.key_present ? `key ${ep.masked_tail ?? "OK"}` : "без ключа"}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* Theme */}
-          <section className="set-section">
-            <div className="set-section-title">Тема оформления</div>
-            <div className="theme-grid">
-              {THEME_OPTIONS.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className={`theme-opt ${currentTheme === t.id ? "active" : ""}`}
-                  onClick={() => void setPatch({ theme: t.id })}
-                  data-testid={`theme-opt-${t.id}`}
-                >
-                  <span className="theme-swatch" style={{ background: t.swatch }} />
-                  <span>{t.label}</span>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Logo Colorway Picker (D1–D6, default D6) */}
-          <section className="set-section">
-            <div className="set-section-title">Расцветка логотипа (Concept D)</div>
-            <div className="logo-picker-grid">
-              {LOGO_VARIANTS.map((v) => (
-                <button
-                  key={v.id}
-                  type="button"
-                  className={`logo-opt ${currentLogo === v.id ? "active" : ""}`}
-                  onClick={() => void setPatch({ logo_variant: v.id })}
-                  data-testid={`logo-opt-${v.id}`}
-                >
-                  <RetrLogo variant={v.id} size={28} />
-                  <div className="logo-opt-info">
-                    <span className="logo-opt-name">{v.label}</span>
-                    <span className="logo-opt-desc">{v.descRu}</span>
+                      );
+                    })}
                   </div>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Workflow & Project Defaults */}
-          <section className="set-section">
-            <div className="set-section-title">Перевод и проекты</div>
-            <div className="set-row">
-              <span>Язык интерфейса</span>
-              <select
-                className="m3-select"
-                value={settings.ui_language}
-                onChange={(e) => void setPatch({ ui_language: e.target.value })}
-              >
-                <option value="system">Системный</option>
-                <option value="ru">Русский</option>
-                <option value="en">English</option>
-              </select>
-            </div>
-            <div className="set-row">
-              <span>Папка tl по умолчанию</span>
-              <input
-                className="m3-input"
-                style={{ width: 120 }}
-                value={tlLangDraft}
-                onChange={(e) => setTlLangDraft(e.target.value)}
-                onBlur={() => {
-                  const v = tlLangDraft.trim() || "russian";
-                  if (v !== settings.default_tl_language) {
-                    void setPatch({ default_tl_language: v });
-                  }
-                }}
-              />
-            </div>
-            <label className="set-row">
-              <span>Авто-экспорт в game/tl/ после Merge</span>
-              <input
-                type="checkbox"
-                checked={settings.auto_export_on_merge}
-                onChange={(e) => void setPatch({ auto_export_on_merge: e.target.checked })}
-              />
-            </label>
-            <label className="set-row">
-              <span>Автоподготовка проекта при открытии</span>
-              <input
-                type="checkbox"
-                checked={settings.auto_prepare_project}
-                onChange={(e) => void setPatch({ auto_prepare_project: e.target.checked })}
-              />
-            </label>
-          </section>
-
-          {/* Diagnostics & About */}
-          <section className="set-section">
-            <div className="set-section-title">Диагностика и версия</div>
-            <label className="set-row">
-              <span>Проверять обновления при старте</span>
-              <input
-                type="checkbox"
-                checked={settings.check_updates_on_start}
-                onChange={(e) => void setPatch({ check_updates_on_start: e.target.checked })}
-              />
-            </label>
-            <label className="set-row">
-              <span>Локальный crash-лог при сбое</span>
-              <input
-                type="checkbox"
-                checked={settings.crash_reports}
-                onChange={(e) => void setPatch({ crash_reports: e.target.checked })}
-              />
-            </label>
-            {about && (
-              <div className="hud-row" style={{ paddingTop: 4 }}>
-                <span className="hud-muted">
-                  ReTR v{about.version} · sidecar{" "}
-                  <strong style={{ color: about.unrpyc_available ? "var(--success)" : "var(--warning)" }}>
-                    {about.unrpyc_available ? "OK" : "не собран"}
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  className="m3-btn tonal sm"
-                  onClick={() => void checkForUpdatesInteractive()}
-                >
-                  Обновления
-                </button>
-              </div>
+                )}
+              </section>
             )}
-          </section>
+
+            {tab === "agent" && (
+              <section className="set-section">
+                <div className="set-section-title">Цикл инструментов и лимиты</div>
+                <div className="set-row">
+                  <div>
+                    <div>Максимум шагов инструментов за ход</div>
+                    <div className="hud-muted">
+                      По умолчанию 200 (0 = без лимита). Детектор зацикливания работает всегда.
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      className="m3-input"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      style={{ width: 92 }}
+                      value={maxTurnsDraft}
+                      onChange={(e) => setMaxTurnsDraft(e.target.value)}
+                      onBlur={() => {
+                        const n = Math.max(0, Number.parseInt(maxTurnsDraft, 10) || 0);
+                        setMaxTurnsDraft(String(n));
+                        if (n !== (settings.agent_max_tool_turns ?? 200)) {
+                          void setPatch({ agent_max_tool_turns: n });
+                        }
+                      }}
+                      data-testid="agent-max-turns-input"
+                    />
+                    <button
+                      type="button"
+                      className="m3-btn ghost sm"
+                      onClick={() => {
+                        setMaxTurnsDraft("0");
+                        void setPatch({ agent_max_tool_turns: 0 });
+                      }}
+                    >
+                      Без лимита
+                    </button>
+                  </div>
+                </div>
+
+                <div className="set-section-title" style={{ marginTop: 10 }}>
+                  Суммаризация контекста (`/compact`) и KV-кэш
+                </div>
+                <label className="set-row">
+                  <div>
+                    <div>Автоматическое сжатие контекста</div>
+                    <div className="hud-muted">
+                      Срабатывает строго между ходами — никогда не ломает KV-кэш внутри цикла.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_compact_enabled ?? true}
+                    onChange={(e) => void setPatch({ auto_compact_enabled: e.target.checked })}
+                  />
+                </label>
+
+                <div className="set-row">
+                  <div>
+                    <div>Порог авто-суммаризации</div>
+                    <div className="hud-muted">
+                      Доля от реального окна контекста выбранной модели ({compactPctDraft}%).
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <input
+                      type="range"
+                      min={50}
+                      max={95}
+                      step={5}
+                      value={compactPctDraft}
+                      disabled={!(settings.auto_compact_enabled ?? true)}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setCompactPctDraft(v);
+                        void setPatch({ auto_compact_threshold_pct: v });
+                      }}
+                      data-testid="auto-compact-threshold-slider"
+                    />
+                    <span className="hud-mono" style={{ minWidth: 36, textAlign: "right" }}>
+                      {compactPctDraft}%
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bible-card">
+                  <strong>Защита Prompt Cache (KV-кэша)</strong>
+                  <div className="hud-muted" style={{ lineHeight: 1.5 }}>
+                    Системный промпт статичен, порядок 13 MCP-инструментов детерминирован, а ответы
+                    инструментов внутри хода не переписываются на лету. Правила стиля Библии
+                    передаются внутри <code>read_scene</code>, а сжатие истории происходит только в
+                    момент <code>/compact</code> или при достижении порога выше.
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {tab === "appearance" && (
+              <section className="set-section">
+                <div className="set-section-title">Тема оформления</div>
+                <div className="theme-grid">
+                  {THEME_OPTIONS.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`theme-opt ${currentTheme === t.id ? "active" : ""}`}
+                      onClick={() => void setPatch({ theme: t.id })}
+                      data-testid={`theme-opt-${t.id}`}
+                    >
+                      <span className="theme-swatch" style={{ background: t.swatch }} />
+                      <span>{t.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="set-section-title" style={{ marginTop: 10 }}>
+                  Масштаб и плотность интерфейса
+                </div>
+                <div className="theme-grid">
+                  <button
+                    type="button"
+                    className={`theme-opt ${currentDensity === "comfortable" ? "active" : ""}`}
+                    onClick={() => void setPatch({ ui_density: "comfortable" })}
+                    data-testid="density-opt-comfortable"
+                  >
+                    <span>Обычный (рекомендуется)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`theme-opt ${currentDensity === "compact" ? "active" : ""}`}
+                    onClick={() => void setPatch({ ui_density: "compact" })}
+                    data-testid="density-opt-compact"
+                  >
+                    <span>Компактный</span>
+                  </button>
+                </div>
+
+                <div className="set-section-title" style={{ marginTop: 10 }}>
+                  Расцветка логотипа (Concept D)
+                </div>
+                <div className="logo-picker-grid">
+                  {LOGO_VARIANTS.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      className={`logo-opt ${currentLogo === v.id ? "active" : ""}`}
+                      onClick={() => void setPatch({ logo_variant: v.id })}
+                      data-testid={`logo-opt-${v.id}`}
+                    >
+                      <RetrLogo variant={v.id} size={28} />
+                      <div className="logo-opt-info">
+                        <span className="logo-opt-name">{v.label}</span>
+                        <span className="logo-opt-desc">{v.descRu}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="set-row" style={{ marginTop: 6 }}>
+                  <span>Язык интерфейса</span>
+                  <select
+                    className="m3-select"
+                    value={settings.ui_language}
+                    onChange={(e) => void setPatch({ ui_language: e.target.value })}
+                  >
+                    <option value="system">Системный</option>
+                    <option value="ru">Русский</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </section>
+            )}
+
+            {tab === "project" && (
+              <section className="set-section">
+                <div className="set-section-title">Перевод и проекты Ren&apos;Py</div>
+                <div className="set-row">
+                  <span>Папка tl по умолчанию</span>
+                  <input
+                    className="m3-input"
+                    style={{ width: 140 }}
+                    value={tlLangDraft}
+                    onChange={(e) => setTlLangDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = tlLangDraft.trim() || "russian";
+                      if (v !== settings.default_tl_language) {
+                        void setPatch({ default_tl_language: v });
+                      }
+                    }}
+                  />
+                </div>
+                <label className="set-row">
+                  <span>Автоподготовка проекта (.rpa / .rpyc → tl)</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_prepare_project}
+                    onChange={(e) => void setPatch({ auto_prepare_project: e.target.checked })}
+                  />
+                </label>
+                <label className="set-row">
+                  <span>Автоэкспорт в game/tl/ после Accept</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_export_on_merge}
+                    onChange={(e) => void setPatch({ auto_export_on_merge: e.target.checked })}
+                  />
+                </label>
+
+                <div className="set-section-title" style={{ marginTop: 10 }}>
+                  О приложении
+                </div>
+                <div className="bible-card">
+                  <div className="hud-row">
+                    <strong>
+                      {about?.name ?? "ReTR"} v{about?.version ?? "0.99.0"}
+                    </strong>
+                    <span className={`badge ${about?.unrpyc_available ? "ok" : "warn"}`}>
+                      {about?.unrpyc_available ? "sidecar готов" : "нет sidecar"}
+                    </span>
+                  </div>
+                  <div className="hud-muted">
+                    Integrated Translation Environment for Ren&apos;Py · SQLite WAL + FTS5 + MCP
+                  </div>
+                  <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="m3-btn tonal sm"
+                      onClick={() => void checkForUpdatesInteractive()}
+                    >
+                      Проверить обновления
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {tab === "harnesses" && (
+              <section className="set-section">
+                <div className="set-section-title">Внешние CLI/ACP Harness&apos;ы (Этап 4)</div>
+                <div className="bible-card">
+                  <strong>Изолированное подключение через ReTR MCP</strong>
+                  <div className="hud-muted" style={{ lineHeight: 1.55 }}>
+                    На Этапе 4 здесь появится автодетект и настройка стартовой пятёрки внешних
+                    агентов поверх уже готового <code>retr-mcp</code>:
+                  </div>
+                  <div className="chip-row" style={{ marginTop: 6 }}>
+                    <span className="badge">Antigravity (agy)</span>
+                    <span className="badge">OpenCode (ACP)</span>
+                    <span className="badge">Claude Code</span>
+                    <span className="badge">Codex</span>
+                    <span className="badge">pi (RPC)</span>
+                  </div>
+                </div>
+              </section>
+            )}
+          </div>
         </div>
-      </aside>
+      </section>
     </div>
   );
 }

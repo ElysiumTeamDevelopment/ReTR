@@ -1085,4 +1085,60 @@ translate russian strings:
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn agent_bible_mutations_in_same_run_group_into_single_rollbackable_checkpoint() {
+        let dir = temp_dir("grouped-cp");
+        let mut db = ProjectDb::open(&dir.join(".retr/project.db")).unwrap();
+        let run_id = db.start_agent_run("builtin_api", Some("m"), None).unwrap();
+
+        let cp1 = db
+            .update_style_rules("Стиль: литературный", true, Some(run_id))
+            .unwrap();
+        let cp2 = db
+            .upsert_character(
+                &CharacterCard {
+                    tag: "s".into(),
+                    original_name: "Sayori".into(),
+                    translated_name: "Сайори".into(),
+                    gender: Some("female".into()),
+                    speech_style: None,
+                    addressing: Default::default(),
+                    notes: None,
+                },
+                true,
+                Some(run_id),
+            )
+            .unwrap();
+        let cp3 = db
+            .upsert_glossary_term(
+                &GlossaryTermInput {
+                    source_term: "Literature Club".into(),
+                    target_term: "Литературный клуб".into(),
+                    case_sensitive: false,
+                    forbidden: vec![],
+                    notes: None,
+                },
+                true,
+                Some(run_id),
+            )
+            .unwrap();
+
+        // Все 3 вызова в рамках одного хода агента сгруппированы в ОДИН чекпоинт!
+        assert_eq!(cp1, cp2);
+        assert_eq!(cp2, cp3);
+        let cps = db.list_checkpoints(10).unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].items_count, 3);
+        assert!(cps[0].label.contains("3 изм."));
+
+        // Откат одного группового чекпоинта откатывает все 3 изменения целиком.
+        db.rollback_checkpoint(cp1).unwrap();
+        let bible = db.get_bible().unwrap();
+        assert!(bible.style_rules_md.is_empty());
+        assert!(bible.characters.is_empty());
+        assert!(bible.glossary.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -25,6 +25,8 @@ export function FloatingHud() {
   const openInExplorer = useRetrStore((s) => s.openInExplorer);
   const exportTl = useRetrStore((s) => s.exportTl);
   const selectSession = useRetrStore((s) => s.selectSession);
+  const compactSession = useRetrStore((s) => s.compactSession);
+  const compactingSessionId = useRetrStore((s) => s.compactingSessionId);
   const pauseBatch = useRetrStore((s) => s.pauseBatch);
   const resumeBatch = useRetrStore((s) => s.resumeBatch);
   const cancelBatch = useRetrStore((s) => s.cancelBatch);
@@ -148,9 +150,23 @@ export function FloatingHud() {
       <div className="hud-section">
         <div className="hud-row">
           <strong>Контекстное окно</strong>
-          <span className="hud-mono">
-            {fmtTokens(ctxUsed)} / {fmtTokens(ctxLimit)} ({ctxPct}%)
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span className="hud-mono">
+              {fmtTokens(ctxUsed)} / {fmtTokens(ctxLimit)} ({ctxPct}%)
+            </span>
+            {activeSess && (
+              <button
+                type="button"
+                className="m3-btn ghost sm"
+                style={{ padding: "1px 6px", fontSize: 11 }}
+                disabled={compactingSessionId === activeSess.id}
+                onClick={() => void compactSession(activeSess.id)}
+                title="Сжать историю сессии (/compact)"
+              >
+                {compactingSessionId === activeSess.id ? "…" : "/compact"}
+              </button>
+            )}
+          </div>
         </div>
         <div className="mini-bar">
           <span style={{ width: `${ctxPct}%` }} />
@@ -158,6 +174,9 @@ export function FloatingHud() {
         {activeSess && (
           <div className="hud-muted">
             Сессия: {fmtTokens(activeSess.tokens_in)} in · {fmtTokens(activeSess.tokens_out)} out
+            {(activeSess.cache_read_tokens ?? 0) > 0
+              ? ` · кэш ${fmtTokens(activeSess.cache_read_tokens ?? 0)}`
+              : ""}
           </div>
         )}
       </div>

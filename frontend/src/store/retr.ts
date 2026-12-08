@@ -73,9 +73,14 @@ export interface StreamToolState {
   summary?: string;
 }
 
+export type StreamBlock =
+  | { type: "text"; text: string }
+  | { type: "tool"; id: string; name: string; ok?: boolean; summary?: string };
+
 export interface SessionStreamState {
   text: string;
   tools: StreamToolState[];
+  blocks: StreamBlock[];
 }
 
 function errMsg(e: unknown): string {
@@ -157,9 +162,11 @@ interface RetrState {
   endpoints: ApiEndpointInfo[];
   activeEndpointId: string | null;
   endpointModels: Record<string, string[]>;
+  endpointModelLimits: Record<string, Record<string, number>>;
   endpointModelsLoading: Record<string, boolean>;
   endpointModelsError: Record<string, string | null>;
   selectedModel: string;
+  compactingSessionId: number | null;
   sessions: ChatSessionRow[];
   activeSessionId: number | null;
   messages: ChatMessageRow[];
@@ -261,6 +268,7 @@ interface RetrState {
 
   sendAgentPrompt: (prompt: string, attachments?: EntryAttachment[]) => Promise<void>;
   retryLastPrompt: (sessionId?: number | null) => Promise<void>;
+  compactSession: (sessionId?: number | null) => Promise<boolean>;
   clearSessionError: (sessionId: number) => void;
   previewMessageRewind: (
     sessionId: number,
@@ -338,9 +346,11 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   endpoints: [],
   activeEndpointId: null,
   endpointModels: {},
+  endpointModelLimits: {},
   endpointModelsLoading: {},
   endpointModelsError: {},
   selectedModel: "",
+  compactingSessionId: null,
   sessions: [],
   activeSessionId: null,
   messages: [],
@@ -1054,6 +1064,18 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       }));
       return;
     }
+    if (lower === "/compact") {
+      await get().compactSession();
+      return;
+    }
+    if (lower === "/batch") {
+      await get().startBatch();
+      return;
+    }
+    if (lower === "/workbench") {
+      set({ uiMode: "workbench" });
+      return;
+    }
     if (lower.startsWith("/search ")) {
       const q = trimmed.slice(8).trim();
       set({ uiMode: "workbench", searchQuery: q });
@@ -1217,9 +1239,29 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       endpointModelsError: { ...s.endpointModelsError, [id]: null },
     }));
     try {
-      const models = await api.retrEndpointListModels(id);
+      let models: string[];
+      const limits: Record<string, number> = {};
+      if (typeof api.retrEndpointListModelsInfo === "function") {
+        const infos = await api.retrEndpointListModelsInfo(id);
+        if (Array.isArray(infos)) {
+          models = infos.map((m) => m.id);
+          for (const m of infos) {
+            if (typeof m.context_limit === "number" && m.context_limit > 0) {
+              limits[m.id] = m.context_limit;
+            }
+          }
+        } else {
+          models = await api.retrEndpointListModels(id);
+        }
+      } else {
+        models = await api.retrEndpointListModels(id);
+      }
       set((s) => ({
         endpointModels: { ...s.endpointModels, [id]: models },
+        endpointModelLimits: {
+          ...s.endpointModelLimits,
+          [id]: { ...(s.endpointModelLimits[id] ?? {}), ...limits },
+        },
         endpointModelsLoading: { ...s.endpointModelsLoading, [id]: false },
         endpointModelsError: { ...s.endpointModelsError, [id]: null },
       }));
@@ -1242,10 +1284,30 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   probeEndpointModels: async (params) => {
     try {
-      const models = await api.retrEndpointProbeModels(params);
+      let models: string[];
+      const limits: Record<string, number> = {};
+      if (typeof api.retrEndpointProbeModelsInfo === "function") {
+        const infos = await api.retrEndpointProbeModelsInfo(params);
+        if (Array.isArray(infos)) {
+          models = infos.map((m) => m.id);
+          for (const m of infos) {
+            if (typeof m.context_limit === "number" && m.context_limit > 0) {
+              limits[m.id] = m.context_limit;
+            }
+          }
+        } else {
+          models = await api.retrEndpointProbeModels(params);
+        }
+      } else {
+        models = await api.retrEndpointProbeModels(params);
+      }
       if (params.endpointId) {
         set((s) => ({
           endpointModels: { ...s.endpointModels, [params.endpointId!]: models },
+          endpointModelLimits: {
+            ...s.endpointModelLimits,
+            [params.endpointId!]: { ...(s.endpointModelLimits[params.endpointId!] ?? {}), ...limits },
+          },
           endpointModelsError: { ...s.endpointModelsError, [params.endpointId!]: null },
         }));
       }
@@ -1413,15 +1475,23 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
       streamingBySession: {
         ...s.streamingBySession,
-        [sessionId]: { text: "", tools: [] },
+        [sessionId]: { text: "", tools: [], blocks: [] },
       },
     }));
 
+    const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
+    const activeEp = get().endpoints.find((e) => e.id === activeId);
+    const chosenModel = get().selectedModel || activeEp?.default_model || "";
+    const resolvedLimit =
+      activeEp?.context_limit ??
+      (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null);
+
     try {
       await api.retrAgentSend(sessionId, trimmed, {
-        endpointId: get().activeEndpointId,
-        model: get().selectedModel || null,
+        endpointId: activeId,
+        model: chosenModel || null,
         attachments,
+        contextLimit: resolvedLimit,
       });
     } catch (e) {
       const msg = errMsg(e);
@@ -1451,13 +1521,20 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       lastErrorBySession: { ...s.lastErrorBySession, [sid]: null },
       streamingBySession: {
         ...s.streamingBySession,
-        [sid]: { text: "", tools: [] },
+        [sid]: { text: "", tools: [], blocks: [] },
       },
     }));
+    const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
+    const activeEp = get().endpoints.find((e) => e.id === activeId);
+    const chosenModel = get().selectedModel || activeEp?.default_model || "";
+    const resolvedLimit =
+      activeEp?.context_limit ??
+      (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null);
     try {
       await api.retrAgentRetry(sid, {
-        endpointId: get().activeEndpointId,
-        model: get().selectedModel || null,
+        endpointId: activeId,
+        model: chosenModel || null,
+        contextLimit: resolvedLimit,
       });
     } catch (e) {
       const msg = errMsg(e);
@@ -1470,6 +1547,30 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         };
       });
       useUiStore.getState().pushToast("error", msg);
+    }
+  },
+
+  compactSession: async (sessionId) => {
+    const sid = sessionId ?? get().activeSessionId;
+    if (sid === null || !get().project) return false;
+    if (get().endpoints.length === 0) {
+      useUiStore.getState().pushToast("warning", "Сначала настройте API Endpoint в Настройках.");
+      return false;
+    }
+    set({ compactingSessionId: sid });
+    try {
+      await api.retrAgentCompactSession(sid, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+      set({ compactingSessionId: null });
+      await get().loadSessions();
+      useUiStore.getState().pushToast("info", "Контекст сессии сжат — история сохранена в ленте.");
+      return true;
+    } catch (e) {
+      set({ compactingSessionId: null });
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
     }
   },
 
@@ -1528,7 +1629,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         messages: s.activeSessionId === sessionId ? res.messages : s.messages,
         lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
         streamingBySession: canResend
-          ? { ...s.streamingBySession, [sessionId]: { text: "", tools: [] } }
+          ? { ...s.streamingBySession, [sessionId]: { text: "", tools: [], blocks: [] } }
           : s.streamingBySession,
         project: s.project ? { ...s.project, overview: res.overview } : null,
       }));
@@ -1590,7 +1691,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     set((s) => ({
       streamingBySession: {
         ...s.streamingBySession,
-        [created.id]: { text: "", tools: [] },
+        [created.id]: { text: "", tools: [], blocks: [] },
       },
     }));
     try {
@@ -1789,24 +1890,32 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     switch (ev.type) {
       case "text_delta":
         set((s) => {
-          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [], blocks: [] };
+          const blocks = [...cur.blocks];
+          const last = blocks[blocks.length - 1];
+          if (last && last.type === "text") {
+            blocks[blocks.length - 1] = { type: "text", text: last.text + ev.delta };
+          } else {
+            blocks.push({ type: "text", text: ev.delta });
+          }
           return {
             streamingBySession: {
               ...s.streamingBySession,
-              [ev.session_id]: { ...cur, text: cur.text + ev.delta },
+              [ev.session_id]: { ...cur, text: cur.text + ev.delta, blocks },
             },
           };
         });
         break;
       case "tool_call_start":
         set((s) => {
-          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [], blocks: [] };
           return {
             streamingBySession: {
               ...s.streamingBySession,
               [ev.session_id]: {
                 ...cur,
                 tools: [...cur.tools, { id: ev.call_id, name: ev.name }],
+                blocks: [...cur.blocks, { type: "tool", id: ev.call_id, name: ev.name }],
               },
             },
           };
@@ -1814,7 +1923,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         break;
       case "tool_call_result":
         set((s) => {
-          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [], blocks: [] };
           return {
             streamingBySession: {
               ...s.streamingBySession,
@@ -1822,6 +1931,11 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
                 ...cur,
                 tools: cur.tools.map((t) =>
                   t.id === ev.call_id ? { ...t, ok: ev.ok, summary: ev.summary } : t,
+                ),
+                blocks: cur.blocks.map((b) =>
+                  b.type === "tool" && b.id === ev.call_id
+                    ? { ...b, ok: ev.ok, summary: ev.summary }
+                    : b,
                 ),
               },
             },
@@ -1837,10 +1951,22 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
                   tokens_in: ev.tokens_in,
                   tokens_out: ev.tokens_out,
                   context_used: ev.context_used,
+                  context_limit:
+                    ev.context_limit && ev.context_limit > 0
+                      ? ev.context_limit
+                      : sess.context_limit,
+                  cache_read_tokens:
+                    ev.cache_read_tokens !== undefined
+                      ? ev.cache_read_tokens
+                      : sess.cache_read_tokens,
                 }
               : sess,
           ),
         }));
+        break;
+      case "compacted":
+        void get().loadSessions();
+        useUiStore.getState().pushToast("info", "Контекст сессии автоматически сжат.");
         break;
       case "subagent_created":
         void get().loadSessions();

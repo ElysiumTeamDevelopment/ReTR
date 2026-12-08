@@ -2,7 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EntryAttachment, EntryRow, MergeScope } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { buildModelOptions } from "../../utils/endpointModels";
+import {
+  AgentTimeline,
+  groupStreamBlocks,
+  parseMessageSegments,
+} from "../agent/AgentTimelineBlocks";
+import { MarkdownMessage } from "../agent/MarkdownMessage";
 import { type PendingRewindAction, RewindStagedDialog } from "../agent/RewindStagedDialog";
+import {
+  filterSlashCommands,
+  type SlashCommandDef,
+  SlashCommandMenu,
+} from "../agent/SlashCommandMenu";
 import { IconCheck, IconClose, IconPlus } from "../common/Icons";
 
 interface WorkbenchRightPanelProps {
@@ -10,18 +21,8 @@ interface WorkbenchRightPanelProps {
   currentScope: MergeScope;
 }
 
-const MIN_WIDTH = 250;
-const MAX_WIDTH = 460;
-
-function parseTools(json: string | null): Array<{ id?: string; name: string; ok?: boolean; summary?: string }> {
-  if (!json) return [];
-  try {
-    const arr = JSON.parse(json);
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
-  }
-}
+const MIN_WIDTH = 270;
+const MAX_WIDTH = 500;
 
 /**
  * Сворачиваемая правая панель Workbench в стиле Cursor:
@@ -68,8 +69,9 @@ export function WorkbenchRightPanel({
   const setDraft = useRetrStore((s) => s.setDraft);
   const commitDraft = useRetrStore((s) => s.commitDraft);
 
-  const [width, setWidth] = useState(312);
+  const [width, setWidth] = useState(332);
   const [composerText, setComposerText] = useState("");
+  const [slashIdx, setSlashIdx] = useState(0);
   const [attachContext, setAttachContext] = useState(true);
   const [renamingSession, setRenamingSession] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -136,6 +138,20 @@ export function WorkbenchRightPanel({
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  };
+
+  const slashItems = useMemo(() => filterSlashCommands(composerText), [composerText]);
+  const safeSlashIdx = slashItems.length > 0 ? Math.min(slashIdx, slashItems.length - 1) : 0;
+
+  const applySlashCommand = async (cmd: SlashCommandDef) => {
+    if (cmd.needsArg) {
+      setComposerText(cmd.command);
+      setSlashIdx(0);
+      return;
+    }
+    setComposerText("");
+    setSlashIdx(0);
+    await runQuickCommand(cmd.command);
   };
 
   const handleSend = async () => {
@@ -352,7 +368,18 @@ export function WorkbenchRightPanel({
               </div>
             ) : (
               messages.map((msg) => {
-                const tools = parseTools(msg.tool_calls_json);
+                if (msg.role === "compaction") {
+                  return (
+                    <div key={msg.id} className="compaction-divider">
+                      <details>
+                        <summary>Контекст сжат</summary>
+                        <div className="compaction-summary-body">
+                          <MarkdownMessage content={msg.content} compact />
+                        </div>
+                      </details>
+                    </div>
+                  );
+                }
                 if (msg.role === "user") {
                   const isEditing = editingMessageId === msg.id;
                   return (
@@ -426,22 +453,10 @@ export function WorkbenchRightPanel({
                   );
                 }
 
+                const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
                 return (
                   <div key={msg.id} className="msg-agent compact">
-                    {tools.length > 0 && (
-                      <div className="tool-strip">
-                        {tools.map((t, i) => (
-                          <span key={t.id ?? i} className="tool-chip">
-                            <span className="ok-mark">{t.ok === false ? "✕" : "✓"}</span> {t.name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {msg.content && (
-                      <div className="agent-text compact" style={{ whiteSpace: "pre-wrap" }}>
-                        {msg.content}
-                      </div>
-                    )}
+                    <AgentTimeline segments={segments} compact />
                   </div>
                 );
               })
@@ -449,19 +464,11 @@ export function WorkbenchRightPanel({
 
             {liveStream && (
               <div className="msg-agent compact">
-                {liveStream.tools.length > 0 && (
-                  <div className="tool-strip">
-                    {liveStream.tools.map((t) => (
-                      <span key={t.id} className="tool-chip">
-                        <span className="ok-mark">{t.ok === undefined ? "…" : t.ok ? "✓" : "✕"}</span>{" "}
-                        {t.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <div className="agent-text compact" style={{ whiteSpace: "pre-wrap" }}>
-                  {liveStream.text || "Агент работает…"}
-                </div>
+                <AgentTimeline
+                  segments={groupStreamBlocks(liveStream.blocks)}
+                  compact
+                  streamingFallback="Агент работает…"
+                />
               </div>
             )}
             <div ref={feedEndRef} />
@@ -483,7 +490,13 @@ export function WorkbenchRightPanel({
                 </button>
               </div>
             )}
-            <div className="composer compact">
+            <div className="composer compact" style={{ position: "relative" }}>
+              <SlashCommandMenu
+                items={slashItems}
+                selectedIndex={safeSlashIdx}
+                onHover={setSlashIdx}
+                onSelect={(cmd) => void applySlashCommand(cmd)}
+              />
               {contextLabel && (
                 <div className="ctx-chip-row">
                   {attachContext ? (
@@ -513,10 +526,35 @@ export function WorkbenchRightPanel({
               <textarea
                 className="composer-input compact"
                 rows={2}
-                placeholder="Спросить агента или /qa, /sync, /bible…"
+                placeholder="Спросить агента или / для команд…"
                 value={composerText}
-                onChange={(e) => setComposerText(e.target.value)}
+                onChange={(e) => {
+                  setComposerText(e.target.value);
+                  setSlashIdx(0);
+                }}
                 onKeyDown={(e) => {
+                  if (slashItems.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i + 1) % slashItems.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+                      return;
+                    }
+                    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                      e.preventDefault();
+                      void applySlashCommand(slashItems[safeSlashIdx]);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setComposerText("");
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void handleSend();

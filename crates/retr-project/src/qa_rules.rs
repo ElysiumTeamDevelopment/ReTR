@@ -463,11 +463,7 @@ impl ProjectDb {
             "{}правило QA `{code_norm}`",
             if by_agent { "Agent: " } else { "" }
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = crate::bible::get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = before.as_ref().map(serde_json::to_string).transpose()?;
         let after_json = Some(serde_json::to_string(&after)?);
         tx.execute(
@@ -475,6 +471,7 @@ impl ProjectDb {
              VALUES (?1, 'qa_rule', ?2, ?3, ?4, ?5)",
             params![cp_id, rule_id.to_string(), before_json, after_json, now],
         )?;
+        crate::bible::refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
 
         let _ = self.recompute_all_qa()?;
@@ -524,17 +521,14 @@ impl ProjectDb {
             if by_agent { "Agent: " } else { "" },
             before.qa_code
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = crate::bible::get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = Some(serde_json::to_string(&before)?);
         tx.execute(
             "INSERT INTO bible_revisions (checkpoint_id, section, item_key, before_json, after_json, created_at)
              VALUES (?1, 'qa_rule', ?2, ?3, NULL, ?4)",
             params![cp_id, rule_id.to_string(), before_json, now],
         )?;
+        crate::bible::refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
 
         let _ = self.recompute_all_qa()?;

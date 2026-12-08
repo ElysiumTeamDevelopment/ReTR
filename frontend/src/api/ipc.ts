@@ -36,6 +36,7 @@ import type {
   MessageRewindPreview,
   MessageRewindResult,
   ModeHint,
+  ModelInfo,
   ModelsOk,
   NextItemOk,
   OpenOk,
@@ -327,6 +328,8 @@ export const api = {
   retrEndpointKeyDelete: (id: string) =>
     call<EndpointsListOk>("retr_endpoint_key_delete", { id }),
   retrEndpointListModels: (id: string) => call<string[]>("retr_endpoint_list_models", { id }),
+  retrEndpointListModelsInfo: (id: string) =>
+    call<ModelInfo[]>("retr_endpoint_list_models_info", { id }),
   retrEndpointProbeModels: (params: {
     protocol: ApiProtocol;
     baseUrl: string;
@@ -334,6 +337,18 @@ export const api = {
     endpointId?: string | null;
   }) =>
     call<string[]>("retr_endpoint_probe_models", {
+      protocol: params.protocol,
+      base_url: params.baseUrl,
+      api_key: params.apiKey ?? null,
+      endpoint_id: params.endpointId ?? null,
+    }),
+  retrEndpointProbeModelsInfo: (params: {
+    protocol: ApiProtocol;
+    baseUrl: string;
+    apiKey?: string | null;
+    endpointId?: string | null;
+  }) =>
+    call<ModelInfo[]>("retr_endpoint_probe_models_info", {
       protocol: params.protocol,
       base_url: params.baseUrl,
       api_key: params.apiKey ?? null,
@@ -408,6 +423,7 @@ export const api = {
       endpointId?: string | null;
       model?: string | null;
       attachments?: EntryAttachment[];
+      contextLimit?: number | null;
     },
   ) =>
     call<void>("retr_agent_send", {
@@ -416,12 +432,23 @@ export const api = {
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
       attachments: opts?.attachments ?? [],
+      context_limit: opts?.contextLimit ?? null,
     }),
   retrAgentRetry: (
     sessionId: number,
-    opts?: { endpointId?: string | null; model?: string | null },
+    opts?: { endpointId?: string | null; model?: string | null; contextLimit?: number | null },
   ) =>
     call<void>("retr_agent_retry", {
+      session_id: sessionId,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+      context_limit: opts?.contextLimit ?? null,
+    }),
+  retrAgentCompactSession: (
+    sessionId: number,
+    opts?: { endpointId?: string | null; model?: string | null },
+  ) =>
+    call<string>("retr_agent_compact_session", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,

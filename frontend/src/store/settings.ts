@@ -12,6 +12,10 @@ interface SettingsState {
   setPatch: (patch: Partial<Settings>) => Promise<boolean>;
 }
 
+function applyDensity(density: string | undefined): void {
+  document.documentElement.dataset.density = density === "compact" ? "compact" : "comfortable";
+}
+
 export const useSettingsStore = create<SettingsState>()((set) => ({
   settings: null,
   loading: false,
@@ -23,6 +27,7 @@ export const useSettingsStore = create<SettingsState>()((set) => ({
       set({ settings: res.settings });
       applyUiLanguage(res.settings.ui_language);
       applyTheme(res.settings.theme);
+      applyDensity(res.settings.ui_density);
     } catch (e) {
       const msg = e instanceof IpcError ? e.message : String(e);
       useUiStore.getState().pushToast("error", msg);
@@ -37,6 +42,9 @@ export const useSettingsStore = create<SettingsState>()((set) => ({
       set({ settings: res.settings });
       if (patch.theme !== undefined) {
         applyTheme(res.settings.theme);
+      }
+      if (patch.ui_density !== undefined) {
+        applyDensity(res.settings.ui_density);
       }
       if (patch.ui_language !== undefined) {
         applyUiLanguage(res.settings.ui_language);

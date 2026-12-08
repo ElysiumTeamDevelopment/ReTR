@@ -200,8 +200,12 @@ export interface Settings {
   batch_delay_ms: number;
   allow_empty_strings: boolean;
   theme: string;
+  ui_density?: string;
   logo_variant: string;
   ui_language: string;
+  agent_max_tool_turns?: number;
+  auto_compact_enabled?: boolean;
+  auto_compact_threshold_pct?: number;
   check_updates_on_start: boolean;
   crash_reports: boolean;
   recent_projects: RecentProjectEntry[];
@@ -625,6 +629,12 @@ export interface ApiEndpoint {
   reasoning: ReasoningMode;
   max_concurrency: number;
   request_delay_ms: number;
+  context_limit?: number | null;
+}
+
+export interface ModelInfo {
+  id: string;
+  context_limit?: number | null;
 }
 
 export interface ApiEndpointInfo extends ApiEndpoint {
@@ -713,6 +723,9 @@ export interface ChatSessionRow {
   tokens_out: number;
   context_used: number;
   context_limit: number;
+  cache_read_tokens?: number;
+  compacted_summary?: string | null;
+  compacted_until_msg_id?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -798,7 +811,10 @@ export type AgentEvent =
       tokens_in: number;
       tokens_out: number;
       context_used: number;
+      context_limit?: number;
+      cache_read_tokens?: number;
     }
+  | { type: "compacted"; session_id: number; summary: string }
   | {
       type: "subagent_created";
       parent_session_id: number | null;

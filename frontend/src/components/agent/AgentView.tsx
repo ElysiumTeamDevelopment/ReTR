@@ -1,39 +1,33 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
 import { buildModelOptions } from "../../utils/endpointModels";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
-import { IconBook, IconCheck, IconFolder, IconHistory, IconSync } from "../common/Icons";
+import { IconBook, IconCheck, IconFolder, IconSync } from "../common/Icons";
+import {
+  AgentTimeline,
+  groupStreamBlocks,
+  parseMessageSegments,
+} from "./AgentTimelineBlocks";
+import { MarkdownMessage } from "./MarkdownMessage";
 import { type PendingRewindAction, RewindStagedDialog } from "./RewindStagedDialog";
-
-interface ParsedToolCall {
-  id?: string;
-  name: string;
-  ok?: boolean;
-  summary?: string;
-}
-
-function parseTools(json: string | null): ParsedToolCall[] {
-  if (!json) return [];
-  try {
-    const arr = JSON.parse(json);
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
-  }
-}
+import {
+  filterSlashCommands,
+  type SlashCommandDef,
+  SlashCommandMenu,
+} from "./SlashCommandMenu";
 
 export function AgentView() {
   const project = useRetrStore((s) => s.project);
   const preparing = useRetrStore((s) => s.preparing);
   const preparePrompt = useRetrStore((s) => s.preparePrompt);
-  const stagedPreview = useRetrStore((s) => s.stagedPreview);
   const sessions = useRetrStore((s) => s.sessions);
   const activeSessionId = useRetrStore((s) => s.activeSessionId);
   const messages = useRetrStore((s) => s.messages);
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
   const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
+  const compactingSessionId = useRetrStore((s) => s.compactingSessionId);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
   const endpointModels = useRetrStore((s) => s.endpointModels);
@@ -54,7 +48,6 @@ export function AgentView() {
   const selectSession = useRetrStore((s) => s.selectSession);
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const rejectScope = useRetrStore((s) => s.rejectScope);
-  const rollbackCheckpoint = useRetrStore((s) => s.rollbackCheckpoint);
   const exportTl = useRetrStore((s) => s.exportTl);
   const runQuickCommand = useRetrStore((s) => s.runQuickCommand);
   const retryLastPrompt = useRetrStore((s) => s.retryLastPrompt);
@@ -73,14 +66,11 @@ export function AgentView() {
 
   const [promptLang, setPromptLang] = useState("russian");
   const [composerText, setComposerText] = useState("");
+  const [slashIdx, setSlashIdx] = useState(0);
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
   const [editingMessageText, setEditingMessageText] = useState("");
   const [pendingRewind, setPendingRewind] = useState<PendingRewindAction | null>(null);
-
-  const handlePickFolder = async () => {
-    const folder = await pickProjectFolder();
-    if (folder) await inspectFolderForOpen(folder);
-  };
+  const feedEndRef = useRef<HTMLDivElement>(null);
 
   const ov = project?.overview;
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -92,6 +82,7 @@ export function AgentView() {
   const liveStream =
     activeSessionId !== null ? streamingBySession[activeSessionId] ?? null : null;
   const isStreaming = Boolean(liveStream);
+  const isCompacting = activeSessionId !== null && compactingSessionId === activeSessionId;
   const lastError =
     activeSessionId !== null ? lastErrorBySession[activeSessionId] ?? null : null;
   const lastMsg = messages[messages.length - 1] ?? null;
@@ -105,6 +96,29 @@ export function AgentView() {
       (Boolean(lastError) || lastMsg?.role === "user"),
   );
 
+  const slashItems = useMemo(() => filterSlashCommands(composerText), [composerText]);
+  const safeSlashIdx = slashItems.length > 0 ? Math.min(slashIdx, slashItems.length - 1) : 0;
+
+  useEffect(() => {
+    feedEndRef.current?.scrollIntoView?.({ block: "end" });
+  }, [messages.length, liveStream?.text, liveStream?.blocks.length]);
+
+  const handlePickFolder = async () => {
+    const folder = await pickProjectFolder();
+    if (folder) await inspectFolderForOpen(folder);
+  };
+
+  const applySlashCommand = async (cmd: SlashCommandDef) => {
+    if (cmd.needsArg) {
+      setComposerText(cmd.command);
+      setSlashIdx(0);
+      return;
+    }
+    setComposerText("");
+    setSlashIdx(0);
+    await runQuickCommand(cmd.command);
+  };
+
   const handleSend = async () => {
     const text = composerText.trim();
     if (!text) {
@@ -114,6 +128,7 @@ export function AgentView() {
       return;
     }
     setComposerText("");
+    setSlashIdx(0);
     await runQuickCommand(text);
   };
 
@@ -175,80 +190,180 @@ export function AgentView() {
       ? Math.min(100, Math.round((preparing.done / preparing.total) * 100))
       : 0;
 
+  const totalEntries = ov?.total_entries ?? 0;
+  const translatedCount = totalEntries - (ov?.untranslated_count ?? 0);
+  const progressPct = totalEntries > 0 ? Math.round((translatedCount / totalEntries) * 100) : 0;
+
   return (
     <main className="agent-main">
-      {/* Subagent / batch worker transcript breadcrumb */}
-      {activeSession && activeSession.kind !== "main" && (
-        <div className="external-banner" style={{ background: "var(--tertiary-cont)", color: "var(--on-tertiary-cont)" }}>
-          <span>
-            Просмотр транскрипта субагента: <strong>{activeSession.title}</strong> ({activeSession.status})
-          </span>
-          {parentSession && (
+      {/* Slim sticky project & staged status bar — replaces cluttered top cards */}
+      {project && ov && (
+        <div className="agent-top-strip">
+          <div className="agent-top-left">
+            {activeSession && activeSession.kind !== "main" ? (
+              <div className="agent-breadcrumb">
+                {parentSession && (
+                  <button
+                    type="button"
+                    className="m3-btn ghost sm"
+                    onClick={() => void selectSession(parentSession.id)}
+                  >
+                    ← {parentSession.title}
+                  </button>
+                )}
+                <span className="badge staged">
+                  {activeSession.kind === "batch_worker" ? "Воркер" : "Субагент"}
+                </span>
+                <strong className="agent-top-title">{activeSession.title}</strong>
+              </div>
+            ) : (
+              <>
+                <strong className="agent-top-title">
+                  {activeSession?.title ?? project.name}
+                </strong>
+                <span className="badge ok">
+                  {progressPct}% ({translatedCount}/{totalEntries})
+                </span>
+                {(ov.qa_error_count > 0 || ov.qa_warning_count > 0) && (
+                  <button
+                    type="button"
+                    className={`badge ${ov.qa_error_count > 0 ? "err" : "warn"}`}
+                    onClick={() => {
+                      setUiMode("workbench");
+                      void setFilterPreset("qa");
+                    }}
+                    title="Открыть строки с QA-замечаниями в Workbench"
+                  >
+                    QA {ov.qa_error_count}/{ov.qa_warning_count}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="agent-top-actions">
+            {ov.pending_staged_count > 0 && (
+              <div className="agent-staged-pill" data-testid="agent-staged-card">
+                <span className="badge staged">+{ov.pending_staged_count} staged</span>
+                <button
+                  type="button"
+                  className="m3-btn success sm"
+                  onClick={() => void acceptScope({ kind: "all" }, true)}
+                  title="Принять чистые правки без QA-ошибок в Draft"
+                >
+                  <IconCheck size={12} /> Accept Clean
+                </button>
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  onClick={() => {
+                    setUiMode("workbench");
+                    void setFilterPreset("staged");
+                  }}
+                >
+                  Review
+                </button>
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  onClick={() => void rejectScope({ kind: "all" })}
+                  title="Отклонить все непринятые правки"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
-              className="m3-btn tonal sm"
-              onClick={() => void selectSession(parentSession.id)}
+              className="m3-btn ghost sm"
+              onClick={() => setBibleDrawerOpen(true)}
             >
-              ← К сессии «{parentSession.title}»
+              <IconBook size={13} /> Библия
             </button>
-          )}
+            <button
+              type="button"
+              className="m3-btn ghost sm"
+              disabled={isStreaming}
+              onClick={() => void buildBibleWithAgent()}
+            >
+              Собрать Библию
+            </button>
+            <button
+              type="button"
+              className="m3-btn ghost sm"
+              disabled={Boolean(activeBatch)}
+              onClick={() => void startBatch()}
+            >
+              Батч
+            </button>
+            <button
+              type="button"
+              className={`m3-btn ${ov.dirty_files_count > 0 ? "tonal" : "ghost"} sm`}
+              onClick={() => void exportTl(false)}
+            >
+              <IconSync size={13} /> Sync{ov.dirty_files_count > 0 ? ` (${ov.dirty_files_count})` : ""}
+            </button>
+          </div>
         </div>
       )}
 
-      <div className="agent-scroll">
-        {/* Inline language confirmation when opening a brand new game folder */}
-        {preparePrompt && (
-          <div className="prep-prompt-bar">
-            <div className="agent-card-head">
-              <strong>Подготовка проекта «{preparePrompt.name}»</strong>
-              <span className="hud-muted">{preparePrompt.game_root}</span>
+      {/* Slim inline batch bar when a background batch job is active */}
+      {project && activeBatch && (
+        <div className="agent-batch-strip">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span className="badge staged">Batch #{activeBatch.id}</span>
+            <span>
+              Чанки: {activeBatch.done_chunks}/{activeBatch.total_chunks}
+              {activeBatch.failed_chunks > 0 ? ` · ошибок ${activeBatch.failed_chunks}` : ""}
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div className="mini-bar" style={{ width: 90 }}>
+              <span
+                style={{
+                  width: `${activeBatch.total_chunks > 0 ? Math.round((activeBatch.done_chunks / activeBatch.total_chunks) * 100) : 0}%`,
+                }}
+              />
             </div>
-            <div className="hud-muted">
-              Готовых файлов в <code>game/tl/</code> не найдено. ReTR распакует скрипты из{" "}
-              <code>.rpa</code> в изолированный кэш <code>.retr/cache/</code>, сгенерирует{" "}
-              <code>game/tl/&lt;lang&gt;/*.rpy</code> из AST и создаст проектную БД.
-            </div>
-            <div className="prep-prompt-row">
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <span>Целевой язык tl:</span>
-                <input
-                  className="m3-input"
-                  style={{ width: 130 }}
-                  value={promptLang}
-                  onChange={(e) => setPromptLang(e.target.value)}
-                />
-              </label>
+            {activeBatch.status === "running" ? (
               <button
                 type="button"
-                className="m3-btn primary"
-                onClick={() =>
-                  void prepareProject(
-                    preparePrompt.game_root,
-                    promptLang.trim() || preparePrompt.recommended_lang,
-                    false,
-                  )
-                }
+                className="m3-btn tonal sm"
+                onClick={() => void pauseBatch(activeBatch.id)}
               >
-                Сгенерировать tl и открыть
+                Пауза
               </button>
-              <button type="button" className="m3-btn ghost" onClick={dismissPreparePrompt}>
-                Отмена
+            ) : (
+              <button
+                type="button"
+                className="m3-btn success sm"
+                onClick={() => void resumeBatch(activeBatch.id)}
+              >
+                Продолжить
               </button>
-            </div>
+            )}
+            <button
+              type="button"
+              className="m3-btn ghost sm"
+              onClick={() => void cancelBatch(activeBatch.id)}
+            >
+              Отмена
+            </button>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Active background preparation progress */}
+      {/* Clean Chat Feed */}
+      <div className="agent-feed">
         {preparing && (
           <div className="agent-card">
             <div className="agent-card-head">
               <div className="agent-card-title">
-                <span className="badge staged">Подготовка</span>
-                <span>tl/{preparing.targetLang}</span>
+                <span className="status-dot busy" />
+                <span>Подготовка проекта ({preparing.targetLang})…</span>
               </div>
-              <span className="hud-mono">
-                {preparing.done}/{Math.max(preparing.total, 1)} ({prepPct}%)
-              </span>
+              <span className="hud-mono">{prepPct}%</span>
             </div>
             <div className="mini-bar">
               <span style={{ width: `${prepPct}%` }} />
@@ -257,255 +372,128 @@ export function AgentView() {
           </div>
         )}
 
-        {/* Empty welcome hero when no project is open */}
-        {!project && !preparing && !preparePrompt && (
-          <div className="empty-hero">
-            <div className="empty-hero-head">
-              <RetrLogo variant={logoVariant} size={34} />
-              <div>
-                <h2>ReTR — ITE для Ren&apos;Py</h2>
-                <div className="hud-muted">tl-конвейер из AST · SQLite WAL · MCP Агент · BatchEngine</div>
-              </div>
-            </div>
-            <p>
-              Откройте папку визуальной новеллы или мода (<code>game/</code>). ReTR аккуратно
-              соберёт переводы в <code>game/tl/&lt;lang&gt;/</code>, сохраняя папку игры чистой,
-              извлечёт ремарки и персонажей в Библию и откроет рабочее пространство.
-            </p>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                type="button"
-                className="m3-btn primary"
-                onClick={() => void handlePickFolder()}
-              >
-                <IconFolder size={13} /> Открыть папку игры / мода
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Active project overview card */}
-        {project && ov && (
+        {preparePrompt && (
           <div className="agent-card">
             <div className="agent-card-head">
               <div className="agent-card-title">
-                <span>{project.name}</span>
-                <span className="badge primary">tl/{project.target_lang}</span>
-                {ov.dirty_files_count > 0 && (
-                  <span className="badge warn">не синхронизировано: {ov.dirty_files_count}</span>
-                )}
+                <IconFolder size={15} />
+                <span>В проекте пока нет папки game/tl/</span>
               </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="m3-btn primary sm"
-                  onClick={() => setUiMode("workbench")}
-                >
-                  Открыть Workbench
-                </button>
-                <button
-                  type="button"
-                  className="m3-btn tonal sm"
-                  onClick={() => void buildBibleWithAgent()}
-                  title="Агент прочитает первые сцены и заполнит Библию (с чекпоинтом)"
-                >
-                  ✦ Собрать Библию
-                </button>
-                <button
-                  type="button"
-                  className="m3-btn tonal sm"
-                  onClick={() => void startBatch({ file_ids: [], only_untranslated: true })}
-                  title="Запустить возобновляемый батч-перевод непереведённых строк"
-                >
-                  ▶ Батч-перевод
-                </button>
-                <button
-                  type="button"
-                  className="m3-btn tonal sm"
-                  onClick={() => setBibleDrawerOpen(true)}
-                >
-                  <IconBook size={12} /> Библия
-                </button>
-                <button
-                  type="button"
-                  className="m3-btn ghost sm"
-                  onClick={() => void exportTl(false)}
-                >
-                  <IconSync size={12} /> Sync tl/
-                </button>
-              </div>
-            </div>
-
-            <div className="stats-grid">
-              <div className="stat-tile">
-                <span className="stat-label">Всего строк</span>
-                <span className="stat-val">{ov.total_entries}</span>
-              </div>
-              <div className="stat-tile">
-                <span className="stat-label">Draft / Approved</span>
-                <span className="stat-val">
-                  {ov.draft_count} / {ov.approved_count}
-                </span>
-              </div>
-              <div className="stat-tile">
-                <span className="stat-label">В буфере (Staged)</span>
-                <span className="stat-val" style={{ color: ov.pending_staged_count > 0 ? "var(--tertiary)" : undefined }}>
-                  +{ov.pending_staged_count}
-                </span>
-              </div>
-              <div className="stat-tile">
-                <span className="stat-label">QA Err / Warn</span>
-                <span
-                  className="stat-val"
-                  style={{ color: ov.qa_error_count > 0 ? "var(--error)" : ov.qa_warning_count > 0 ? "var(--warning)" : "var(--success)" }}
-                >
-                  {ov.qa_error_count} / {ov.qa_warning_count}
-                </span>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Active BatchEngine Job Progress Card */}
-        {project && activeBatch && (
-          <div className="agent-card">
-            <div className="agent-card-head">
-              <div className="agent-card-title">
-                <span className="badge staged">Batch #{activeBatch.id}</span>
-                <span>
-                  Чанки: {activeBatch.done_chunks}/{activeBatch.total_chunks}
-                  {activeBatch.failed_chunks > 0 ? ` · ошибок ${activeBatch.failed_chunks}` : ""}
-                </span>
-              </div>
-              <div style={{ display: "flex", gap: 5 }}>
-                {activeBatch.status === "running" ? (
-                  <button
-                    type="button"
-                    className="m3-btn tonal sm"
-                    onClick={() => void pauseBatch(activeBatch.id)}
-                  >
-                    Пауза
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="m3-btn success sm"
-                    onClick={() => void resumeBatch(activeBatch.id)}
-                  >
-                    Продолжить
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="m3-btn ghost sm"
-                  onClick={() => void cancelBatch(activeBatch.id)}
-                >
-                  Отмена
-                </button>
-              </div>
-            </div>
-            <div className="mini-bar">
-              <span
-                style={{
-                  width: `${activeBatch.total_chunks > 0 ? Math.round((activeBatch.done_chunks / activeBatch.total_chunks) * 100) : 0}%`,
-                }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Interactive Staged Edits Card */}
-        {project && ov && ov.pending_staged_count > 0 && (
-          <div className="agent-card" data-testid="agent-staged-card">
-            <div className="agent-card-head">
-              <div className="agent-card-title">
-                <span className="badge staged">+{ov.pending_staged_count} staged</span>
-                <span>Предложенные правки ожидают Review</span>
-              </div>
-              {ov.conflict_staged_count > 0 && (
-                <span className="badge warn">конфликтов: {ov.conflict_staged_count}</span>
-              )}
-            </div>
-
-            {stagedPreview.length > 0 && (
-              <div className="stage-preview">
-                {stagedPreview.slice(0, 4).map((row) => (
-                  <div key={row.id} className="sp-row">
-                    <span className="sp-spk">{row.speaker_tag ?? "—"}</span>
-                    <span className="sp-orig" title={row.original_text}>
-                      {row.original_text}
-                    </span>
-                    <span className="sp-new" title={row.pending_staged[0]?.proposed_text}>
-                      {row.pending_staged[0]?.proposed_text}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="m3-btn success sm"
-                onClick={() => void acceptScope({ kind: "all" }, true)}
-              >
-                <IconCheck size={12} /> Accept Clean → Draft
-              </button>
-              <button
-                type="button"
-                className="m3-btn tonal sm"
-                onClick={() => {
-                  setUiMode("workbench");
-                  void setFilterPreset("staged");
-                }}
-              >
-                Открыть в редакторе
-              </button>
               <button
                 type="button"
                 className="m3-btn ghost sm"
-                onClick={() => void rejectScope({ kind: "all" })}
+                onClick={dismissPreparePrompt}
               >
-                Отклонить все
+                Отмена
+              </button>
+            </div>
+            <div className="hud-muted">
+              Папка: <span className="hud-mono">{preparePrompt.game_root}</span>. ReTR безопасно
+              распакует <code>.rpa</code> в изолированный кэш <code>.retr/cache/</code>,
+              декомпилирует <code>.rpyc</code> и сгенерирует чистый <code>game/tl/</code>.
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                className="m3-input"
+                style={{ width: 150 }}
+                value={promptLang}
+                onChange={(e) => setPromptLang(e.target.value)}
+                placeholder="russian"
+                aria-label="Целевой язык tl"
+              />
+              <button
+                type="button"
+                className="m3-btn primary sm"
+                onClick={() =>
+                  void prepareProject(preparePrompt.game_root, promptLang.trim() || "russian")
+                }
+              >
+                Подготовить и сгенерировать tl/{promptLang.trim() || "russian"}
               </button>
             </div>
           </div>
         )}
 
-        {/* Recent Checkpoints quick rollback card */}
-        {project && project.checkpoints.length > 0 && (
-          <div className="agent-card">
-            <div className="agent-card-head">
-              <div className="agent-card-title">
-                <IconHistory size={13} />
-                <span>Последние чекпоинты ({project.checkpoints.length})</span>
-              </div>
+        {!project && !preparing && !preparePrompt && (
+          <div className="agent-empty">
+            <RetrLogo variant={logoVariant} size={46} />
+            <h2>Добро пожаловать в ReTR</h2>
+            <p>
+              Откройте папку с игрой или модом Ren&apos;Py — ReTR сам подготовит <code>game/tl/</code>,
+              соберёт Библию перевода, прогонит QA и даст удобный inline-review без единой модалки.
+            </p>
+            <button type="button" className="m3-btn primary" onClick={() => void handlePickFolder()}>
+              <IconFolder size={15} /> Открыть проект Ren&apos;Py
+            </button>
+          </div>
+        )}
+
+        {/* Clean empty-session starter prompts */}
+        {project && messages.length === 0 && !liveStream && isMainSession && (
+          <div className="chat-welcome">
+            <div className="chat-welcome-title">
+              Чем займёмся в «{project.name}»?
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              {project.checkpoints.slice(0, 3).map((cp) => (
-                <div key={cp.id} className="cp-item">
-                  <div className="cp-meta">
-                    <span className="cp-label">{cp.label}</span>
-                    <span className="hud-muted">
-                      {cp.kind === "bible" ? "Библия" : "Реплики"} · {cp.items_count} изм.
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="m3-btn tonal sm"
-                    onClick={() => void rollbackCheckpoint(cp.id)}
-                  >
-                    ↺ Откатить
-                  </button>
-                </div>
-              ))}
+            <div className="chat-welcome-sub">
+              Агент работает через 13 MCP-инструментов поверх проектной БД и всегда предлагает правки
+              в буфер <code>staged_edits</code> для безопасного ревью.
+            </div>
+            <div className="chat-starter-grid">
+              <button
+                type="button"
+                className="chat-starter-btn"
+                onClick={() => void buildBibleWithAgent()}
+              >
+                <strong>Собрать Библию перевода</strong>
+                <span>Прочитать первые сцены, персонажей, обращения и термины</span>
+              </button>
+              <button
+                type="button"
+                className="chat-starter-btn"
+                onClick={() =>
+                  setComposerText("Переведи интерфейс мода (строки меню, кнопок и настроек)")
+                }
+              >
+                <strong>Перевести интерфейс мода</strong>
+                <span>Найти и перевести UI-строки с учётом ограничений длины</span>
+              </button>
+              <button
+                type="button"
+                className="chat-starter-btn"
+                onClick={() =>
+                  setComposerText("Покажи список сцен и переведи первую непереведённую сцену")
+                }
+              >
+                <strong>Перевести первую сцену</strong>
+                <span>С ремарками Ren&apos;Py, Библией и автопроверкой QA</span>
+              </button>
+              <button
+                type="button"
+                className="chat-starter-btn"
+                onClick={() => void runQuickCommand("/qa")}
+              >
+                <strong>Проверить QA проекта</strong>
+                <span>Переменные [var], теги &#123;tag&#125;, глоссарий и переносы</span>
+              </button>
             </div>
           </div>
         )}
 
-        {/* Persistent Session Messages + Streaming Live Output */}
+        {/* Persistent Session Messages (Markdown + Safe HTML + Interleaved Tool Steps) */}
         {messages.map((msg) => {
-          const tools = parseTools(msg.tool_calls_json);
+          if (msg.role === "compaction") {
+            return (
+              <div key={msg.id} className="compaction-divider" data-testid="compaction-divider">
+                <details>
+                  <summary>Контекст сжат · показать сводку</summary>
+                  <div className="compaction-summary-body">
+                    <MarkdownMessage content={msg.content} compact />
+                  </div>
+                </details>
+              </div>
+            );
+          }
+
           if (msg.role === "user") {
             const isEditing = editingMessageId === msg.id;
             return (
@@ -514,7 +502,7 @@ export function AgentView() {
                   <div className="msg-edit-box" data-testid={`msg-edit-box-${msg.id}`}>
                     <textarea
                       className="composer-input"
-                      rows={2}
+                      rows={3}
                       value={editingMessageText}
                       autoFocus
                       onChange={(e) => setEditingMessageText(e.target.value)}
@@ -582,181 +570,202 @@ export function AgentView() {
             );
           }
 
+          const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
           return (
             <div key={msg.id} className="msg-agent">
-              {tools.length > 0 && (
-                <div className="tool-strip">
-                  {tools.map((t, i) => (
-                    <span key={t.id ?? i} className="tool-chip">
-                      <span className="ok-mark">{t.ok === false ? "✕" : "✓"}</span> {t.name}
-                      {t.summary ? ` · ${t.summary}` : ""}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {msg.content && (
-                <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>
-                  {msg.content}
-                </div>
-              )}
+              <AgentTimeline segments={segments} />
             </div>
           );
         })}
 
         {liveStream && (
           <div className="msg-agent" data-testid="agent-live-stream">
-            {liveStream.tools.length > 0 && (
-              <div className="tool-strip">
-                {liveStream.tools.map((t) => (
-                  <span key={t.id} className="tool-chip">
-                    <span className="ok-mark">{t.ok === undefined ? "…" : t.ok ? "✓" : "✕"}</span>{" "}
-                    {t.name}
-                    {t.summary ? ` · ${t.summary}` : ""}
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>
-              {liveStream.text || "Агент работает…"}
-            </div>
+            <AgentTimeline
+              segments={groupStreamBlocks(liveStream.blocks)}
+              streamingFallback="Агент работает…"
+            />
           </div>
         )}
+
+        {isCompacting && (
+          <div className="compaction-divider">
+            <span>Сжимаю контекст сессии…</span>
+          </div>
+        )}
+
+        <div ref={feedEndRef} />
       </div>
 
-      {/* Bottom M3 Composer */}
+      {/* Bottom M3 Composer with Slash-Command Popup & Non-Blocking Retry */}
       <div className="composer-wrap">
-        {lastError && activeSessionId !== null && (
-          <div className="chat-error-bar" data-testid="agent-error-bar">
-            <span className="chat-error-text" title={lastError}>
-              Ошибка: {lastError}
-            </span>
-            <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
-              {canRetryLast && (
+        <div className="composer-inner">
+          {lastError && activeSessionId !== null && (
+            <div className="chat-error-bar" data-testid="agent-error-bar">
+              <span className="chat-error-text" title={lastError}>
+                Ошибка: {lastError}
+              </span>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+                {canRetryLast && (
+                  <button
+                    type="button"
+                    className="m3-btn tonal sm"
+                    onClick={() => void retryLastPrompt(activeSessionId)}
+                  >
+                    Повторить ↻
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="m3-btn tonal sm"
-                  onClick={() => void retryLastPrompt(activeSessionId)}
+                  className="ctx-chip-x"
+                  title="Скрыть ошибку"
+                  onClick={() => clearSessionError(activeSessionId)}
                 >
-                  Повторить ↻
+                  ×
                 </button>
-              )}
-              <button
-                type="button"
-                className="ctx-chip-x"
-                title="Скрыть ошибку"
-                onClick={() => clearSessionError(activeSessionId)}
-              >
-                ×
-              </button>
+              </div>
             </div>
-          </div>
-        )}
-        <div className="composer">
-          <textarea
-            className="composer-input"
-            rows={1}
-            placeholder={
-              !project
-                ? "Откройте проект, чтобы начать работу с агентом…"
-                : canRetryLast
-                  ? "Нажмите «Повторить ↻» (или Enter), чтобы отправить последнее сообщение ещё раз, либо введите новое…"
-                  : "Попросите перевести сцену, собрать Библию, разобрать QA — или команды /qa, /sync, /bible…"
-            }
-            value={composerText}
-            disabled={!project || !isMainSession}
-            onChange={(e) => setComposerText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
+          )}
+
+          <div className="composer" style={{ position: "relative" }}>
+            <SlashCommandMenu
+              items={slashItems}
+              selectedIndex={safeSlashIdx}
+              onHover={setSlashIdx}
+              onSelect={(cmd) => void applySlashCommand(cmd)}
+            />
+
+            <textarea
+              className="composer-input"
+              rows={2}
+              placeholder={
+                !project
+                  ? "Откройте проект, чтобы начать работу с агентом…"
+                  : canRetryLast
+                    ? "Нажмите «Повторить ↻» (или Enter), чтобы отправить последнее сообщение ещё раз, либо введите новое…"
+                    : "Напишите задачу агенту или введите / для списка команд…"
               }
-            }}
-          />
-          <div className="composer-bar">
-            <div className="driver-pills">
-              {endpoints.length > 0 && activeEp ? (
-                <>
-                  <select
-                    className="m3-select"
-                    style={{ padding: "2px 6px", fontSize: 11 }}
-                    value={activeEndpointId ?? endpoints[0].id}
-                    onChange={(e) => void setActiveEndpoint(e.target.value)}
-                    aria-label="Активный API Endpoint"
-                  >
-                    {endpoints.map((ep) => (
-                      <option key={ep.id} value={ep.id}>
-                        {ep.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="m3-select"
-                    style={{ padding: "2px 6px", fontSize: 11, maxWidth: 210 }}
-                    value={selectedModel || activeEp.default_model}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    aria-label="Модель"
-                    data-testid="agent-model-select"
-                  >
-                    {buildModelOptions(
-                      activeEp.protocol,
-                      endpointModels[activeEp.id],
-                      selectedModel,
-                      activeEp.default_model,
-                    ).map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+              value={composerText}
+              disabled={!project || !isMainSession}
+              onChange={(e) => {
+                setComposerText(e.target.value);
+                setSlashIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (slashItems.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashIdx((i) => (i + 1) % slashItems.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                    e.preventDefault();
+                    void applySlashCommand(slashItems[safeSlashIdx]);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setComposerText("");
+                    return;
+                  }
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              data-testid="agent-composer-input"
+            />
+            <div className="composer-bar">
+              <div className="driver-pills">
+                {endpoints.length > 0 && activeEp ? (
+                  <>
+                    <select
+                      className="m3-select"
+                      style={{ padding: "4px 8px", fontSize: 12 }}
+                      value={activeEndpointId ?? endpoints[0].id}
+                      onChange={(e) => void setActiveEndpoint(e.target.value)}
+                      aria-label="Активный API Endpoint"
+                    >
+                      {endpoints.map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          {ep.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="m3-select"
+                      style={{ padding: "4px 8px", fontSize: 12, maxWidth: 240 }}
+                      value={selectedModel || activeEp.default_model}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      aria-label="Модель"
+                      data-testid="agent-model-select"
+                    >
+                      {buildModelOptions(
+                        activeEp.protocol,
+                        endpointModels[activeEp.id],
+                        selectedModel,
+                        activeEp.default_model,
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="drv-chip"
+                      disabled={Boolean(endpointModelsLoading[activeEp.id])}
+                      onClick={() => void fetchEndpointModels(activeEp.id)}
+                      title="Обновить список моделей с API"
+                    >
+                      {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
                     className="drv-chip"
-                    disabled={Boolean(endpointModelsLoading[activeEp.id])}
-                    onClick={() => void fetchEndpointModels(activeEp.id)}
-                    title="Обновить список моделей с API"
+                    onClick={() => setSettingsOpen(true)}
                   >
-                    {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
+                    + Настроить API Endpoint
                   </button>
-                </>
+                )}
+              </div>
+
+              {isStreaming ? (
+                <button
+                  type="button"
+                  className="m3-btn danger sm"
+                  onClick={() => void cancelAgentTurn(activeSessionId)}
+                >
+                  Остановить
+                </button>
+              ) : !composerText.trim() && canRetryLast ? (
+                <button
+                  type="button"
+                  className="m3-btn primary sm"
+                  onClick={() => void retryLastPrompt(activeSessionId)}
+                  data-testid="retry-last-btn"
+                >
+                  Повторить ↻
+                </button>
               ) : (
                 <button
                   type="button"
-                  className="drv-chip"
-                  onClick={() => setSettingsOpen(true)}
+                  className="m3-btn primary sm"
+                  disabled={!project || !composerText.trim()}
+                  onClick={() => void handleSend()}
+                  data-testid="send-prompt-btn"
                 >
-                  + Настроить API Endpoint
+                  Отправить ↵
                 </button>
               )}
             </div>
-
-            {isStreaming ? (
-              <button
-                type="button"
-                className="m3-btn danger sm"
-                onClick={() => void cancelAgentTurn(activeSessionId)}
-              >
-                Остановить
-              </button>
-            ) : !composerText.trim() && canRetryLast ? (
-              <button
-                type="button"
-                className="m3-btn primary sm"
-                onClick={() => void retryLastPrompt(activeSessionId)}
-                data-testid="retry-last-btn"
-              >
-                Повторить ↻
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="m3-btn primary sm"
-                disabled={!project || !composerText.trim()}
-                onClick={() => void handleSend()}
-                data-testid="send-prompt-btn"
-              >
-                Отправить ↵
-              </button>
-            )}
           </div>
         </div>
       </div>

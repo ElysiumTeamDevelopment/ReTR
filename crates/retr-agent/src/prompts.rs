@@ -23,6 +23,28 @@ pub fn build_bible_prompt(target_lang: &str) -> String {
     )
 }
 
+/// Промпт суммаризации длинной сессии (`/compact` и авто-компакция).
+/// Выполняется ТОЛЬКО в момент явной или пороговой компакции, не ломая KV-кэш на ходу.
+pub fn build_compaction_prompt(previous_summary: Option<&str>, transcript: &str) -> String {
+    let mut out = String::from(
+        "Сожми историю рабочей сессии локализации Ren'Py в компактную структурированную сводку (Markdown, до ~400 слов), \
+         чтобы продолжить работу без потери важных решений.\n\
+         Обязательно сохрани:\n\
+         - Какие файлы и сцены уже переведены / проверены / отправлены в staged_edits;\n\
+         - Принятые решения по стилю, тону персонажей, обращениям («ты»/«вы») и терминологии;\n\
+         - Нерешённые QA-проблемы, открытые вопросы и текущую задачу пользователя.\n\
+         Не включай сырые таблицы всех реплик и JSON-дампы инструментов.\n\n",
+    );
+    if let Some(prev) = previous_summary.filter(|s| !s.trim().is_empty()) {
+        out.push_str("## Предыдущая сводка\n");
+        out.push_str(prev.trim());
+        out.push_str("\n\n");
+    }
+    out.push_str("## Новая часть переписки для сжатия\n");
+    out.push_str(transcript);
+    out
+}
+
 pub fn build_inline_edit_prompt(
     entries: &[EntryRow],
     instruction: &str,

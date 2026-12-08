@@ -13,7 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use batch::{plan_batch_chunks, BatchConfig, BatchEngine};
-pub use builtin_driver::{BuiltinApiDriver, InlineEditRequest};
+pub use builtin_driver::{AgentRunConfig, BuiltinApiDriver, InlineEditRequest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +71,14 @@ pub enum AgentEvent {
         tokens_in: i64,
         tokens_out: i64,
         context_used: i64,
+        #[serde(default)]
+        context_limit: i64,
+        #[serde(default)]
+        cache_read_tokens: i64,
+    },
+    Compacted {
+        session_id: i64,
+        summary: String,
     },
     SubagentCreated {
         parent_session_id: Option<i64>,

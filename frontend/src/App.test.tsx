@@ -298,12 +298,15 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(screen.getByTestId("workbench-inspector-tab")).toBeInTheDocument();
   });
 
-  it("lets the user pick logo colorway D1-D6 and theme Obsidian in SettingsDrawer", async () => {
+  it("lets the user pick logo colorway D1-D6, density, and theme Obsidian in tabbed Settings", async () => {
     const { container } = render(<App />);
     await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
 
     fireEvent.click(screen.getByTestId("settings-toggle-btn"));
     expect(screen.getByTestId("settings-drawer")).toBeInTheDocument();
+
+    // Switch to Appearance tab
+    fireEvent.click(screen.getByTestId("settings-tab-appearance"));
 
     fireEvent.click(screen.getByTestId("logo-opt-d3"));
     await waitFor(() =>
@@ -312,6 +315,9 @@ describe("App (Stage 2 Compact M3)", () => {
 
     fireEvent.click(screen.getByTestId("theme-opt-obsidian"));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("obsidian"));
+
+    fireEvent.click(screen.getByTestId("density-opt-compact"));
+    await waitFor(() => expect(document.documentElement.dataset.density).toBe("compact"));
   });
 
   it("supports creating a new agent session from ProjectsSidebar", async () => {
@@ -447,5 +453,42 @@ describe("App (Stage 2 Compact M3)", () => {
         expect.objectContaining({ resend: true }),
       ),
     );
+  });
+
+  it("renders Markdown + safe HTML, interleaved tool steps, and '/' slash-command menu", async () => {
+    apiMocks.retrListMessages.mockResolvedValue([
+      {
+        id: 20,
+        session_id: 1,
+        run_id: 8,
+        role: "assistant",
+        content: "Сначала читаю сцену.\nГотово!",
+        tool_calls_json: JSON.stringify({
+          version: 2,
+          blocks: [
+            { type: "text", text: "**Шаг 1**: читаю сцену <script>alert(1)</script>" },
+            { type: "tool", id: "t1", name: "read_scene", ok: true, summary: "20 строк" },
+            { type: "text", text: "<details open><summary>Итог</summary>Готово!</details>" },
+          ],
+        }),
+        attachments_json: null,
+        created_at: 1005,
+      },
+    ]);
+
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText("read_scene")).toBeInTheDocument());
+
+    // Markdown strong & safe <details> rendered, <script> stripped
+    expect(container.querySelector("strong")).toBeInTheDocument();
+    expect(container.querySelector("details summary")?.textContent).toBe("Итог");
+    expect(container.querySelector("script")).toBeNull();
+
+    // Typing "/" opens slash-command autocomplete popup
+    const composer = screen.getByTestId("agent-composer-input");
+    fireEvent.change(composer, { target: { value: "/" } });
+    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("slash-opt-compact")).toBeInTheDocument();
+    expect(screen.getByTestId("slash-opt-qa")).toBeInTheDocument();
   });
 });

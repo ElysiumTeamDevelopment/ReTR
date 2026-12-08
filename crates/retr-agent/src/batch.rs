@@ -629,6 +629,7 @@ mod tests {
             reasoning: Reasoning::Auto,
             max_concurrency: 1,
             request_delay_ms: 0,
+            context_limit: None,
         };
         let (tx, _rx) = mpsc::channel(32);
         let summary = BatchEngine::run_job(
@@ -708,6 +709,7 @@ mod tests {
             reasoning: Reasoning::Auto,
             max_concurrency: 1,
             request_delay_ms: 0,
+            context_limit: None,
         };
         let mcp = Arc::new(McpService::from_db_path(db_path.clone()));
         let (tx, _rx) = mpsc::channel(32);

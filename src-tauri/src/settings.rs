@@ -65,9 +65,17 @@ pub struct Settings {
     pub allow_empty_strings: bool,
     /// Тема интерфейса: `"graphite"` (по умолчанию), `"obsidian"`, `"light"`, `"system"`.
     pub theme: String,
+    /// Плотность интерфейса: `"comfortable"` (по умолчанию) или `"compact"`.
+    pub ui_density: String,
     /// Вариант расцветки логотипа Concept D: `"d1"`..`"d6"` (по умолчанию `"d6"`).
     pub logo_variant: String,
     pub ui_language: String,
+    /// Максимум шагов вызова инструментов за один ход агента (`0` = без лимита).
+    pub agent_max_tool_turns: usize,
+    /// Автоматически сжимать контекст сессии при достижении порога.
+    pub auto_compact_enabled: bool,
+    /// Порог авто-суммаризации контекста в % от окна модели (50..95).
+    pub auto_compact_threshold_pct: u8,
     /// Проверять обновления при старте (Tauri updater, Фаза 5).
     pub check_updates_on_start: bool,
     /// Opt-in локальный crash-лог при панике (без сети).
@@ -102,8 +110,12 @@ impl Default for Settings {
             batch_delay_ms: 100,
             allow_empty_strings: true,
             theme: "graphite".into(),
+            ui_density: "comfortable".into(),
             logo_variant: "d6".into(),
             ui_language: "system".into(),
+            agent_max_tool_turns: 200,
+            auto_compact_enabled: true,
+            auto_compact_threshold_pct: 80,
             check_updates_on_start: true,
             crash_reports: false,
             recent_projects: Vec::new(),

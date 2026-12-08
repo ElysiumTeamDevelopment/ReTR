@@ -252,17 +252,19 @@ impl McpService {
                 .filter(|g| lower_orig.contains(&g.source_term.to_lowercase()))
                 .collect();
 
-            Ok((
-                json!({
-                    "file_id": file_id,
-                    "scene_label": scene_label,
-                    "count": compact_entries.len(),
-                    "entries": compact_entries,
-                    "characters": characters,
-                    "relevant_glossary": glossary,
-                }),
-                revs,
-            ))
+            let mut out = json!({
+                "file_id": file_id,
+                "scene_label": scene_label,
+                "count": compact_entries.len(),
+                "entries": compact_entries,
+                "characters": characters,
+                "relevant_glossary": glossary,
+            });
+            if !bible.style_rules_md.trim().is_empty() {
+                out["style_rules_md"] = json!(bible.style_rules_md.trim());
+            }
+
+            Ok((out, revs))
         })?;
 
         self.remember_revs(session_key, &revs);

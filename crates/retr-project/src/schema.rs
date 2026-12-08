@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -221,6 +221,9 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     tokens_out          INTEGER NOT NULL DEFAULT 0,
     context_used        INTEGER NOT NULL DEFAULT 0,
     context_limit       INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+    compacted_summary   TEXT,
+    compacted_until_msg_id INTEGER,
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL
 );
@@ -258,6 +261,32 @@ pub fn configure_and_migrate(conn: &Connection) -> Result<()> {
     if !has_session_col {
         conn.execute(
             "ALTER TABLE agent_runs ADD COLUMN session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL",
+            [],
+        )?;
+    }
+    // Миграция v2 -> v3: поля кэша и суммаризации контекста в `chat_sessions`.
+    let session_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(chat_sessions)")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    if !session_cols.iter().any(|c| c == "cache_read_tokens") {
+        conn.execute(
+            "ALTER TABLE chat_sessions ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !session_cols.iter().any(|c| c == "compacted_summary") {
+        conn.execute(
+            "ALTER TABLE chat_sessions ADD COLUMN compacted_summary TEXT",
+            [],
+        )?;
+    }
+    if !session_cols.iter().any(|c| c == "compacted_until_msg_id") {
+        conn.execute(
+            "ALTER TABLE chat_sessions ADD COLUMN compacted_until_msg_id INTEGER",
             [],
         )?;
     }

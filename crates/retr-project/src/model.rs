@@ -481,6 +481,12 @@ pub struct ChatSessionRow {
     pub tokens_out: i64,
     pub context_used: i64,
     pub context_limit: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub compacted_summary: Option<String>,
+    #[serde(default)]
+    pub compacted_until_msg_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

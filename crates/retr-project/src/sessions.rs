@@ -27,8 +27,11 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSessionRow> {
         tokens_out: r.get(12)?,
         context_used: r.get(13)?,
         context_limit: r.get(14)?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        cache_read_tokens: r.get(15)?,
+        compacted_summary: r.get(16)?,
+        compacted_until_msg_id: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
     })
 }
 
@@ -78,7 +81,9 @@ impl ProjectDb {
             .query_row(
                 "SELECT id, title, kind, parent_session_id, batch_job_id, batch_chunk_id,
                         driver_kind, profile_id, model, external_session_id, status,
-                        tokens_in, tokens_out, context_used, context_limit, created_at, updated_at
+                        tokens_in, tokens_out, context_used, context_limit,
+                        cache_read_tokens, compacted_summary, compacted_until_msg_id,
+                        created_at, updated_at
                  FROM chat_sessions WHERE id = ?1",
                 [session_id],
                 map_session,
@@ -92,7 +97,9 @@ impl ProjectDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, kind, parent_session_id, batch_job_id, batch_chunk_id,
                     driver_kind, profile_id, model, external_session_id, status,
-                    tokens_in, tokens_out, context_used, context_limit, created_at, updated_at
+                    tokens_in, tokens_out, context_used, context_limit,
+                    cache_read_tokens, compacted_summary, compacted_until_msg_id,
+                    created_at, updated_at
              FROM chat_sessions
              ORDER BY updated_at DESC, id DESC",
         )?;
@@ -158,6 +165,63 @@ impl ProjectDb {
                 now,
                 session_id
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Прибавляет счётчик cache-read токенов (KV-кэш провайдера) для телеметрии сессии.
+    pub fn add_session_cache_read_tokens(&self, session_id: i64, cache_read: i64) -> Result<()> {
+        if cache_read <= 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE chat_sessions SET cache_read_tokens = cache_read_tokens + ?1 WHERE id = ?2",
+            params![cache_read, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Фиксирует суммаризацию контекста сессии (`/compact` или авто-компакция):
+    /// сохраняет `compacted_summary` + `compacted_until_msg_id`, не удаляя видимую историю в UI,
+    /// и добавляет визуальный маркер `role = 'compaction'`.
+    pub fn record_session_compaction(
+        &self,
+        session_id: i64,
+        summary: &str,
+        until_msg_id: i64,
+        estimated_summary_tokens: i64,
+    ) -> Result<ChatSessionRow> {
+        let now = now_ts();
+        self.conn.execute(
+            "UPDATE chat_sessions
+             SET compacted_summary = ?1,
+                 compacted_until_msg_id = ?2,
+                 context_used = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![
+                summary,
+                until_msg_id,
+                estimated_summary_tokens,
+                now,
+                session_id
+            ],
+        )?;
+        self.append_chat_message(session_id, None, "compaction", summary, None, None)?;
+        self.get_chat_session(session_id)
+    }
+
+    /// Сбрасывает сохранённую суммаризацию, если откат/удаление затронуло сообщения раньше границы сжатия.
+    fn maybe_clear_compaction_after_rewind(
+        &self,
+        session_id: i64,
+        rewind_msg_id: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chat_sessions
+             SET compacted_summary = NULL, compacted_until_msg_id = NULL
+             WHERE id = ?1 AND compacted_until_msg_id IS NOT NULL AND compacted_until_msg_id >= ?2",
+            params![session_id, rewind_msg_id],
         )?;
         Ok(())
     }
@@ -355,6 +419,7 @@ impl ProjectDb {
             params![now, session_id],
         )?;
         tx.commit()?;
+        let _ = self.maybe_clear_compaction_after_rewind(session_id, message_id);
 
         let messages = self.list_chat_messages(session_id)?;
         let overview = self.overview()?;
@@ -418,6 +483,7 @@ impl ProjectDb {
             params![now, session_id],
         )?;
         tx.commit()?;
+        let _ = self.maybe_clear_compaction_after_rewind(session_id, message_id);
 
         let messages = self.list_chat_messages(session_id)?;
         let overview = self.overview()?;

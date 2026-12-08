@@ -6,13 +6,82 @@ use std::collections::BTreeMap;
 use retr_qa::{
     lint_entry_with_rules, BlockKind, GlossaryTerm, QaInput, QaRuleContext, QaSuppressionRule,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::error::{ProjectError, Result};
 use crate::model::{
     BibleSnapshot, BibleWritePolicy, CharacterCard, GlossaryEntry, GlossaryTermInput, ReviewStatus,
 };
 use crate::{now_ts, ProjectDb};
+
+/// Находит существующий чекпоинт Библии для текущего хода агента (`run_id`) или создаёт новый.
+/// Благодаря этому один ход агента, добавляющий 10 персонажей и 15 терминов, создаёт **1**
+/// осмысленный групповой чекпоинт вместо 25 мелких записей, а откат всё равно возвращает всё
+/// целиком в обратном порядке.
+pub(crate) fn get_or_create_bible_checkpoint(
+    tx: &Transaction<'_>,
+    run_id: Option<i64>,
+    single_label: &str,
+    now: i64,
+) -> Result<i64> {
+    if let Some(rid) = run_id {
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT id FROM checkpoints WHERE kind = 'bible' AND run_id = ?1 ORDER BY id DESC LIMIT 1",
+                [rid],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+    }
+    tx.execute(
+        "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
+        params![single_label, run_id, now],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Обновляет понятный заголовок группового чекпоинта, когда в него попало >1 изменения за ход.
+pub(crate) fn refresh_grouped_bible_checkpoint_label(
+    tx: &Transaction<'_>,
+    cp_id: i64,
+    by_agent: bool,
+) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT section, COUNT(*) FROM bible_revisions WHERE checkpoint_id = ?1 GROUP BY section",
+    )?;
+    let counts: Vec<(String, i64)> = stmt
+        .query_map([cp_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let total: i64 = counts.iter().map(|(_, c)| *c).sum();
+    if total <= 1 {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    for (sec, cnt) in &counts {
+        let name = match sec.as_str() {
+            "rules" => "правила",
+            "character" => "перс.",
+            "glossary" => "терм.",
+            "qa_rule" => "QA-прав.",
+            other => other,
+        };
+        parts.push(format!("{cnt} {name}"));
+    }
+    let prefix = if by_agent {
+        "Ход агента: "
+    } else {
+        ""
+    };
+    let label = format!("{prefix}Библия ({total} изм.: {})", parts.join(", "));
+    tx.execute(
+        "UPDATE checkpoints SET label = ?1 WHERE id = ?2",
+        params![label, cp_id],
+    )?;
+    Ok(())
+}
 
 impl ProjectDb {
     pub fn bible_write_policy(&self) -> Result<BibleWritePolicy> {
@@ -143,11 +212,7 @@ impl ProjectDb {
         } else {
             "Обновлены правила стиля".to_string()
         };
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = before.map(|b| serde_json::to_string(&b)).transpose()?;
         let after_json = Some(serde_json::to_string(&rules_md)?);
         tx.execute(
@@ -155,6 +220,7 @@ impl ProjectDb {
              VALUES (?1, 'rules', 'style_rules_md', ?2, ?3, ?4)",
             params![cp_id, before_json, after_json, now],
         )?;
+        refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
         Ok(cp_id)
     }
@@ -223,11 +289,7 @@ impl ProjectDb {
             if by_agent { "Agent: " } else { "" },
             card.tag
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = before.as_ref().map(serde_json::to_string).transpose()?;
         let after_json = Some(serde_json::to_string(card)?);
         tx.execute(
@@ -235,6 +297,7 @@ impl ProjectDb {
              VALUES (?1, 'character', ?2, ?3, ?4, ?5)",
             params![cp_id, card.tag, before_json, after_json, now],
         )?;
+        refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
         Ok(cp_id)
     }
@@ -306,11 +369,7 @@ impl ProjectDb {
             if by_agent { "Agent: " } else { "" },
             term.source_term
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = before.as_ref().map(serde_json::to_string).transpose()?;
         let after_json = Some(serde_json::to_string(&after)?);
         tx.execute(
@@ -318,6 +377,7 @@ impl ProjectDb {
              VALUES (?1, 'glossary', ?2, ?3, ?4, ?5)",
             params![cp_id, term.source_term, before_json, after_json, now],
         )?;
+        refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
         Ok(cp_id)
     }
@@ -359,17 +419,14 @@ impl ProjectDb {
             "{}удалён персонаж `{tag}`",
             if by_agent { "Agent: " } else { "" }
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = Some(serde_json::to_string(&before)?);
         tx.execute(
             "INSERT INTO bible_revisions (checkpoint_id, section, item_key, before_json, after_json, created_at)
              VALUES (?1, 'character', ?2, ?3, NULL, ?4)",
             params![cp_id, tag, before_json, now],
         )?;
+        refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
         Ok(cp_id)
     }
@@ -409,17 +466,14 @@ impl ProjectDb {
             "{}удалён термин `{source_term}`",
             if by_agent { "Agent: " } else { "" }
         );
-        tx.execute(
-            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
-            params![label, run_id, now],
-        )?;
-        let cp_id = tx.last_insert_rowid();
+        let cp_id = get_or_create_bible_checkpoint(&tx, run_id, &label, now)?;
         let before_json = Some(serde_json::to_string(&before)?);
         tx.execute(
             "INSERT INTO bible_revisions (checkpoint_id, section, item_key, before_json, after_json, created_at)
              VALUES (?1, 'glossary', ?2, ?3, NULL, ?4)",
             params![cp_id, source_term, before_json, now],
         )?;
+        refresh_grouped_bible_checkpoint_label(&tx, cp_id, by_agent)?;
         tx.commit()?;
         Ok(cp_id)
     }
