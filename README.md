@@ -78,8 +78,9 @@
 | **0.99** — первый релиз | Редактор + проекты/декомпиляция + минимальный ИИ/МТ: Google Translate (одиночный и batch), AI refine через Gemini / OpenAI-совместимые (с выбором режима reasoning), ключи в OS keychain; i18n (ru/en), темы, updater, установщики | код готов (фазы 0–5); перед релизом: GUI-прогон и тег `v0.99.0` |
 | **1.X** | «Глубокий» перевод: batch AI-перевод файла/проекта, глоссарии персонажей/терминов, память переводов и консистентность | запланировано |
 
-Подробности: [PLAN.md](PLAN.md) — план и вехи, [TODO.md](TODO.md) — задачи,
-[ARCH.md](ARCH.md) — архитектура и IPC, [DETAILS.md](DETAILS.md) — заметки разработки,
+Подробности: [PLAN.md](docs/PLAN.md) — план и вехи, [TODO.md](docs/TODO.md) — задачи,
+[ARCH.md](docs/ARCH.md) — архитектура и IPC, [DETAILS.md](docs/DETAILS.md) — заметки разработки,
+[BRAINSTORM.md](docs/BRAINSTORM.md) — идеи, не вошедшие в архитектуру,
 [CONTRIBUTING.md](CONTRIBUTING.md) — участие в разработке.
 
 ## Разработка

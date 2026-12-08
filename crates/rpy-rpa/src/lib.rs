@@ -11,6 +11,6 @@ pub mod pickle_subset;
 pub mod testutil;
 
 pub use error::RpaError;
-pub use extract::{extract_archive, is_extracted, marker_path, ExtractReport};
+pub use extract::{extract_archive, extract_archive_to, is_extracted, marker_path, ExtractReport};
 pub use header::{open_archive, RpaEntry, RpaHeader, RpaSegment, RpaVersion};
 pub use pickle_subset::Value;

@@ -63,22 +63,50 @@ oldfrozenset.__name__ = "frozenset"
 SPECIAL_CLASSES.append(oldfrozenset)
 
 
-@SPECIAL_CLASSES.append
 class PyExpr(magic.FakeStrict, str):
     __module__ = "renpy.ast"
 
-    def __new__(cls, s, filename, linenumber, py=None):
+    def __new__(cls, s, filename, linenumber, py=None, hashcode=None, column=None):
         self = str.__new__(cls, s)
         self.filename = filename
         self.linenumber = linenumber
         self.py = py
+        self.hashcode = hashcode
+        self.column = column
         return self
 
     def __getnewargs__(self):
-        if self.py is not None:
+        if self.column is not None:
+            return str(self), self.filename, self.linenumber, self.py, self.hashcode, self.column
+        elif self.hashcode is not None:
+            return str(self), self.filename, self.linenumber, self.py, self.hashcode
+        elif self.py is not None:
             return str(self), self.filename, self.linenumber, self.py
         else:
             return str(self), self.filename, self.linenumber
+
+
+SPECIAL_CLASSES.append(PyExpr)
+
+
+# Ren'Py 8.3+ moved PyExpr into renpy.astsupport with (s, filename, linenumber, py, hashcode, column).
+class AstSupportPyExpr(PyExpr):
+    __module__ = "renpy.astsupport"
+
+
+AstSupportPyExpr.__name__ = "PyExpr"
+SPECIAL_CLASSES.append(AstSupportPyExpr)
+
+
+# Ren'Py 8.3+ layeredimage / user statement subblocks store GroupedLine tuples.
+class GroupedLine(magic.FakeStrict, tuple):
+    __module__ = "renpy.lexer"
+
+    def __new__(cls, filename, number, indent, text, block):
+        return tuple.__new__(cls, (filename, number, indent, text, block))
+
+
+SPECIAL_CLASSES.append(GroupedLine)
 
 
 @SPECIAL_CLASSES.append
@@ -89,8 +117,17 @@ class PyCode(magic.FakeStrict):
         if len(state) == 4:
             (_, self.source, self.location, self.mode) = state
             self.py = None
-        else:
+            self.hashcode = None
+            self.col_offset = None
+        elif len(state) == 5:
             (_, self.source, self.location, self.mode, self.py) = state
+            self.hashcode = None
+            self.col_offset = None
+        elif len(state) == 6:
+            (_, self.source, self.location, self.mode, self.py, self.hashcode) = state
+            self.col_offset = None
+        else:
+            (_, self.source, self.location, self.mode, self.py, self.hashcode, self.col_offset) = state[:7]
         self.bytecode = None
 
 

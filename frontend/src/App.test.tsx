@@ -71,7 +71,7 @@ vi.mock("./api/ipc", () => ({
     })),
     docGet: vi.fn(async () => ({ meta: fixtures.meta, items: [fixtures.item] })),
     settingsGet: vi.fn(async () => ({ settings: fixtures.settings })),
-    translateLanguages: vi.fn(async () => ({ languages: [] })),
+    aiLanguages: vi.fn(async () => ({ languages: [] })),
     aiProviders: vi.fn(async () => ({ providers: [] })),
     aiListModels: vi.fn(async () => ({ models: [] })),
   },
@@ -82,8 +82,6 @@ vi.mock("./api/events", () => ({
   onExitRequested: vi.fn(async () => () => undefined),
   onJobProgress: vi.fn(async () => () => undefined),
   onJobFinished: vi.fn(async () => () => undefined),
-  onJobItemUpdated: vi.fn(async () => () => undefined),
-  onNetStatus: vi.fn(async () => () => undefined),
 }));
 
 vi.mock("./api/dialogs", () => ({

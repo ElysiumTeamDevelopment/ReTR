@@ -32,6 +32,11 @@ pub struct ProvidersOk {
 }
 
 #[derive(Debug, Serialize)]
+pub struct LanguagesOk {
+    pub languages: Vec<rpy_ai::Language>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ModelsOk {
     pub models: Vec<String>,
 }
@@ -193,13 +198,21 @@ pub async fn ai_providers(state: State<'_, AppState>) -> Result<ProvidersOk, App
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn ai_languages() -> Result<LanguagesOk, AppError> {
+    Ok(LanguagesOk {
+        languages: rpy_ai::languages::languages(),
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ai_list_models(
     state: State<'_, AppState>,
     provider: String,
+    force_refresh: Option<bool>,
 ) -> Result<ModelsOk, AppError> {
     validate_provider(&provider)?;
-    // Кэш 5 минут.
-    {
+    // Кэш 5 минут (если не запрошен принудительный refresh).
+    if !force_refresh.unwrap_or(false) {
         let cache = lock(&state.model_cache);
         if let Some((ts, models)) = cache.get(&provider) {
             if ts.elapsed() < MODELS_CACHE_TTL {
@@ -266,13 +279,17 @@ pub async fn ai_refine(
     let (mode, current_text, char_tag, original, source_lang, target_lang, context, settings) =
         snapshot;
     let provider_impl = build_provider(&provider, &model, &settings, state.keys.as_ref())?;
+    let vars_source = match mode {
+        Mode::Translate => original.clone().unwrap_or_else(|| current_text.clone()),
+        Mode::Direct => current_text.clone(),
+    };
     let req = RefineRequest {
         mode: match mode {
             Mode::Translate => PromptMode::Translate,
             Mode::Direct => PromptMode::Direct,
         },
         original_text: original,
-        current_text: current_text.clone(),
+        current_text,
         instruction,
         source_lang: Some(source_lang),
         target_lang,
@@ -282,7 +299,7 @@ pub async fn ai_refine(
     };
     let raw = provider_impl.refine(&req).await?;
     let suggestion = rpy_ai::sanitize::clean_response(&raw);
-    let warnings = rpy_ai::sanitize::validate_vars(&current_text, &suggestion)
+    let warnings = rpy_ai::sanitize::validate_vars(&vars_source, &suggestion)
         .into_iter()
         .collect();
     Ok(RefineOk {

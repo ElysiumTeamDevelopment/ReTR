@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           python sidecar/build/make_sample_rpyc.py "$RUNNER_TEMP/rpyc-smoke"
-          BIN=$(ls src-tauri/sidecar/rpyedit-unrpyc-*)
+          BIN=$(ls src-tauri/sidecar/retr-unrpyc-*)
           "$BIN" --json --clobber "$RUNNER_TEMP/rpyc-smoke/sample.rpyc" > "$RUNNER_TEMP/rpyc-smoke/protocol.txt"
           grep -q '"status": "ok"' "$RUNNER_TEMP/rpyc-smoke/protocol.txt"
           grep -q 'label start:' "$RUNNER_TEMP/rpyc-smoke/sample.rpy"
@@ -96,5 +96,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sidecar-${{ matrix.os }}
-          path: src-tauri/sidecar/rpyedit-unrpyc-*
+          path: src-tauri/sidecar/retr-unrpyc-*
           if-no-files-found: error

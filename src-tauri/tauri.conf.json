@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "rpyEdit",
+  "productName": "ReTR",
   "version": "0.99.0",
-  "identifier": "com.rpyedit.app",
+  "identifier": "com.retr.app",
   "build": {
     "beforeDevCommand": "npm --prefix ./frontend run dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "rpyEdit",
+        "title": "ReTR",
         "width": 1200,
         "height": 800,
         "minWidth": 900,
@@ -20,20 +20,21 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' customprotocol: asset:; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost blob: data:",
+      "devCsp": "default-src 'self' customprotocol: asset: http://localhost:1420 ws://localhost:1420; connect-src 'self' ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; script-src 'self' 'unsafe-inline' http://localhost:1420; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost blob: data:"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
-    "externalBin": ["sidecar/rpyedit-unrpyc"],
+    "externalBin": ["sidecar/retr-unrpyc"],
     "publisher": "SDV284",
     "homepage": "https://github.com/SDV284/rpyedit",
     "licenseFile": "../LICENSE",
     "category": "Utility",
-    "shortDescription": "Ren'Py script editor with AI assistance and machine translation",
-    "longDescription": "rpyEdit is a desktop editor for Ren'Py game scripts (.rpy) with lossless roundtrip editing, direct/translate modes, project support (native .rpa extraction, .rpyc decompilation), AI text refinement (Gemini / OpenAI-compatible) and Google Translate integration.",
+    "shortDescription": "Integrated Translation Environment (ITE) for Ren'Py",
+    "longDescription": "ReTR is an Integrated Translation Environment (ITE) for Ren'Py visual novels with lossless editing, project preparation (native .rpa extraction, .rpyc decompilation), and AI-assisted translation workflows.",
     "windows": {
       "nsis": {
         "installMode": "both",

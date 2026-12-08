@@ -16,7 +16,7 @@ vi.mock("../api/ipc", () => ({
     }
   },
   api: {
-    translateLanguages: vi.fn(),
+    aiLanguages: vi.fn(),
     aiProviders: vi.fn(),
     aiListModels: vi.fn(),
   },
@@ -40,7 +40,6 @@ function reset(): void {
     reasoning: "auto",
     sourceLang: "en",
     targetLang: "ru",
-    netOnline: null,
   });
 }
 
@@ -52,7 +51,7 @@ describe("ai store", () => {
   });
 
   it("loads languages, providers and models on init", async () => {
-    mocked.translateLanguages!.mockResolvedValue({
+    mocked.aiLanguages!.mockResolvedValue({
       languages: [{ code: "ru", name_en: "Russian", name_ru: "Русский" }],
     });
     mocked.aiProviders!.mockResolvedValue({
@@ -70,7 +69,7 @@ describe("ai store", () => {
     expect(s.providers).toHaveLength(2);
     expect(s.models).toEqual(["gemini-2.0-flash"]);
     expect(s.reasoning).toBe("auto");
-    expect(mocked.aiListModels).toHaveBeenCalledWith("gemini");
+    expect(mocked.aiListModels).toHaveBeenCalledWith("gemini", false);
     // сохранённой модели нет (настройки пустые) — выбрана первая доступная.
     expect(s.model).toBe("gemini-2.0-flash");
     expect(setPatch).toHaveBeenCalledWith({ default_model: "gemini-2.0-flash" });
@@ -78,7 +77,7 @@ describe("ai store", () => {
 
   it("init keeps saved model when present in provider list", async () => {
     fakeSettings = { default_provider: "openai_compat", default_model: "gpt-4o" };
-    mocked.translateLanguages!.mockResolvedValue({ languages: [] });
+    mocked.aiLanguages!.mockResolvedValue({ languages: [] });
     mocked.aiProviders!.mockResolvedValue({
       providers: [{ id: "openai_compat", configured: true, models_cached: null }],
     });
@@ -93,7 +92,7 @@ describe("ai store", () => {
   it("init replaces model missing from provider list and persists it", async () => {
     // Кейс void.ai 403: дефолтная gemini-модель отсутствует у провайдера.
     fakeSettings = { default_provider: "openai_compat", default_model: "gemini-2.0-flash" };
-    mocked.translateLanguages!.mockResolvedValue({ languages: [] });
+    mocked.aiLanguages!.mockResolvedValue({ languages: [] });
     mocked.aiProviders!.mockResolvedValue({
       providers: [{ id: "openai_compat", configured: true, models_cached: null }],
     });
@@ -181,11 +180,10 @@ describe("ai store", () => {
     expect(useAiStore.getState().isConfigured("openai_compat")).toBe(true);
   });
 
-  it("setNetStatus updates online flag", () => {
-    useAiStore.getState().setNetStatus(false);
-    expect(useAiStore.getState().netOnline).toBe(false);
-    useAiStore.getState().setNetStatus(true);
-    expect(useAiStore.getState().netOnline).toBe(true);
+  it("loadModels forwards forceRefresh flag", async () => {
+    mocked.aiListModels!.mockResolvedValue({ models: ["m1"] });
+    await useAiStore.getState().loadModels("gemini", true);
+    expect(mocked.aiListModels).toHaveBeenCalledWith("gemini", true);
   });
 
   it("loadModels clears models and reports on error", async () => {

@@ -92,7 +92,6 @@ describe("AiEditDialog", () => {
       reasoning: "auto",
       sourceLang: "en",
       targetLang: "ru",
-      netOnline: true,
     });
   });
 

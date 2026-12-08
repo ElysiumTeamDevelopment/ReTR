@@ -28,8 +28,14 @@ pub async fn settings_set(
     state: State<'_, AppState>,
     patch: serde_json::Value,
 ) -> Result<SettingsOk, AppError> {
-    let mut store = lock(&state.settings);
-    let settings = store.patch(patch)?.clone();
+    let base_url_changed = patch.get("openai_base_url").is_some();
+    let settings = {
+        let mut store = lock(&state.settings);
+        store.patch(patch)?.clone()
+    };
+    if base_url_changed {
+        invalidate_models_cache(&state, "openai_compat");
+    }
     Ok(SettingsOk { settings })
 }
 

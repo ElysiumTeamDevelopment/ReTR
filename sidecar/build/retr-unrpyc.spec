@@ -1,10 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-спек sidecar-декомпилятора unrpyc (Фаза 3, ARCH §2/§6.5).
+"""PyInstaller-спек sidecar-декомпилятора unrpyc для ReTR.
 
 Запуск (из корня репозитория):
-    python -m PyInstaller sidecar/build/rpyedit-unrpyc.spec
+    python -m PyInstaller sidecar/build/retr-unrpyc.spec
 
-Результат: sidecar/build/dist/rpyedit-unrpyc-<target-triple>[.exe];
+Результат: sidecar/build/dist/retr-unrpyc-<target-triple>[.exe];
 build.ps1/build.sh копируют его в src-tauri/sidecar/ (externalBin Tauri).
 """
 
@@ -16,7 +16,7 @@ from PyInstaller.utils.hooks import collect_submodules
 
 HERE = Path(SPECPATH).resolve()          # sidecar/build
 SIDECAR = HERE.parent / "unrpyc"         # sidecar/unrpyc
-ENTRY = SIDECAR / "rpyedit_unrpyc.py"
+ENTRY = SIDECAR / "retr_unrpyc.py"
 
 
 def target_triple() -> str:
@@ -33,7 +33,7 @@ def target_triple() -> str:
 TRIPLE = target_triple()
 EXT = ".exe" if sys.platform == "win32" else ""
 
-hiddenimports = collect_submodules("decompiler") + ["deobfuscate", "unrpyc"]
+hiddenimports = collect_submodules("decompiler") + ["deobfuscate", "unrpyc", "tl_gen"]
 
 a = Analysis(
     [str(ENTRY)],
@@ -56,7 +56,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name=f"rpyedit-unrpyc-{TRIPLE}{EXT}",
+    name=f"retr-unrpyc-{TRIPLE}{EXT}",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

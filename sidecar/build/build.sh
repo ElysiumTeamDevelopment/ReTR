@@ -5,7 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SPEC="$SCRIPT_DIR/rpyedit-unrpyc.spec"
+SPEC="$SCRIPT_DIR/retr-unrpyc.spec"
 
 PY="$(command -v python3 || command -v python || true)"
 if [ -z "$PY" ]; then
@@ -23,7 +23,7 @@ cd "$REPO_ROOT"
 "$PY" -m PyInstaller --noconfirm --clean \
   --distpath "sidecar/build/dist" --workpath "sidecar/build/work" "$SPEC"
 
-BINARY="$(find "$SCRIPT_DIR/dist" -maxdepth 1 -name 'rpyedit-unrpyc-*' -type f | head -n 1)"
+BINARY="$(find "$SCRIPT_DIR/dist" -maxdepth 1 -name 'retr-unrpyc-*' -type f | head -n 1)"
 if [ -z "$BINARY" ]; then
   echo "Бинарник не найден в $SCRIPT_DIR/dist." >&2
   exit 1

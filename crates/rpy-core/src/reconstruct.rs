@@ -31,8 +31,8 @@ pub fn unescape(raw: &str) -> String {
 }
 
 /// Escape текста для записи в файл: `\`→`\\`, `"`→`\"`, NL→`\n`, TAB→`\t`;
-/// только `\[`, `\]`, `\{`, `\}` сохраняются как есть (экранированные
-/// литеральные скобки/теги Ren'Py; удвоение изменило бы отображаемый текст).
+/// `\[`, `\]`, `\{`, `\}`, `\%`, `\'` сохраняются как есть (экранированные
+/// литеральные символы Ren'Py; удвоение изменило бы отображаемый текст).
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let chars: Vec<char> = text.chars().collect();
@@ -43,7 +43,7 @@ pub fn escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\\' => match chars.get(i + 1) {
-                Some('[') | Some(']') | Some('{') | Some('}') => {
+                Some('[') | Some(']') | Some('{') | Some('}') | Some('%') | Some('\'') => {
                     out.push('\\');
                     out.push(chars[i + 1]);
                     i += 1;
@@ -158,6 +158,7 @@ mod tests {
             r#"new\nline and tab\there"#,
             r#"interp [name] and tag {w}"#,
             r#"escaped bracket \[x\]"#,
+            r#"percent 100\% and apostrophe \'hi\'"#,
             r#"mixed \\ and \" and \n"#,
             r#"trailing backslash \\"#,
         ] {

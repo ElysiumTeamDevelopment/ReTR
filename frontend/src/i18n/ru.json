@@ -1,7 +1,7 @@
 {
   "app": {
-    "name": "rpyEdit",
-    "tagline": "Редактор скриптов Ren'Py"
+    "name": "ReTR",
+    "tagline": "Интегрированная среда перевода для Ren'Py"
   },
   "common": {
     "ok": "ОК",
@@ -42,9 +42,7 @@
       "clearMarkers": "Очистить все маркеры",
       "insertLine": "Вставить строку (direct)",
       "deleteLine": "Удалить строку (direct)",
-      "aiEdit": "Правка с ИИ…",
-      "translate": "Google Translate…",
-      "batchTranslate": "Пакетный Google Translate…"
+      "aiEdit": "Правка с ИИ…"
     },
     "settings": {
       "title": "Настройки",
@@ -64,9 +62,9 @@
   },
   "topbar": {
     "target": "Целевой:",
-    "targetTooltip": "Целевой язык перевода. Используется для Google Translate и как подсказка для ИИ.",
+    "targetTooltip": "Целевой язык перевода (используется как подсказка для ИИ).",
     "source": "Исходный:",
-    "sourceTooltip": "Исходный язык оригинала. Используется для Google Translate и как подсказка для ИИ.",
+    "sourceTooltip": "Исходный язык оригинала (используется как подсказка для ИИ).",
     "provider": "Провайдер:",
     "model": "Модель:",
     "modelTooltip": "Список моделей загружается после настройки провайдера (кэш 5 мин).",
@@ -79,8 +77,6 @@
   },
   "toolbar": {
     "ai": "ИИ",
-    "gtranslate": "GTranslate",
-    "batch": "Пакетный GTranslate",
     "revert": "Вернуть",
     "revertAll": "Вернуть все",
     "marker": "Маркер",
@@ -89,13 +85,8 @@
     "add": "Добавить",
     "delete": "Удалить",
     "providerNotConfigured": "{{provider}} не настроен. Добавьте API-ключ: Настройки → API-ключи.",
-    "noInternet": "Нет подключения к интернету.",
     "selectLine": "Сначала выберите строку.",
-    "selectLines": "Сначала выберите строки.",
-    "targetNotSpecified": "Целевой язык не указан.",
-    "aiHintOk": "Открыть диалог правки выбранной строки с ИИ.",
-    "gtHintOk": "Открыть диалог перевода выбранной строки через Google Translate.",
-    "batchHintOk": "Перевести выбранные строки через Google Translate."
+    "aiHintOk": "Открыть диалог правки выбранной строки с ИИ."
   },
   "statusbar": {
     "project": "Проект",
@@ -111,12 +102,8 @@
     "working": "Работаю…",
     "ai": "ИИ",
     "notConfigured": "(не настроен)",
-    "offline": "Офлайн",
-    "online": "Онлайн",
-    "net": "Сеть",
     "projectTooltip": "Проект",
-    "aiTooltip": "ИИ-провайдер",
-    "netTooltip": "Статус сети (TTL 30 с)"
+    "aiTooltip": "ИИ-провайдер"
   },
   "activitybar": {
     "find": "Поиск",
@@ -189,7 +176,7 @@
       "translate": "Translate — правка с колонкой оригинала"
     },
     "welcome": {
-      "title": "Добро пожаловать в rpyEdit",
+      "title": "Добро пожаловать в ReTR",
       "question": "Как выбирать режим редактирования при открытии файла?",
       "auto": "Автоматически — определять режим по содержимому файла",
       "manual": "Вручную — спрашивать при каждом открытии файла",
@@ -259,37 +246,6 @@
       "varsMessage": "Обнаружено изменение переменных '[…]'! Продолжить применение?",
       "applyAnyway": "Применить всё равно"
     },
-    "translate": {
-      "title": "Перевод через Google Translate",
-      "apply": "Применить перевод",
-      "textOriginal": "Текст для перевода (оригинал)",
-      "currentText": "Текущий текст/перевод",
-      "translate": "Перевести",
-      "translating": "Перевод…",
-      "result": "Результат Google Translate",
-      "resultPlaceholder": "Перевод появится здесь…",
-      "itemIndex": "Строка {{i}} / {{n}} (режим: {{mode}})",
-      "source": "Исходный:",
-      "target": "Целевой:"
-    },
-    "batch": {
-      "title": "Пакетный Google Translate",
-      "progress": "Перевод строк… {{done}} / {{total}}",
-      "cancelled": "Пакетный перевод отменён.",
-      "finishedErrors": "Пакетный перевод завершён с ошибками.",
-      "finished": "Пакетный перевод завершён.",
-      "result": "Результат:",
-      "stats": "успешно {{success}} · ошибок {{errors}} · предупреждений {{warnings}} · всего {{total}}",
-      "noChanges": "Ни одна строка не была изменена.",
-      "details": "Детали",
-      "andMore": "…и ещё {{count}}",
-      "detailError": "Строка {{id}}: {{error}}",
-      "detailWarning": "Строка {{id}}: {{warning}}",
-      "confirmTitle": "Пакетный Google Translate",
-      "confirmMessage": "Перевести {{count}} выбранных строк {{source}} → {{target}}?",
-      "unavailable": "Пакетный перевод недоступен: нет подключения к интернету.",
-      "targetNotSpecified": "Целевой язык не указан."
-    },
     "insertLine": {
       "title": "Вставка строки (режим direct)",
       "insert": "Вставить",
@@ -345,7 +301,7 @@
     "failedToSave": "Не удалось сохранить документ {{id}}"
   },
   "updates": {
-    "upToDate": "rpyEdit обновлён (версия {{version}}).",
+    "upToDate": "ReTR обновлён (версия {{version}}).",
     "availableTitle": "Доступно обновление",
     "availableMessage": "Доступна версия {{version}}. Установить и перезапустить?",
     "install": "Установить",

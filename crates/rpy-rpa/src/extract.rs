@@ -51,12 +51,6 @@ pub fn is_extracted(archive: &Path) -> bool {
     marker_path(archive).is_file()
 }
 
-fn write_marker(archive: &Path) {
-    if let Err(e) = File::create(marker_path(archive)) {
-        tracing_marker_warn(archive, &e);
-    }
-}
-
 #[cold]
 fn tracing_marker_warn(archive: &Path, e: &std::io::Error) {
     // rpy-rpa не зависит от tracing; предупреждение печатаем в stderr —
@@ -113,7 +107,32 @@ fn normalize_entry_path(raw: &str) -> Result<PathBuf, RpaError> {
 ///
 /// - `force = true` — перезаписывать существующие файлы и игнорировать маркер.
 pub fn extract_archive(archive: &Path, force: bool) -> Result<ExtractReport, RpaError> {
-    if !force && is_extracted(archive) {
+    let dest = archive.parent().map(Path::to_path_buf).unwrap_or_default();
+    let marker = marker_path(archive);
+    extract_archive_impl(archive, &dest, &marker, None, force)
+}
+
+/// Извлекает архив в произвольную изолированную папку (например `<game_root>/.retr/cache/unpacked`),
+/// не замусоривая исходную папку `game/`. Если задан `only_extensions` (в нижнем регистре без точки,
+/// напр. `&["rpyc", "rpy"]`), извлекаются только файлы с указанными расширениями.
+pub fn extract_archive_to(
+    archive: &Path,
+    dest_dir: &Path,
+    marker_file: &Path,
+    only_extensions: Option<&[&str]>,
+    force: bool,
+) -> Result<ExtractReport, RpaError> {
+    extract_archive_impl(archive, dest_dir, marker_file, only_extensions, force)
+}
+
+fn extract_archive_impl(
+    archive: &Path,
+    dest_dir: &Path,
+    marker_file: &Path,
+    only_extensions: Option<&[&str]>,
+    force: bool,
+) -> Result<ExtractReport, RpaError> {
+    if !force && marker_file.is_file() {
         return Ok(ExtractReport {
             already_extracted: true,
             ..Default::default()
@@ -122,7 +141,6 @@ pub fn extract_archive(archive: &Path, force: bool) -> Result<ExtractReport, Rpa
 
     let mut file = File::open(archive)?;
     let header = header::open_archive(&mut file)?;
-    let root = archive.parent().map(Path::to_path_buf).unwrap_or_default();
 
     let mut report = ExtractReport::default();
     // BTreeMap — детерминированный порядок извлечения.
@@ -136,7 +154,17 @@ pub fn extract_archive(archive: &Path, force: bool) -> Result<ExtractReport, Rpa
                 continue;
             }
         };
-        let target = root.join(&rel);
+        if let Some(exts) = only_extensions {
+            let matches_ext = rel
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)));
+            if !matches_ext {
+                report.skipped += 1;
+                continue;
+            }
+        }
+        let target = dest_dir.join(&rel);
         if target.exists() && !force {
             report.skipped += 1;
             continue;
@@ -149,7 +177,12 @@ pub fn extract_archive(archive: &Path, force: bool) -> Result<ExtractReport, Rpa
     }
 
     if report.is_ok() {
-        write_marker(archive);
+        if let Some(parent) = marker_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = File::create(marker_file) {
+            tracing_marker_warn(marker_file, &e);
+        }
     }
     Ok(report)
 }

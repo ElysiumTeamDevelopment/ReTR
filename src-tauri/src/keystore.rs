@@ -1,4 +1,4 @@
-//! Хранение API-ключей (ARCH §6.6): OS keychain (сервис `rpyedit`,
+//! Хранение API-ключей: OS keychain (сервис `retr`,
 //! аккаунт = provider). Ключ никогда не пишется в JSON и не логируется.
 //! `MemoryKeyStore` — для тестов и сред без secret-хранилища.
 
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use crate::error::AppError;
 use crate::lock;
 
-pub const KEYRING_SERVICE: &str = "rpyedit";
+pub const KEYRING_SERVICE: &str = "retr";
 
 /// Известные провайдеры (id совпадают с ARCH §5.4).
 pub const PROVIDERS: &[&str] = &["gemini", "openai_compat"];

@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rpy_app_lib::commands;
-use rpy_app_lib::AppState;
+use retr_app_lib::commands;
+use retr_app_lib::AppState;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
@@ -58,12 +58,9 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::settings::apikey_status,
             commands::settings::apikey_delete,
             commands::ai::ai_providers,
+            commands::ai::ai_languages,
             commands::ai::ai_list_models,
             commands::ai::ai_refine,
-            commands::translate::translate_languages,
-            commands::translate::translate_text,
-            commands::translate::translate_batch,
-            commands::translate::translate_batch_cancel,
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,
@@ -85,7 +82,7 @@ fn build_app(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
 fn build_app_memory_keys(config_dir: Option<PathBuf>) -> (MockApp, MockWebview) {
     build_app_with_state(AppState::with_key_store(
         config_dir,
-        Box::new(rpy_app_lib::keystore::MemoryKeyStore::new()),
+        Box::new(retr_app_lib::keystore::MemoryKeyStore::new()),
     ))
 }
 
@@ -890,7 +887,7 @@ fn project_open_invalid_path_errors() {
 /// Пропускается, если sidecar-бинарник не собран (заглушка/CI без PyInstaller).
 #[test]
 fn project_prepare_decompiles_real_rpyc_when_sidecar_available() {
-    if rpy_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
+    if retr_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
         eprintln!("sidecar не собран — тест пропущен");
         return;
     }
@@ -989,7 +986,7 @@ fn count_files_with_ext(root: &Path, ext: &str) -> usize {
 /// появляются извлечённые файлы и `.rpy`. Пропускается без sidecar/testmod.
 #[test]
 fn real_mod_project_prepare_full_pipeline() {
-    if rpy_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
+    if retr_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
         eprintln!("sidecar не собран — тест пропущен");
         return;
     }
@@ -1034,7 +1031,7 @@ fn real_mod_project_prepare_full_pipeline() {
 /// rpy-core и сохраняться байт-в-байт без правок (lossless-инвариант).
 #[test]
 fn real_mod_decompiled_rpy_roundtrip() {
-    if rpy_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
+    if retr_app_lib::sidecar::resolve_unrpyc_bin().is_none() {
         eprintln!("sidecar не собран — тест пропущен");
         return;
     }
@@ -1104,9 +1101,9 @@ fn real_mod_decompiled_rpy_roundtrip() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn translate_languages_returns_static_table() {
+fn ai_languages_returns_static_table() {
     let (_app, webview) = build_app(None);
-    let res: Value = invoke_ok(&webview, "translate_languages", Value::Null);
+    let res: Value = invoke_ok(&webview, "ai_languages", Value::Null);
     let langs = res["languages"].as_array().unwrap();
     assert!(langs.len() > 90);
     let ru = langs.iter().find(|l| l["code"] == "ru").unwrap();
@@ -1311,51 +1308,37 @@ fn ai_refine_validates_inputs() {
 }
 
 #[test]
-fn translate_batch_validates_args() {
-    let dir = temp_dir("batch");
-    let file = write_rpy(&dir, "batch.rpy", FIXTURE);
-    let (_app, webview) = build_app_memory_keys(None);
-    let opened = open_fixture(&webview, &file);
-    let doc_id = opened["doc_id"].as_u64().unwrap();
+fn manual_mode_reparse_preserves_path_and_allows_save() {
+    let dir = temp_dir("manual-reparse");
+    let file = write_rpy(&dir, "mixed.rpy", FIXTURE);
+    let (_app, webview) = build_app(None);
 
-    // Пустой список строк.
-    let err = invoke_err(
+    // Первый open в direct, затем повторный open с другим mode_hint (как в Manual-диалоге).
+    let first: Value = invoke_ok(
         &webview,
-        "translate_batch",
-        json!({ "doc_id": doc_id, "item_ids": [], "source": "en", "target": "ru" }),
+        "doc_open",
+        json!({ "path": file.to_string_lossy(), "mode_hint": "direct" }),
     );
-    assert_eq!(err["code"], "E_VALIDATION");
+    let doc_id = first["doc_id"].as_u64().unwrap();
+    let second: Value = invoke_ok(
+        &webview,
+        "doc_open",
+        json!({ "path": file.to_string_lossy(), "mode_hint": "translate" }),
+    );
+    assert_eq!(second["doc_id"].as_u64().unwrap(), doc_id);
+    assert_eq!(second["mode"], "translate");
+    assert_eq!(
+        PathBuf::from(second["meta"]["path"].as_str().unwrap()),
+        file
+    );
+    assert_eq!(
+        PathBuf::from(second["meta"]["output_path"].as_str().unwrap()),
+        file
+    );
 
-    // Пустой целевой язык.
-    let err = invoke_err(
-        &webview,
-        "translate_batch",
-        json!({ "doc_id": doc_id, "item_ids": [0], "source": "en", "target": "  " }),
-    );
-    assert_eq!(err["code"], "E_VALIDATION");
-
-    // Несуществующий документ.
-    let err = invoke_err(
-        &webview,
-        "translate_batch",
-        json!({ "doc_id": 999, "item_ids": [0], "source": "en", "target": "ru" }),
-    );
-    assert_eq!(err["code"], "E_NOT_FOUND");
-
-    // Несуществующий item.
-    let err = invoke_err(
-        &webview,
-        "translate_batch",
-        json!({ "doc_id": doc_id, "item_ids": [999], "source": "en", "target": "ru" }),
-    );
-    assert_eq!(err["code"], "E_NOT_FOUND");
-
-    // Отмена неизвестного job — идемпотентно ok.
-    invoke_ok::<Value>(
-        &webview,
-        "translate_batch_cancel",
-        json!({ "job_id": 12345 }),
-    );
+    // Сохранение после смены режима должно успешно писать в тот же файл.
+    let saved: Value = invoke_ok(&webview, "doc_save", json!({ "doc_id": doc_id }));
+    assert!(saved["changed_lines"].is_u64());
 
     std::fs::remove_dir_all(&dir).ok();
 }

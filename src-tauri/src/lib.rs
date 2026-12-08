@@ -1,4 +1,4 @@
-//! rpy-app: Tauri-бэкенд rpyEdit (ARCH §1, §5, §6).
+//! retr-app: Tauri-бэкенд ReTR (Integrated Translation Environment for Ren'Py).
 
 pub mod commands;
 pub mod error;
@@ -30,8 +30,6 @@ pub struct AppState {
     pub keys: Box<dyn keystore::KeyStore>,
     /// Кэш списков моделей: provider -> (момент, модели).
     pub model_cache: Mutex<HashMap<String, (Instant, Vec<String>)>>,
-    /// Кэш статуса сети (TTL 30 c, ARCH §5.6 app://net_status).
-    pub netmon: rpy_ai::netmon::NetMonitor,
     /// true после подтверждения выхода — не препятствовать закрытию окон.
     pub exiting: AtomicBool,
 }
@@ -48,7 +46,6 @@ impl AppState {
             jobs: Mutex::new(jobs::JobRegistry::new()),
             keys,
             model_cache: Mutex::new(HashMap::new()),
-            netmon: rpy_ai::netmon::NetMonitor::default(),
             exiting: AtomicBool::new(false),
         }
     }
@@ -74,14 +71,14 @@ fn install_crash_hook(log_dir: PathBuf) {
             .unwrap_or(0);
         let backtrace = std::backtrace::Backtrace::force_capture();
         let content = format!(
-            "rpyEdit crash report\nversion: {}\nunix_time: {ts}\n\npanic: {info}\n\nbacktrace:\n{backtrace}\n",
+            "ReTR crash report\nversion: {}\nunix_time: {ts}\n\npanic: {info}\n\nbacktrace:\n{backtrace}\n",
             env!("CARGO_PKG_VERSION")
         );
         let path = log_dir.join(format!("crash-{ts}.log"));
         if let Err(e) = std::fs::write(&path, &content) {
-            eprintln!("rpyEdit panic (crash log failed: {e}): {info}");
+            eprintln!("ReTR panic (crash log failed: {e}): {info}");
         } else {
-            eprintln!("rpyEdit panic; crash log written to {}", path.display());
+            eprintln!("ReTR panic; crash log written to {}", path.display());
         }
     }));
 }
@@ -91,7 +88,7 @@ fn init_tracing(log_dir: Option<&Path>) {
     let registry = tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer());
-    let file = log_dir.and_then(|d| std::fs::File::create(d.join("rpyedit.log")).ok());
+    let file = log_dir.and_then(|d| std::fs::File::create(d.join("retr.log")).ok());
     match file {
         Some(f) => registry
             .with(fmt::layer().with_writer(Mutex::new(f)).with_ansi(false))
@@ -142,26 +139,6 @@ fn save_window_geometry<R: tauri::Runtime>(window: &tauri::Window<R>) {
     }
 }
 
-/// Фоновый монитор сети (ARCH §5.6 `app://net_status`): опрос раз в TTL,
-/// событие только при изменении статуса (урок legacy №10).
-fn spawn_netmon<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
-    tauri::async_runtime::spawn(async move {
-        let mut last: Option<bool> = None;
-        loop {
-            let online = handle.state::<AppState>().netmon.is_online().await;
-            if last != Some(online) {
-                if let Err(e) =
-                    handle.emit("app://net_status", serde_json::json!({ "online": online }))
-                {
-                    tracing::warn!("failed to emit app://net_status: {e}");
-                }
-                last = Some(online);
-            }
-            tokio::time::sleep(rpy_ai::netmon::DEFAULT_TTL).await;
-        }
-    });
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -178,7 +155,7 @@ pub fn run() {
             init_tracing(log_dir.as_deref());
             tracing::info!(
                 config_dir = ?config_dir,
-                "rpyEdit started"
+                "ReTR started"
             );
             app.manage(AppState::new(config_dir));
             if lock(&app.state::<AppState>().settings).get().crash_reports {
@@ -189,7 +166,6 @@ pub fn run() {
             apply_window_settings(app);
 
             let handle = app.handle().clone();
-            spawn_netmon(handle.clone());
             for path in cli_rpy_args() {
                 let st = app.state::<AppState>();
                 match commands::doc::open_document(&handle, &st, path.clone(), None) {
@@ -247,12 +223,9 @@ pub fn run() {
             commands::settings::apikey_status,
             commands::settings::apikey_delete,
             commands::ai::ai_providers,
+            commands::ai::ai_languages,
             commands::ai::ai_list_models,
             commands::ai::ai_refine,
-            commands::translate::translate_languages,
-            commands::translate::translate_text,
-            commands::translate::translate_batch,
-            commands::translate::translate_batch_cancel,
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,

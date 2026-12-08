@@ -18,14 +18,14 @@ fn stub_sidecar() {
     } else {
         ""
     };
-    let path = std::path::Path::new("sidecar").join(format!("rpyedit-unrpyc-{triple}{ext}"));
+    let path = std::path::Path::new("sidecar").join(format!("retr-unrpyc-{triple}{ext}"));
     if !path.exists() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(
             &path,
-            "rpyedit sidecar stub — build the real binary via sidecar/build scripts\n",
+            "retr sidecar stub — build the real binary via sidecar/build scripts\n",
         );
         println!("cargo:warning=sidecar stub created at {}", path.display());
     }

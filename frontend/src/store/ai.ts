@@ -1,4 +1,4 @@
-/** Фаза 4: состояние ИИ/перевода — провайдеры, модели, языки, статус сети. */
+/** Состояние ИИ — провайдеры, модели, языки. */
 
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
@@ -48,19 +48,17 @@ interface AiState {
   reasoning: ReasoningMode;
   sourceLang: string;
   targetLang: string;
-  netOnline: boolean | null;
 
   init: () => Promise<void>;
   loadLanguages: () => Promise<void>;
   refreshProviders: () => Promise<void>;
-  loadModels: (provider?: ProviderId) => Promise<void>;
+  loadModels: (provider?: ProviderId, forceRefresh?: boolean) => Promise<void>;
   ensureValidModel: () => Promise<void>;
   setProvider: (provider: ProviderId) => Promise<void>;
   setModel: (model: string) => Promise<void>;
   setReasoning: (mode: ReasoningMode) => Promise<void>;
   setSourceLang: (code: string) => Promise<void>;
   setTargetLang: (code: string) => Promise<void>;
-  setNetStatus: (online: boolean) => void;
   isConfigured: (provider?: ProviderId) => boolean;
 }
 
@@ -83,7 +81,6 @@ export const useAiStore = create<AiState>()((set, get) => ({
   reasoning: "auto",
   sourceLang: "en",
   targetLang: "ru",
-  netOnline: null,
 
   init: async () => {
     const settings = settingsRef();
@@ -107,7 +104,7 @@ export const useAiStore = create<AiState>()((set, get) => ({
 
   loadLanguages: async () => {
     try {
-      const res = await api.translateLanguages();
+      const res = await api.aiLanguages();
       set({ languages: res.languages });
     } catch (e) {
       reportError(e);
@@ -123,11 +120,11 @@ export const useAiStore = create<AiState>()((set, get) => ({
     }
   },
 
-  loadModels: async (provider) => {
+  loadModels: async (provider, forceRefresh = false) => {
     const id = provider ?? get().provider;
     set({ modelsLoading: true });
     try {
-      const res = await api.aiListModels(id);
+      const res = await api.aiListModels(id, forceRefresh);
       // Список мог прийти для уже неактивного провайдера — не затираем чужой.
       if (get().provider === id) {
         set({ models: res.models });
@@ -197,8 +194,6 @@ export const useAiStore = create<AiState>()((set, get) => ({
     set({ targetLang: code });
     await useSettingsStore.getState().setPatch({ default_target_language: code });
   },
-
-  setNetStatus: (online) => set({ netOnline: online }),
 
   isConfigured: (provider) => {
     const id = provider ?? get().provider;

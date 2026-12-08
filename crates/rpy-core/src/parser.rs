@@ -10,9 +10,10 @@ use crate::lexer::{
     first_word, indent_len, is_comment_line, RENPY_KEYWORDS, RE_DEFINE_ASSIGN, RE_DEFINE_START,
     RE_DIALOGUE, RE_DIALOGUE_COMMENT_CONTENT, RE_IMAGE_START, RE_LABEL_START, RE_MENU_CHOICE,
     RE_MENU_START, RE_NARRATION, RE_NARRATION_COMMENT_CONTENT, RE_PAREN_BLOCK, RE_PYTHON_START,
-    RE_SCREEN_BUTTON, RE_SCREEN_LABEL, RE_SCREEN_PROP, RE_SCREEN_START, RE_SCREEN_TEXT_STMT,
-    RE_STYLE_START, RE_TRANSFORM_START, RE_TRANSLATE_COMMENT, RE_TRANSLATE_NEW, RE_TRANSLATE_OLD,
-    RE_TRANSLATE_START, RE_VAR_ASSIGN_DOLLAR, RE_VAR_ASSIGN_PYTHON,
+    RE_QUOTED_DIALOGUE, RE_QUOTED_DIALOGUE_COMMENT_CONTENT, RE_SCREEN_BUTTON, RE_SCREEN_LABEL,
+    RE_SCREEN_PROP, RE_SCREEN_START, RE_SCREEN_TEXT_STMT, RE_STYLE_START, RE_TRANSFORM_START,
+    RE_TRANSLATE_COMMENT, RE_TRANSLATE_NEW, RE_TRANSLATE_OLD, RE_TRANSLATE_START,
+    RE_VAR_ASSIGN_DOLLAR, RE_VAR_ASSIGN_PYTHON,
 };
 use crate::model::{
     ContextInfo, Item, ItemId, ItemKind, Mode, OriginalRef, OriginalVia, Span, VarKeyword,
@@ -217,6 +218,12 @@ pub(crate) fn extract_in_context(
                     return Some(item);
                 }
             }
+            // Диалог с закавыченным именем говорящего (`"Monika" "..."`, `"???" "..."`).
+            if let Some(c) = RE_QUOTED_DIALOGUE.captures(line) {
+                let mut item = mk(ItemKind::Dialogue, &c, 3, true);
+                item.char_tag = Some(text_of(&c, 2));
+                return Some(item);
+            }
             if let Some(c) = RE_NARRATION.captures(line) {
                 let is_paren_block = RE_PAREN_BLOCK.is_match(lstripped);
                 let is_style_property = matches!(ctx, Ctx::Global)
@@ -291,6 +298,11 @@ pub(crate) fn build_items(
                     if let Some(d) = RE_DIALOGUE_COMMENT_CONTENT.captures(stripped_content) {
                         kind = Some(OrigKind::Dialogue);
                         text = text_of(&d, 4);
+                    } else if let Some(qd) =
+                        RE_QUOTED_DIALOGUE_COMMENT_CONTENT.captures(stripped_content)
+                    {
+                        kind = Some(OrigKind::Dialogue);
+                        text = text_of(&qd, 2);
                     } else if let Some(n) = RE_NARRATION_COMMENT_CONTENT.captures(stripped_content)
                     {
                         kind = Some(OrigKind::Narration);

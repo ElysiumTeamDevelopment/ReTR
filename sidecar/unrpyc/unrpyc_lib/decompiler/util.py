@@ -633,42 +633,48 @@ def encode_say_string(s):
 
     return "\"" + s + "\""
 
-# Adapted from Ren'Py's Say.get_code
+# Adapted from Ren'Py's Say.get_code (compatible with Ren'Py 6/7/8.0 and 8.3+ omitted defaults)
 def say_get_code(ast, inmenu=False):
     rv = []
 
-    if ast.who:
-        rv.append(ast.who)
+    who = getattr(ast, 'who', None)
+    if who:
+        rv.append(who)
 
-    if hasattr(ast, 'attributes') and ast.attributes is not None:
-        rv.extend(ast.attributes)
+    attributes = getattr(ast, 'attributes', None)
+    if attributes is not None:
+        rv.extend(attributes)
 
-    if hasattr(ast, 'temporary_attributes') and ast.temporary_attributes is not None:
+    temporary_attributes = getattr(ast, 'temporary_attributes', None)
+    if temporary_attributes is not None:
         rv.append("@")
-        rv.extend(ast.temporary_attributes)
+        rv.extend(temporary_attributes)
 
     # no dialogue_filter applies to us
 
     rv.append(encode_say_string(ast.what))
 
-    if not ast.interact and not inmenu:
+    interact = getattr(ast, 'interact', True)
+    if not interact and not inmenu:
         rv.append("nointeract")
 
     # explicit_identifier was only added in 7.7/8.2.
-    if hasattr(ast, 'explicit_identifier') and ast.explicit_identifier:
+    if getattr(ast, 'explicit_identifier', False):
         rv.append("id")
         rv.append(ast.identifier)
     # identifier was added in 7.4.1. But the way ren'py processed it
     # means it doesn't stored it in the pickle unless explicitly set
-    elif hasattr(ast, 'identifier') and ast.identifier is not None:
+    elif getattr(ast, 'identifier', None) is not None:
         rv.append("id")
         rv.append(ast.identifier)
 
-    if hasattr(ast, 'arguments') and ast.arguments is not None:
-        rv.append(reconstruct_arginfo(ast.arguments))
+    arguments = getattr(ast, 'arguments', None)
+    if arguments is not None:
+        rv.append(reconstruct_arginfo(arguments))
 
-    if ast.with_:
+    with_ = getattr(ast, 'with_', None)
+    if with_:
         rv.append("with")
-        rv.append(ast.with_)
+        rv.append(with_)
 
     return " ".join(rv)

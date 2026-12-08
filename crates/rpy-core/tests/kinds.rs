@@ -201,3 +201,81 @@ fn multiline_triple_quotes_uneditable_but_preserved() {
     let texts: Vec<&str> = doc.items.iter().map(|i| i.text.as_str()).collect();
     assert_eq!(texts, vec!["Before triple.", "After triple."]);
 }
+
+#[test]
+fn quoted_speaker_dialogue_direct_and_translate() {
+    let direct_src =
+        "label start:\n    \"???\" \"\\\"{i}hey{/i}\\\"\"\n    \"Monika\" \"Hello!\"\n";
+    let mut doc = Document::from_text(direct_src, Mode::Direct, ParseOptions::default());
+    assert_eq!(doc.items.len(), 2);
+    assert_eq!(doc.items[0].kind, ItemKind::Dialogue);
+    assert_eq!(doc.items[0].char_tag.as_deref(), Some("???"));
+    assert_eq!(doc.items[0].text, "\"{i}hey{/i}\"");
+    assert_eq!(doc.items[1].kind, ItemKind::Dialogue);
+    assert_eq!(doc.items[1].char_tag.as_deref(), Some("Monika"));
+    assert_eq!(doc.items[1].text, "Hello!");
+
+    let id = doc.items[1].id;
+    apply_edit(&mut doc, id, "Привет!").unwrap();
+    assert_eq!(doc.lines[2], "    \"Monika\" \"Привет!\"");
+
+    let tl_src = concat!(
+        "translate russian start_001:\n",
+        "    # \"Monika\" \"Hello!\"\n",
+        "    \"Monika\" \"Привет!\"\n",
+    );
+    let tl_doc = Document::from_text(tl_src, Mode::Translate, ParseOptions::default());
+    assert_eq!(tl_doc.items.len(), 1);
+    assert_eq!(tl_doc.items[0].kind, ItemKind::Dialogue);
+    assert_eq!(tl_doc.items[0].char_tag.as_deref(), Some("Monika"));
+    assert_eq!(tl_doc.items[0].text, "Привет!");
+    assert_eq!(
+        tl_doc.items[0].original.as_ref().map(|o| o.text.as_str()),
+        Some("Hello!")
+    );
+}
+
+#[test]
+fn python_hide_early_and_init_priority_blocks_ignored() {
+    let src = concat!(
+        "init -1 python:\n",
+        "    a \"ignored 1\"\n",
+        "python hide:\n",
+        "    b \"ignored 2\"\n",
+        "python early:\n",
+        "    c \"ignored 3\"\n",
+        "label start:\n",
+        "    e \"Kept\"\n",
+    );
+    let doc = Document::from_text(src, Mode::Direct, ParseOptions::default());
+    let texts: Vec<&str> = doc.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, vec!["Kept"]);
+}
+
+#[test]
+fn named_menu_with_args_and_elif_keyword() {
+    let src = concat!(
+        "label start:\n",
+        "    if x == 1:\n",
+        "        e \"One\"\n",
+        "    elif \"foo\" in x:\n",
+        "        e \"Two\"\n",
+        "    menu accept_now(screen=\"choice\", ya=0.5):\n",
+        "        \"Accept\":\n",
+        "            pass\n",
+    );
+    let doc = Document::from_text(src, Mode::Direct, ParseOptions::default());
+    let kinds_texts: Vec<(ItemKind, &str)> = doc
+        .items
+        .iter()
+        .map(|i| (i.kind, i.text.as_str()))
+        .collect();
+    assert_eq!(
+        kinds_texts,
+        vec![
+            (ItemKind::Dialogue, "One"),
+            (ItemKind::Dialogue, "Two"),
+            (ItemKind::Choice, "Accept"),
+        ]
+    );
+}

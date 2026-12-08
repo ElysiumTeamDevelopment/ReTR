@@ -128,23 +128,15 @@ pub trait AiProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, AiError>> + Send + 'a>>;
 }
 
-/// Провайдер машинного перевода (Google Translate).
-pub trait TranslateProvider: Send + Sync {
-    fn translate<'a>(
-        &'a self,
-        text: &'a str,
-        source: &'a str,
-        target: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<String, AiError>> + Send + 'a>>;
-}
-
 const AUTH_KEYWORDS: &[&str] = &[
     "api key",
     "api_key",
+    "invalid api key",
+    "invalid_api_key",
+    "invalid key",
     "permission denied",
     "authentication",
     "unauthorized",
-    "invalid",
     "403",
     "401",
 ];
@@ -395,6 +387,13 @@ mod tests {
             err.to_string(),
             "authentication/permission error: API key not valid"
         );
+    }
+
+    #[test]
+    fn generic_invalid_parameter_is_not_classified_as_auth() {
+        let body = r#"{"error": {"code": 400, "message": "Invalid parameter: thinking"}}"#;
+        let err = classify_http_error(Some(400), body);
+        assert!(matches!(err, AiError::Other(_)), "got {err:?}");
     }
 
     #[test]

@@ -12,7 +12,6 @@ import {
 } from "../../actions";
 import { checkForUpdatesInteractive } from "../../updates";
 import { useAiStore } from "../../store/ai";
-import { useJobsStore } from "../../store/jobs";
 import { activeDoc, useSessionStore } from "../../store/session";
 import { useUiStore } from "../../store/ui";
 
@@ -39,14 +38,9 @@ export function MenuBar() {
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setInsertLineOpen = useUiStore((s) => s.setInsertLineOpen);
   const setAiEditItem = useUiStore((s) => s.setAiEditItem);
-  const setTranslateItem = useUiStore((s) => s.setTranslateItem);
   const setApiKeyOpen = useUiStore((s) => s.setApiKeyOpen);
   const setAboutOpen = useUiStore((s) => s.setAboutOpen);
-  const startBatch = useJobsStore((s) => s.startBatch);
-  const batchRunning = useJobsStore((s) => s.batchRunning);
-  const netOnline = useAiStore((s) => s.netOnline);
   const isConfigured = useAiStore((s) => s.isConfigured);
-  const targetLang = useAiStore((s) => s.targetLang);
 
   useEffect(() => {
     if (openMenu === null) return;
@@ -60,11 +54,8 @@ export function MenuBar() {
   const hasDoc = doc !== undefined;
   const hasSelection = selectedIds.length > 0;
   const isDirect = doc?.meta.mode === "direct";
-  const offline = netOnline === false;
   const lastSelected = hasSelection ? selectedIds[selectedIds.length - 1] : null;
-  const aiReady = hasDoc && hasSelection && !offline && isConfigured();
-  const gtReady = hasDoc && hasSelection && !offline && targetLang !== "";
-  const batchReady = gtReady && !batchRunning;
+  const aiReady = hasDoc && hasSelection && isConfigured();
 
   const menus: MenuDef[] = [
     {
@@ -181,16 +172,6 @@ export function MenuBar() {
           label: t("menu.tools.aiEdit"),
           disabled: !aiReady,
           onSelect: () => setAiEditItem(lastSelected),
-        },
-        {
-          label: t("menu.tools.translate"),
-          disabled: !gtReady,
-          onSelect: () => setTranslateItem(lastSelected),
-        },
-        {
-          label: t("menu.tools.batchTranslate"),
-          disabled: !batchReady,
-          onSelect: () => void startBatch(),
         },
       ],
     },

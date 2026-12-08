@@ -1,7 +1,7 @@
 {
   "app": {
-    "name": "rpyEdit",
-    "tagline": "Ren'Py script editor"
+    "name": "ReTR",
+    "tagline": "Integrated Translation Environment for Ren'Py"
   },
   "common": {
     "ok": "OK",
@@ -42,9 +42,7 @@
       "clearMarkers": "Clear All Markers",
       "insertLine": "Insert Line (Direct)",
       "deleteLine": "Delete Line (Direct)",
-      "aiEdit": "Edit with AI…",
-      "translate": "Google Translate…",
-      "batchTranslate": "Batch Google Translate…"
+      "aiEdit": "Edit with AI…"
     },
     "settings": {
       "title": "Settings",
@@ -64,9 +62,9 @@
   },
   "topbar": {
     "target": "Target:",
-    "targetTooltip": "Target translation language. Used for Google Translate and as a hint for AI.",
+    "targetTooltip": "Target translation language (used as a hint for AI).",
     "source": "Source:",
-    "sourceTooltip": "Original source language. Used for Google Translate and as a hint for AI.",
+    "sourceTooltip": "Original source language (used as a hint for AI).",
     "provider": "Provider:",
     "model": "Model:",
     "modelTooltip": "Model list loads after the provider is configured (cached 5 min).",
@@ -79,8 +77,6 @@
   },
   "toolbar": {
     "ai": "AI",
-    "gtranslate": "GTranslate",
-    "batch": "Batch GTranslate",
     "revert": "Revert",
     "revertAll": "Revert All",
     "marker": "Marker",
@@ -89,13 +85,8 @@
     "add": "Add",
     "delete": "Delete",
     "providerNotConfigured": "{{provider}} is not configured. Add an API key in Settings → API Keys.",
-    "noInternet": "No internet connection.",
     "selectLine": "Select a line first.",
-    "selectLines": "Select lines first.",
-    "targetNotSpecified": "Target language is not specified.",
-    "aiHintOk": "Open dialog to edit selected line with AI.",
-    "gtHintOk": "Open dialog to translate selected line with Google Translate.",
-    "batchHintOk": "Translate selected lines using Google Translate."
+    "aiHintOk": "Open dialog to edit selected line with AI."
   },
   "statusbar": {
     "project": "Project",
@@ -111,12 +102,8 @@
     "working": "Working…",
     "ai": "AI",
     "notConfigured": "(not configured)",
-    "offline": "Offline",
-    "online": "Online",
-    "net": "Net",
     "projectTooltip": "Project",
-    "aiTooltip": "AI provider",
-    "netTooltip": "Network status (TTL 30 s)"
+    "aiTooltip": "AI provider"
   },
   "activitybar": {
     "find": "Find",
@@ -189,7 +176,7 @@
       "translate": "Translate — edit with original column"
     },
     "welcome": {
-      "title": "Welcome to rpyEdit",
+      "title": "Welcome to ReTR",
       "question": "How should the edit mode be chosen when opening a file?",
       "auto": "Automatic — detect mode from file contents",
       "manual": "Manual — ask every time a file is opened",
@@ -259,37 +246,6 @@
       "varsMessage": "A change in '[…]' variables was detected! Continue applying?",
       "applyAnyway": "Apply anyway"
     },
-    "translate": {
-      "title": "Translate via Google Translate",
-      "apply": "Apply Translation",
-      "textOriginal": "Text to Translate (Original)",
-      "currentText": "Current Text/Translation",
-      "translate": "Translate",
-      "translating": "Translating…",
-      "result": "Google Translation Result",
-      "resultPlaceholder": "Translation will appear here…",
-      "itemIndex": "Item {{i}} / {{n}} (mode: {{mode}})",
-      "source": "Source:",
-      "target": "Target:"
-    },
-    "batch": {
-      "title": "Batch Google Translate",
-      "progress": "Translating lines… {{done}} / {{total}}",
-      "cancelled": "Batch translation cancelled.",
-      "finishedErrors": "Batch translation finished with errors.",
-      "finished": "Batch translation finished.",
-      "result": "Result:",
-      "stats": "success {{success}} · errors {{errors}} · warnings {{warnings}} · total {{total}}",
-      "noChanges": "No lines were changed.",
-      "details": "Details",
-      "andMore": "…and {{count}} more",
-      "detailError": "Item {{id}}: {{error}}",
-      "detailWarning": "Item {{id}}: {{warning}}",
-      "confirmTitle": "Batch Google Translate",
-      "confirmMessage": "Translate {{count}} selected line(s) {{source}} → {{target}}?",
-      "unavailable": "Batch translation unavailable: no internet connection.",
-      "targetNotSpecified": "Target language is not specified."
-    },
     "insertLine": {
       "title": "Insert line (direct mode)",
       "insert": "Insert",
@@ -345,7 +301,7 @@
     "failedToSave": "Failed to save doc {{id}}"
   },
   "updates": {
-    "upToDate": "rpyEdit is up to date (version {{version}}).",
+    "upToDate": "ReTR is up to date (version {{version}}).",
     "availableTitle": "Update available",
     "availableMessage": "Update {{version}} is available. Install and restart?",
     "install": "Install",

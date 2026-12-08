@@ -1,13 +1,13 @@
 [package]
-name = "rpy-app"
-description = "rpyEdit — Ren'Py script editor (Tauri backend)"
+name = "retr-app"
+description = "ReTR — Integrated Translation Environment for Ren'Py (Tauri backend)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [lib]
-name = "rpy_app_lib"
+name = "retr_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -30,6 +30,8 @@ keyring = { workspace = true }
 rpy-core = { workspace = true }
 rpy-rpa = { workspace = true }
 rpy-ai = { workspace = true }
+retr-qa = { workspace = true }
+retr-project = { workspace = true }
 
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }

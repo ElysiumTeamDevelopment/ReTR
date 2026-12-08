@@ -66,18 +66,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
-          releaseName: rpyEdit v__VERSION__
+          releaseName: ReTR v__VERSION__
           releaseBody: |
-            Первый публичный релиз rpyEdit 0.99.
-
-            - Редактор .rpy: lossless-парсер (roundtrip байт-в-байт), режимы direct/translate,
-              inline-правка, поиск/замена (literal + regex), undo/redo, вставка/удаление строк,
-              маркеры `# rpyedit-breakpoint`.
-            - Проекты: нативная распаковка .rpa (RPA-2.0/3.x), декомпиляция .rpyc (sidecar unrpyc),
-              дерево проекта, отчёт подготовки.
-            - ИИ/машинный перевод: AI refine (Google Gemini / OpenAI-совместимые, режимы reasoning),
-              Google Translate (одиночный и пакетный), API-ключи в OS keychain.
-            - Интерфейс: русский и английский, тёмная/светлая/системная тема, автообновление.
+            ReTR — Integrated Translation Environment (ITE) for Ren'Py.
           releaseDraft: true
           prerelease: false
           args: ""

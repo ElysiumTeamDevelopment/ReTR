@@ -109,7 +109,7 @@ export function TopBar() {
         className="btn"
         disabled={ai.modelsLoading}
         title={t("topbar.reloadModels")}
-        onClick={() => void ai.loadModels()}
+        onClick={() => void ai.loadModels(undefined, true)}
       >
         ↻
       </button>

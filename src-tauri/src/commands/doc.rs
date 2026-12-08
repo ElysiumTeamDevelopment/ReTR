@@ -157,6 +157,10 @@ pub fn open_document<R: Runtime>(
         if let Some(mode) = reparse_mode {
             let allow_empty = settings.get().allow_empty_strings;
             let id = existing;
+            let (prev_path, prev_output_path) = {
+                let prev = session.get(existing).unwrap();
+                (prev.doc.path.clone(), prev.doc.output_path.clone())
+            };
             let mut doc = Document::from_text(
                 &text,
                 mode,
@@ -164,6 +168,8 @@ pub fn open_document<R: Runtime>(
                     allow_empty_strings: allow_empty,
                 },
             );
+            doc.path = prev_path;
+            doc.output_path = prev_output_path;
             fill_languages(&mut doc, &settings);
             doc.id = id;
             let entry = session.get_mut(existing).unwrap();
@@ -508,6 +514,7 @@ pub async fn doc_toggle_marker<R: Runtime>(
             item.has_marker = set;
         }
     }
+    entry.doc.modified = true;
     entry.undo.push(UndoOp::ToggleMarker { line, set });
     emit_doc_meta(&app, entry);
     Ok(MarkerOk { has_marker: set })
@@ -528,6 +535,7 @@ pub async fn doc_clear_markers<R: Runtime>(
         for item in entry.doc.items.iter_mut() {
             item.has_marker = false;
         }
+        entry.doc.modified = true;
         entry.undo.push(UndoOp::ClearMarkers { before });
     }
     emit_doc_meta(&app, entry);
@@ -815,6 +823,7 @@ pub async fn doc_set_markers<R: Runtime>(
     }
     let changed = changes.len();
     if !changes.is_empty() {
+        entry.doc.modified = true;
         entry.undo.push(UndoOp::SetMarkers { changes });
     }
     emit_doc_meta(&app, entry);

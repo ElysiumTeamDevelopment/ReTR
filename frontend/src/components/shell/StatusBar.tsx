@@ -14,7 +14,6 @@ export function StatusBar() {
   const selectedIds = useSessionStore((s) => s.selectedIds);
   const busy = useSessionStore((s) => s.busy);
   const projectRoot = useProjectStore((s) => s.root);
-  const netOnline = useAiStore((s) => s.netOnline);
   const provider = useAiStore((s) => s.provider);
   const isConfigured = useAiStore((s) => s.isConfigured);
 
@@ -61,16 +60,6 @@ export function StatusBar() {
       <span className="status-seg" title={t("statusbar.aiTooltip")}>
         {t("statusbar.ai")}: {providerLabel(provider)}
         {isConfigured() ? "" : ` ${t("statusbar.notConfigured")}`}
-      </span>
-      <span
-        className={`status-seg ${netOnline === false ? "status-flag" : ""}`}
-        title={t("statusbar.netTooltip")}
-      >
-        {netOnline === false
-          ? t("statusbar.offline")
-          : netOnline === true
-            ? t("statusbar.online")
-            : `${t("statusbar.net")}: …`}
       </span>
     </footer>
   );

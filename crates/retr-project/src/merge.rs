@@ -1,0 +1,840 @@
+//! Двухслойный движок Review, Staging, Merge и откатов чекпоинтов (RETR_ARCH §4.1).
+
+use std::collections::BTreeSet;
+
+use retr_qa::{lint_entry, BlockKind, GlossaryTerm, QaInput, QaStatus};
+use rusqlite::{params, OptionalExtension};
+
+use crate::error::{ProjectError, Result};
+use crate::model::{
+    CharacterCard, CheckpointRow, GlossaryEntry, MergeReport, MergeScope, RejectTarget,
+    ReviewStatus, StageEditInput, StageEditOutcome, StageEditsReport,
+};
+use crate::{normalize_tm_key, now_ts, ProjectDb};
+
+impl ProjectDb {
+    /// Ручное редактирование строки в слое 1 (`entries`).
+    /// Инкрементирует `rev` (любые существующие `staged_edits` с меньшим `base_rev`
+    /// автоматически станут `stale`), пересчитывает QA и помечает файл `dirty_export = 1`.
+    pub fn update_entry_text(
+        &mut self,
+        entry_id: i64,
+        new_text: &str,
+        review_status_override: Option<ReviewStatus>,
+    ) -> Result<(i64, QaStatus)> {
+        let glossary: Vec<GlossaryTerm> = self
+            .load_glossary_entries()?
+            .iter()
+            .map(GlossaryTerm::from)
+            .collect();
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+
+        let (file_id, orig, block_kind_s, old_rev): (i64, String, String, i64) = tx
+            .query_row(
+                "SELECT file_id, original_text, block_kind, rev FROM entries WHERE id = ?1",
+                [entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("entry {entry_id}")))?;
+
+        let status = review_status_override.unwrap_or_else(|| {
+            if new_text.trim().is_empty() {
+                ReviewStatus::Untranslated
+            } else {
+                ReviewStatus::Draft
+            }
+        });
+
+        let qa = lint_entry(&QaInput {
+            original_text: &orig,
+            translated_text: new_text,
+            block_kind: BlockKind::parse(&block_kind_s),
+            glossary: &glossary,
+            allow_empty: status == ReviewStatus::Untranslated,
+        });
+        let qa_json = serde_json::to_string(&qa.issues)?;
+        let new_rev = old_rev + 1;
+
+        tx.execute(
+            "UPDATE entries
+             SET current_text = ?1, rev = ?2, review_status = ?3,
+                 qa_status = ?4, qa_json = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                new_text,
+                new_rev,
+                status.as_str(),
+                qa.status.as_str(),
+                qa_json,
+                now,
+                entry_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE files SET dirty_export = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, file_id],
+        )?;
+
+        if !orig.trim().is_empty() && !new_text.trim().is_empty() && qa.status != QaStatus::Error {
+            let norm = normalize_tm_key(&orig);
+            if !norm.is_empty() {
+                tx.execute(
+                    "INSERT INTO tm_entries (normalized_orig, original_text, translated_text, hits, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4)
+                     ON CONFLICT(normalized_orig) DO UPDATE SET
+                        translated_text = excluded.translated_text,
+                        hits = tm_entries.hits + 1,
+                        updated_at = excluded.updated_at",
+                    params![norm, orig, new_text, now],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok((new_rev, qa.status))
+    }
+
+    /// Записывает предложенные агентом/батчем правки в слой 2 (`staged_edits`).
+    ///
+    /// Гарантирует два ключевых инварианта RETR_ARCH §4.1:
+    /// 1. `base_rev` фиксируется из `expected_rev` (момент чтения), позволяя детектировать `stale`-конфликты.
+    /// 2. Не более одного `pending`-кандидата на пару `(entry_id, run_id)`: повторный вызов в том же
+    ///    запуске (например, QA-ретрай) переводит старую попытку этого `run_id` в `superseded`.
+    pub fn stage_edits(
+        &mut self,
+        run_id: Option<i64>,
+        edits: &[StageEditInput],
+    ) -> Result<StageEditsReport> {
+        let glossary: Vec<GlossaryTerm> = self
+            .load_glossary_entries()?
+            .iter()
+            .map(GlossaryTerm::from)
+            .collect();
+        let now = now_ts();
+        let mut report = StageEditsReport::default();
+
+        let tx = self.conn.transaction()?;
+        for edit in edits {
+            let (orig, block_kind_s, cur_rev): (String, String, i64) = tx
+                .query_row(
+                    "SELECT original_text, block_kind, rev FROM entries WHERE id = ?1",
+                    [edit.entry_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| ProjectError::NotFound(format!("entry {}", edit.entry_id)))?;
+
+            let base_rev = edit.expected_rev.unwrap_or(cur_rev);
+            let is_stale = base_rev < cur_rev;
+
+            let superseded_previous = if let Some(rid) = run_id {
+                tx.execute(
+                    "UPDATE staged_edits SET state = 'superseded'
+                     WHERE entry_id = ?1 AND run_id = ?2 AND state = 'pending'",
+                    params![edit.entry_id, rid],
+                )?
+            } else {
+                0
+            };
+
+            let qa = lint_entry(&QaInput {
+                original_text: &orig,
+                translated_text: &edit.proposed_text,
+                block_kind: BlockKind::parse(&block_kind_s),
+                glossary: &glossary,
+                allow_empty: false,
+            });
+            let qa_json = serde_json::to_string(&qa.issues)?;
+
+            tx.execute(
+                "INSERT INTO staged_edits (
+                    entry_id, run_id, base_rev, proposed_text, reason,
+                    qa_status, qa_json, state, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                params![
+                    edit.entry_id,
+                    run_id,
+                    base_rev,
+                    edit.proposed_text,
+                    edit.reason,
+                    qa.status.as_str(),
+                    qa_json,
+                    now
+                ],
+            )?;
+            let staged_id = tx.last_insert_rowid();
+
+            if qa.status == QaStatus::Error {
+                report.error_count += 1;
+            } else if qa.status == QaStatus::Warning {
+                report.warning_count += 1;
+            }
+            if is_stale {
+                report.stale_count += 1;
+            }
+
+            report.outcomes.push(StageEditOutcome {
+                staged_id,
+                entry_id: edit.entry_id,
+                base_rev,
+                current_rev: cur_rev,
+                is_stale,
+                superseded_previous,
+                qa_status: qa.status,
+                qa_issues: qa.issues,
+            });
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Принимает конкретную staged-правку (опционально с ручной доработкой и/или сразу `approved`).
+    /// Создаёт чекпоинт для отката; остальные `pending`-кандидаты этой строки становятся `superseded`.
+    pub fn accept_single(
+        &mut self,
+        staged_id: i64,
+        override_text: Option<&str>,
+        mark_approved: bool,
+    ) -> Result<MergeReport> {
+        let glossary: Vec<GlossaryTerm> = self
+            .load_glossary_entries()?
+            .iter()
+            .map(GlossaryTerm::from)
+            .collect();
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+
+        let (entry_id, run_id, proposed_text, state): (i64, Option<i64>, String, String) = tx
+            .query_row(
+                "SELECT entry_id, run_id, proposed_text, state FROM staged_edits WHERE id = ?1",
+                [staged_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("staged_edit {staged_id}")))?;
+
+        if state != "pending" {
+            return Err(ProjectError::InvalidArgument(format!(
+                "staged_edit {staged_id} уже обработана (state = {state})"
+            )));
+        }
+
+        let (file_id, orig, before_text, before_status, old_rev, block_kind_s): (
+            i64,
+            String,
+            String,
+            String,
+            i64,
+            String,
+        ) = tx.query_row(
+            "SELECT file_id, original_text, current_text, review_status, rev, block_kind
+             FROM entries WHERE id = ?1",
+            [entry_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+
+        let final_text = override_text.unwrap_or(&proposed_text);
+        let after_status = if mark_approved {
+            ReviewStatus::Approved
+        } else {
+            ReviewStatus::Draft
+        };
+        let qa = lint_entry(&QaInput {
+            original_text: &orig,
+            translated_text: final_text,
+            block_kind: BlockKind::parse(&block_kind_s),
+            glossary: &glossary,
+            allow_empty: false,
+        });
+        let qa_json = serde_json::to_string(&qa.issues)?;
+
+        tx.execute(
+            "INSERT INTO checkpoints (kind, label, run_id, created_at)
+             VALUES ('entries', ?1, ?2, ?3)",
+            params![format!("Merge 1 строка (entry #{entry_id})"), run_id, now],
+        )?;
+        let cp_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "INSERT INTO checkpoint_deltas (checkpoint_id, entry_id, before_text, after_text, before_status, after_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                cp_id,
+                entry_id,
+                before_text,
+                final_text,
+                before_status,
+                after_status.as_str()
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE entries
+             SET current_text = ?1, rev = ?2, review_status = ?3,
+                 qa_status = ?4, qa_json = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                final_text,
+                old_rev + 1,
+                after_status.as_str(),
+                qa.status.as_str(),
+                qa_json,
+                now,
+                entry_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE staged_edits SET state = 'accepted' WHERE id = ?1",
+            [staged_id],
+        )?;
+        tx.execute(
+            "UPDATE staged_edits SET state = 'superseded'
+             WHERE entry_id = ?1 AND id != ?2 AND state = 'pending'",
+            params![entry_id, staged_id],
+        )?;
+        tx.execute(
+            "UPDATE files SET dirty_export = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, file_id],
+        )?;
+
+        if !orig.trim().is_empty() && !final_text.trim().is_empty() && qa.status != QaStatus::Error
+        {
+            let norm = normalize_tm_key(&orig);
+            if !norm.is_empty() {
+                tx.execute(
+                    "INSERT INTO tm_entries (normalized_orig, original_text, translated_text, hits, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4)
+                     ON CONFLICT(normalized_orig) DO UPDATE SET
+                        translated_text = excluded.translated_text,
+                        hits = tm_entries.hits + 1,
+                        updated_at = excluded.updated_at",
+                    params![norm, orig, final_text, now],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(MergeReport {
+            checkpoint_id: Some(cp_id),
+            accepted_count: 1,
+            ..Default::default()
+        })
+    }
+
+    /// Массовый мердж в статус `draft` (**никогда не ставит `approved`**, RETR_ARCH §4.1).
+    /// Пропускает:
+    /// - конфликты (`base_rev < entries.rev`);
+    /// - строки с >1 конкурирующим `pending`-кандидатом;
+    /// - при `clean_only = true` — любые строки с `qa_status != 'ok'`.
+    pub fn accept_scope(&mut self, scope: &MergeScope, clean_only: bool) -> Result<MergeReport> {
+        let glossary: Vec<GlossaryTerm> = self
+            .load_glossary_entries()?
+            .iter()
+            .map(GlossaryTerm::from)
+            .collect();
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+
+        #[derive(Debug)]
+        struct Candidate {
+            staged_id: i64,
+            entry_id: i64,
+            file_id: i64,
+            run_id: Option<i64>,
+            base_rev: i64,
+            entry_rev: i64,
+            proposed_text: String,
+            staged_qa_status: String,
+            orig: String,
+            before_text: String,
+            before_status: String,
+            block_kind_s: String,
+        }
+
+        let candidates: Vec<Candidate> = match scope {
+            MergeScope::All => {
+                let mut stmt = tx.prepare(
+                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                            s.proposed_text, s.qa_status, e.original_text, e.current_text,
+                            e.review_status, e.block_kind
+                     FROM staged_edits s
+                     JOIN entries e ON e.id = s.entry_id
+                     WHERE s.state = 'pending'
+                     ORDER BY e.file_id, e.order_index, s.id",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(Candidate {
+                            staged_id: r.get(0)?,
+                            entry_id: r.get(1)?,
+                            file_id: r.get(2)?,
+                            run_id: r.get(3)?,
+                            base_rev: r.get(4)?,
+                            entry_rev: r.get(5)?,
+                            proposed_text: r.get(6)?,
+                            staged_qa_status: r.get(7)?,
+                            orig: r.get(8)?,
+                            before_text: r.get(9)?,
+                            before_status: r.get(10)?,
+                            block_kind_s: r.get(11)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+            MergeScope::File { file_id } => {
+                let mut stmt = tx.prepare(
+                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                            s.proposed_text, s.qa_status, e.original_text, e.current_text,
+                            e.review_status, e.block_kind
+                     FROM staged_edits s
+                     JOIN entries e ON e.id = s.entry_id
+                     WHERE s.state = 'pending' AND e.file_id = ?1
+                     ORDER BY e.order_index, s.id",
+                )?;
+                let rows = stmt
+                    .query_map([file_id], |r| {
+                        Ok(Candidate {
+                            staged_id: r.get(0)?,
+                            entry_id: r.get(1)?,
+                            file_id: r.get(2)?,
+                            run_id: r.get(3)?,
+                            base_rev: r.get(4)?,
+                            entry_rev: r.get(5)?,
+                            proposed_text: r.get(6)?,
+                            staged_qa_status: r.get(7)?,
+                            orig: r.get(8)?,
+                            before_text: r.get(9)?,
+                            before_status: r.get(10)?,
+                            block_kind_s: r.get(11)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+            MergeScope::Scene {
+                file_id,
+                scene_label,
+            } => {
+                let mut stmt = tx.prepare(
+                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                            s.proposed_text, s.qa_status, e.original_text, e.current_text,
+                            e.review_status, e.block_kind
+                     FROM staged_edits s
+                     JOIN entries e ON e.id = s.entry_id
+                     WHERE s.state = 'pending' AND e.file_id = ?1 AND e.scene_label IS ?2
+                     ORDER BY e.order_index, s.id",
+                )?;
+                let rows = stmt
+                    .query_map(params![file_id, scene_label], |r| {
+                        Ok(Candidate {
+                            staged_id: r.get(0)?,
+                            entry_id: r.get(1)?,
+                            file_id: r.get(2)?,
+                            run_id: r.get(3)?,
+                            base_rev: r.get(4)?,
+                            entry_rev: r.get(5)?,
+                            proposed_text: r.get(6)?,
+                            staged_qa_status: r.get(7)?,
+                            orig: r.get(8)?,
+                            before_text: r.get(9)?,
+                            before_status: r.get(10)?,
+                            block_kind_s: r.get(11)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+        };
+
+        // Группируем по entry_id: если у строки >1 pending-кандидата, пропускаем (требует ручного выбора).
+        let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        for c in &candidates {
+            *counts.entry(c.entry_id).or_insert(0) += 1;
+        }
+
+        let mut report = MergeReport::default();
+        let mut seen_competing = BTreeSet::new();
+        let mut to_apply: Vec<&Candidate> = Vec::new();
+
+        for c in &candidates {
+            if counts[&c.entry_id] > 1 {
+                if seen_competing.insert(c.entry_id) {
+                    report.skipped_competing += 1;
+                }
+                continue;
+            }
+            if c.base_rev < c.entry_rev {
+                report.skipped_conflicts += 1;
+                continue;
+            }
+            if clean_only && c.staged_qa_status != "ok" {
+                report.skipped_qa += 1;
+                continue;
+            }
+            to_apply.push(c);
+        }
+
+        if to_apply.is_empty() {
+            tx.commit()?;
+            return Ok(report);
+        }
+
+        let scope_label = match scope {
+            MergeScope::All => "проект".to_string(),
+            MergeScope::File { file_id } => format!("файл #{file_id}"),
+            MergeScope::Scene { scene_label, .. } => {
+                format!("сцена {}", scene_label.as_deref().unwrap_or("<global>"))
+            }
+        };
+        let label = format!(
+            "{} ({scope_label}, {} строк)",
+            if clean_only {
+                "Accept Clean → Draft"
+            } else {
+                "Accept All → Draft"
+            },
+            to_apply.len()
+        );
+        let first_run_id = to_apply.first().and_then(|c| c.run_id);
+        tx.execute(
+            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('entries', ?1, ?2, ?3)",
+            params![label, first_run_id, now],
+        )?;
+        let cp_id = tx.last_insert_rowid();
+        let mut dirty_files = BTreeSet::new();
+
+        for c in &to_apply {
+            let qa = lint_entry(&QaInput {
+                original_text: &c.orig,
+                translated_text: &c.proposed_text,
+                block_kind: BlockKind::parse(&c.block_kind_s),
+                glossary: &glossary,
+                allow_empty: false,
+            });
+            let qa_json = serde_json::to_string(&qa.issues)?;
+
+            tx.execute(
+                "INSERT INTO checkpoint_deltas (checkpoint_id, entry_id, before_text, after_text, before_status, after_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'draft')",
+                params![cp_id, c.entry_id, c.before_text, c.proposed_text, c.before_status],
+            )?;
+            tx.execute(
+                "UPDATE entries
+                 SET current_text = ?1, rev = ?2, review_status = 'draft',
+                     qa_status = ?3, qa_json = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    c.proposed_text,
+                    c.entry_rev + 1,
+                    qa.status.as_str(),
+                    qa_json,
+                    now,
+                    c.entry_id
+                ],
+            )?;
+            tx.execute(
+                "UPDATE staged_edits SET state = 'accepted' WHERE id = ?1",
+                [c.staged_id],
+            )?;
+            dirty_files.insert(c.file_id);
+
+            if !c.orig.trim().is_empty()
+                && !c.proposed_text.trim().is_empty()
+                && qa.status != QaStatus::Error
+            {
+                let norm = normalize_tm_key(&c.orig);
+                if !norm.is_empty() {
+                    tx.execute(
+                        "INSERT INTO tm_entries (normalized_orig, original_text, translated_text, hits, updated_at)
+                         VALUES (?1, ?2, ?3, 1, ?4)
+                         ON CONFLICT(normalized_orig) DO UPDATE SET
+                            translated_text = excluded.translated_text,
+                            hits = tm_entries.hits + 1,
+                            updated_at = excluded.updated_at",
+                        params![norm, c.orig, c.proposed_text, now],
+                    )?;
+                }
+            }
+        }
+
+        for fid in dirty_files {
+            tx.execute(
+                "UPDATE files SET dirty_export = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, fid],
+            )?;
+        }
+
+        tx.commit()?;
+        report.checkpoint_id = Some(cp_id);
+        report.accepted_count = to_apply.len();
+        Ok(report)
+    }
+
+    /// Отклоняет `pending` предложения без изменения `entries`.
+    pub fn reject_scope(&mut self, target: &RejectTarget) -> Result<usize> {
+        let changed = match target {
+            RejectTarget::StagedId { staged_id } => self.conn.execute(
+                "UPDATE staged_edits SET state = 'rejected' WHERE id = ?1 AND state = 'pending'",
+                [staged_id],
+            )?,
+            RejectTarget::Entry { entry_id } => self.conn.execute(
+                "UPDATE staged_edits SET state = 'rejected' WHERE entry_id = ?1 AND state = 'pending'",
+                [entry_id],
+            )?,
+            RejectTarget::File { file_id } => self.conn.execute(
+                "UPDATE staged_edits SET state = 'rejected'
+                 WHERE state = 'pending' AND entry_id IN (SELECT id FROM entries WHERE file_id = ?1)",
+                [file_id],
+            )?,
+            RejectTarget::Scene {
+                file_id,
+                scene_label,
+            } => self.conn.execute(
+                "UPDATE staged_edits SET state = 'rejected'
+                 WHERE state = 'pending' AND entry_id IN (
+                    SELECT id FROM entries WHERE file_id = ?1 AND scene_label IS ?2
+                 )",
+                params![file_id, scene_label],
+            )?,
+            RejectTarget::All => self.conn.execute(
+                "UPDATE staged_edits SET state = 'rejected' WHERE state = 'pending'",
+                [],
+            )?,
+        };
+        Ok(changed)
+    }
+
+    /// Помечает строки как литературно вычитанные человеком (`approved`).
+    pub fn approve_entries(&mut self, entry_ids: &[i64]) -> Result<usize> {
+        if entry_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        for &eid in entry_ids {
+            let n = tx.execute(
+                "UPDATE entries SET review_status = 'approved', updated_at = ?1
+                 WHERE id = ?2 AND trim(current_text) != ''",
+                params![now, eid],
+            )?;
+            updated += n;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Откатывает чекпоинт (либо `entries` через `checkpoint_deltas`, либо `bible` через `bible_revisions`).
+    pub fn rollback_checkpoint(&mut self, checkpoint_id: i64) -> Result<usize> {
+        let glossary: Vec<GlossaryTerm> = self
+            .load_glossary_entries()?
+            .iter()
+            .map(GlossaryTerm::from)
+            .collect();
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+
+        let kind: String = tx
+            .query_row(
+                "SELECT kind FROM checkpoints WHERE id = ?1",
+                [checkpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("checkpoint {checkpoint_id}")))?;
+
+        let mut restored = 0usize;
+
+        if kind == "entries" {
+            let deltas: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT entry_id, before_text, before_status
+                     FROM checkpoint_deltas WHERE checkpoint_id = ?1",
+                )?;
+                let rows = stmt
+                    .query_map([checkpoint_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+
+            let mut dirty_files = BTreeSet::new();
+            for (entry_id, before_text, before_status) in deltas {
+                let Some((file_id, orig, block_kind_s, old_rev)): Option<(
+                    i64,
+                    String,
+                    String,
+                    i64,
+                )> = tx
+                    .query_row(
+                        "SELECT file_id, original_text, block_kind, rev FROM entries WHERE id = ?1",
+                        [entry_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?
+                else {
+                    continue;
+                };
+
+                let status = ReviewStatus::parse(&before_status);
+                let qa = lint_entry(&QaInput {
+                    original_text: &orig,
+                    translated_text: &before_text,
+                    block_kind: BlockKind::parse(&block_kind_s),
+                    glossary: &glossary,
+                    allow_empty: status == ReviewStatus::Untranslated,
+                });
+                let qa_json = serde_json::to_string(&qa.issues)?;
+
+                tx.execute(
+                    "UPDATE entries
+                     SET current_text = ?1, rev = ?2, review_status = ?3,
+                         qa_status = ?4, qa_json = ?5, updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        before_text,
+                        old_rev + 1,
+                        status.as_str(),
+                        qa.status.as_str(),
+                        qa_json,
+                        now,
+                        entry_id
+                    ],
+                )?;
+                dirty_files.insert(file_id);
+                restored += 1;
+            }
+
+            for fid in dirty_files {
+                tx.execute(
+                    "UPDATE files SET dirty_export = 1, updated_at = ?1 WHERE id = ?2",
+                    params![now, fid],
+                )?;
+            }
+        } else if kind == "bible" {
+            let revs: Vec<(String, String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT section, item_key, before_json
+                     FROM bible_revisions WHERE checkpoint_id = ?1 ORDER BY id DESC",
+                )?;
+                let rows = stmt
+                    .query_map([checkpoint_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+
+            for (section, item_key, before_json) in revs {
+                match section.as_str() {
+                    "rules" => {
+                        let prev: String = before_json
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str(j).ok())
+                            .unwrap_or_default();
+                        tx.execute(
+                            "INSERT INTO project_meta (key, value) VALUES ('style_rules_md', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            [prev],
+                        )?;
+                        restored += 1;
+                    }
+                    "character" => {
+                        if let Some(ref bj) = before_json {
+                            let card: CharacterCard = serde_json::from_str(bj)?;
+                            let addr_json = serde_json::to_string(&card.addressing)?;
+                            tx.execute(
+                                "INSERT INTO characters (tag, original_name, translated_name, gender, speech_style, addressing_json, notes)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                 ON CONFLICT(tag) DO UPDATE SET
+                                    original_name = excluded.original_name,
+                                    translated_name = excluded.translated_name,
+                                    gender = excluded.gender,
+                                    speech_style = excluded.speech_style,
+                                    addressing_json = excluded.addressing_json,
+                                    notes = excluded.notes",
+                                params![
+                                    card.tag,
+                                    card.original_name,
+                                    card.translated_name,
+                                    card.gender,
+                                    card.speech_style,
+                                    addr_json,
+                                    card.notes
+                                ],
+                            )?;
+                        } else {
+                            tx.execute("DELETE FROM characters WHERE tag = ?1", [&item_key])?;
+                        }
+                        restored += 1;
+                    }
+                    "glossary" => {
+                        if let Some(ref bj) = before_json {
+                            let g: GlossaryEntry = serde_json::from_str(bj)?;
+                            let fjson = serde_json::to_string(&g.forbidden)?;
+                            tx.execute(
+                                "INSERT INTO glossary (source_term, target_term, case_sensitive, forbidden_json, notes)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)
+                                 ON CONFLICT(source_term) DO UPDATE SET
+                                    target_term = excluded.target_term,
+                                    case_sensitive = excluded.case_sensitive,
+                                    forbidden_json = excluded.forbidden_json,
+                                    notes = excluded.notes",
+                                params![
+                                    g.source_term,
+                                    g.target_term,
+                                    i64::from(g.case_sensitive),
+                                    fjson,
+                                    g.notes
+                                ],
+                            )?;
+                        } else {
+                            tx.execute("DELETE FROM glossary WHERE source_term = ?1", [&item_key])?;
+                        }
+                        restored += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        tx.execute("DELETE FROM checkpoints WHERE id = ?1", [checkpoint_id])?;
+        tx.commit()?;
+        Ok(restored)
+    }
+
+    pub fn list_checkpoints(&self, limit: usize) -> Result<Vec<CheckpointRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.kind, c.label, c.run_id, c.created_at,
+                    CASE WHEN c.kind = 'bible'
+                         THEN (SELECT COUNT(*) FROM bible_revisions b WHERE b.checkpoint_id = c.id)
+                         ELSE (SELECT COUNT(*) FROM checkpoint_deltas d WHERE d.checkpoint_id = c.id)
+                    END AS items_count
+             FROM checkpoints c
+             ORDER BY c.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok(CheckpointRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    label: r.get(2)?,
+                    run_id: r.get(3)?,
+                    created_at: r.get(4)?,
+                    items_count: r.get::<_, i64>(5)? as usize,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}

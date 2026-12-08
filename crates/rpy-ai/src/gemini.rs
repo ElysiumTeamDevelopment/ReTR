@@ -67,6 +67,8 @@ struct Content {
 struct Part {
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Deserialize)]
@@ -104,16 +106,14 @@ impl GeminiProvider {
         let mut models = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let mut url = format!(
-                "{}/models?key={}&pageSize=1000",
-                self.base_url, self.api_key
-            );
+            let mut url = format!("{}/models?pageSize=1000", self.base_url);
             if let Some(token) = &page_token {
                 url.push_str(&format!("&pageToken={token}"));
             }
             let resp = self
                 .client
                 .get(&url)
+                .header("x-goog-api-key", &self.api_key)
                 .send()
                 .await
                 .map_err(classify_transport_error)?;
@@ -153,10 +153,7 @@ impl GeminiProvider {
         prompt: &RefinePrompt,
         reasoning: Reasoning,
     ) -> Result<String, AiError> {
-        let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            self.base_url, self.model, self.api_key
-        );
+        let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
         let mut body = serde_json::json!({
             "contents": [{ "parts": [{ "text": prompt.user }] }],
             "systemInstruction": { "parts": [{ "text": prompt.system }] },
@@ -177,6 +174,7 @@ impl GeminiProvider {
         let resp = self
             .client
             .post(&url)
+            .header("x-goog-api-key", &self.api_key)
             .json(&body)
             .send()
             .await
@@ -193,14 +191,7 @@ impl GeminiProvider {
         }
         let parsed: GenerateResponse = serde_json::from_str(&text)
             .map_err(|e| AiError::Other(format!("invalid generateContent response: {e}")))?;
-        let mut out = String::new();
-        if let Some(candidate) = parsed.candidates.first() {
-            if let Some(content) = &candidate.content {
-                for part in &content.parts {
-                    out.push_str(&part.text);
-                }
-            }
-        }
+        let out = extract_output_text(&parsed);
         if out.trim().is_empty() {
             let reason = parsed
                 .prompt_feedback
@@ -219,6 +210,20 @@ impl GeminiProvider {
         }
         Ok(out)
     }
+}
+
+fn extract_output_text(parsed: &GenerateResponse) -> String {
+    let mut out = String::new();
+    if let Some(candidate) = parsed.candidates.first() {
+        if let Some(content) = &candidate.content {
+            for part in &content.parts {
+                if !part.thought {
+                    out.push_str(&part.text);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn thinking_budget(reasoning: Reasoning) -> Option<i64> {
@@ -327,5 +332,34 @@ mod tests {
         assert_eq!(thinking_budget(Reasoning::Low), Some(2048));
         assert_eq!(thinking_budget(Reasoning::Medium), Some(8192));
         assert_eq!(thinking_budget(Reasoning::High), Some(-1));
+    }
+
+    #[test]
+    fn thought_parts_are_excluded_from_output() {
+        let body = r#"{
+            "candidates": [{
+                "content": {"parts": [
+                    {"text": "Internal chain of thought...", "thought": true},
+                    {"text": "Привет, мир!"}
+                ]},
+                "finishReason": "STOP"
+            }]
+        }"#;
+        let parsed: GenerateResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(extract_output_text(&parsed), "Привет, мир!");
+    }
+
+    #[tokio::test]
+    async fn transport_error_never_leaks_api_key() {
+        // Недоступный локальный порт: проверяем, что ключ передаётся в заголовке,
+        // а не в URL, и не попадает в текст ошибки reqwest.
+        let secret = "AIzaSySUPER_SECRET_KEY_12345";
+        let provider = GeminiProvider::new(secret, DEFAULT_MODEL, Duration::from_millis(1))
+            .with_base_url("http://127.0.0.1:1");
+        let err = provider.list_models_once().await.unwrap_err();
+        assert!(
+            !err.to_string().contains(secret),
+            "API key leaked in error: {err}"
+        );
     }
 }

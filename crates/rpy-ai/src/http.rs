@@ -9,15 +9,14 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 /// и отвечает JS-challenge'ом («Just a moment…», HTTP 403 + HTML); нейтральный
 /// UA приложения проходит (проверено на api.voidai.app). Для Google-эндпоинтов
 /// остаётся браузерный UA — `reqwest/…` там блокируют (см. shared_client).
-pub const API_USER_AGENT: &str = "rpyEdit/0.99";
+pub const API_USER_AGENT: &str = concat!("ReTR/", env!("CARGO_PKG_VERSION"));
 
 /// Общий таймаут запроса (ответ LLM с reasoning может быть долгим). Без него
 /// «зависший» сервер держит запрос бесконечно и диалог ждёт без ошибки;
 /// по таймауту запрос классифицируется как Network и повторяется.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Клиент для Google-эндпоинтов (gtranslate/gemini): браузерный User-Agent —
-/// без него Google gtx отвечает страницами блокировки.
+/// Клиент для Google-эндпоинтов (Gemini).
 pub fn shared_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| build_client(USER_AGENT))

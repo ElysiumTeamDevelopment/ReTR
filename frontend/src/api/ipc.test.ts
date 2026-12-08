@@ -82,21 +82,19 @@ describe("api ipc wrappers", () => {
     });
   });
 
-  it("translate_batch maps doc/ids/languages", async () => {
-    invokeMock.mockResolvedValue({ job_id: 4 });
-    await api.translateBatch(3, [1, 2], "en", "ru");
-    expect(invokeMock).toHaveBeenCalledWith("translate_batch", {
-      doc_id: 3,
-      item_ids: [1, 2],
-      source: "en",
-      target: "ru",
-    });
+  it("ai_languages takes no args", async () => {
+    invokeMock.mockResolvedValue({ languages: [] });
+    await api.aiLanguages();
+    expect(invokeMock).toHaveBeenCalledWith("ai_languages", undefined);
   });
 
-  it("translate_batch_cancel maps job_id", async () => {
-    invokeMock.mockResolvedValue({});
-    await api.translateBatchCancel(4);
-    expect(invokeMock).toHaveBeenCalledWith("translate_batch_cancel", { job_id: 4 });
+  it("ai_list_models forwards force_refresh flag", async () => {
+    invokeMock.mockResolvedValue({ models: [] });
+    await api.aiListModels("gemini", true);
+    expect(invokeMock).toHaveBeenCalledWith("ai_list_models", {
+      provider: "gemini",
+      force_refresh: true,
+    });
   });
 
   it("apikey commands map provider/key", async () => {

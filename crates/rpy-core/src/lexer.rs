@@ -10,12 +10,15 @@ pub static RE_SCREEN_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*screen\s+(\w+)\s*(\(.*\))?\s*:").expect("static regex"));
 pub static RE_LABEL_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*label\s+(\w+)\s*:").expect("static regex"));
-pub static RE_PYTHON_START: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*(python|init\s+python)\s*:").expect("static regex"));
+pub static RE_PYTHON_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:init(?:\s+[+-]?\d+)?\s+)?python(?:\s+(?:early|hide|in\s+\w+))*\s*:")
+        .expect("static regex")
+});
 pub static RE_TRANSLATE_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*translate\s+(\w+)\s+(\w+)\s*:").expect("static regex"));
-pub static RE_MENU_START: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*menu\s*:").expect("static regex"));
+pub static RE_MENU_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*menu(?:\s+\w+)?(?:\s*\([^)]*\))?\s*:").expect("static regex")
+});
 pub static RE_IMAGE_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)^\s*image\s+([\w."'=+\-*/\s]+)\s*:"#).expect("static regex")
 });
@@ -42,15 +45,21 @@ pub static RE_DEFINE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
 
 pub static RE_DIALOGUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^(\s*)([a-zA-Z0-9_]+)((?:\s+[a-zA-Z0-9_]+)*)?(?:\s+([a-z]+))?\s+"((?:\\.|[^"\\])*)"(.*)$"#,
+        r#"^(\s*)([a-zA-Z0-9_]+)((?:\s+(?:@|-?[a-zA-Z0-9_]+))*)?(?:\s+([a-z]+))?\s+"((?:\\.|[^"\\])*)"(.*)$"#,
     )
     .expect("static regex")
 });
 pub static RE_DIALOGUE_COMMENT_CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^([a-zA-Z0-9_]+)((?:\s+[a-zA-Z0-9_]+)*)?(?:\s+([a-z]+))?\s+"((?:\\.|[^"\\])*)"(.*)$"#,
+        r#"^([a-zA-Z0-9_]+)((?:\s+(?:@|-?[a-zA-Z0-9_]+))*)?(?:\s+([a-z]+))?\s+"((?:\\.|[^"\\])*)"(.*)$"#,
     )
     .expect("static regex")
+});
+pub static RE_QUOTED_DIALOGUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(\s*)"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"(.*)$"#).expect("static regex")
+});
+pub static RE_QUOTED_DIALOGUE_COMMENT_CONTENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"(.*)$"#).expect("static regex")
 });
 pub static RE_NARRATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^(\s*)"((?:\\.|[^"\\])*)"(.*)$"#).expect("static regex"));
@@ -123,6 +132,8 @@ pub static RENPY_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "screen",
         "menu",
         "if",
+        "elif",
+        "else",
         "while",
         "for",
         "pass",

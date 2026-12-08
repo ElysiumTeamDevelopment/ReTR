@@ -4,7 +4,6 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AboutOk,
   ApiKeyStatusOk,
-  BatchOk,
   ClearMarkersOk,
   CloseOk,
   DeleteLinesOk,
@@ -33,7 +32,6 @@ import type {
   Settings,
   SettingsOk,
   SnapshotOk,
-  TranslateTextOk,
   TreeEntry,
   UndoOk,
 } from "./types";
@@ -165,7 +163,9 @@ export const api = {
   projectTree: (path: string) => call<TreeEntry[]>("project_tree", { path }),
 
   aiProviders: () => call<ProvidersOk>("ai_providers"),
-  aiListModels: (provider: ProviderId) => call<ModelsOk>("ai_list_models", { provider }),
+  aiLanguages: () => call<LanguagesOk>("ai_languages"),
+  aiListModels: (provider: ProviderId, forceRefresh = false) =>
+    call<ModelsOk>("ai_list_models", { provider, force_refresh: forceRefresh }),
   aiRefine: (
     docId: number,
     itemId: number,
@@ -182,14 +182,6 @@ export const api = {
       model,
       reasoning,
     }),
-
-  translateLanguages: () => call<LanguagesOk>("translate_languages"),
-  translateText: (text: string, source: string, target: string) =>
-    call<TranslateTextOk>("translate_text", { text, source, target }),
-  translateBatch: (docId: number, itemIds: number[], source: string, target: string) =>
-    call<BatchOk>("translate_batch", { doc_id: docId, item_ids: itemIds, source, target }),
-  translateBatchCancel: (jobId: number) =>
-    call<Record<string, never>>("translate_batch_cancel", { job_id: jobId }),
 
   apiKeySet: (provider: ProviderId, key: string) =>
     call<Record<string, never>>("apikey_set", { provider, key }),

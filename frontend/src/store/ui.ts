@@ -51,7 +51,6 @@ interface UiState {
   search: SearchState;
   focusRequest: { item_id: number; seq: number } | null;
   aiEditItemId: number | null;
-  translateItemId: number | null;
   apiKeyOpen: boolean;
   aboutOpen: boolean;
 
@@ -68,7 +67,6 @@ interface UiState {
   setSearch: (patch: Partial<SearchState>) => void;
   requestFocus: (itemId: number) => void;
   setAiEditItem: (itemId: number | null) => void;
-  setTranslateItem: (itemId: number | null) => void;
   setApiKeyOpen: (open: boolean) => void;
   setAboutOpen: (open: boolean) => void;
 }
@@ -94,7 +92,6 @@ export const useUiStore = create<UiState>()((set, get) => ({
   },
   focusRequest: null,
   aiEditItemId: null,
-  translateItemId: null,
   apiKeyOpen: false,
   aboutOpen: false,
 
@@ -130,7 +127,6 @@ export const useUiStore = create<UiState>()((set, get) => ({
     set({ focusRequest: { item_id: itemId, seq: focusSeq } });
   },
   setAiEditItem: (itemId) => set({ aiEditItemId: itemId }),
-  setTranslateItem: (itemId) => set({ translateItemId: itemId }),
   setApiKeyOpen: (open) => set({ apiKeyOpen: open }),
   setAboutOpen: (open) => set({ aboutOpen: open }),
 }));

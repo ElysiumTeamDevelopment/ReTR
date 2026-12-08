@@ -124,22 +124,12 @@ pub async fn prepare_project(
     };
 
     let rpa_files = collect_files(root, "rpa", &[]);
-    let rpyc_files = collect_files(root, "rpyc", &["__pycache__"]);
-    let rpyc_skipped_existing: Vec<&PathBuf> = rpyc_files
-        .iter()
-        .filter(|p| !cfg.force && p.with_extension("rpy").exists())
-        .collect();
-    let rpyc_to_do: Vec<PathBuf> = rpyc_files
-        .iter()
-        .filter(|p| cfg.force || !p.with_extension("rpy").exists())
-        .cloned()
-        .collect();
-    report.rpyc_skipped += rpyc_skipped_existing.len();
-
-    let total = rpa_files.len() + rpyc_to_do.len();
     let mut done = 0usize;
 
-    // --- RPA: последовательно (архивов мало, они большие; как в legacy). ---
+    // --- Этап 1: RPA (последовательно — архивов мало, они большие). ---
+    // ВАЖНО: .rpyc собираем строго ПОСЛЕ распаковки .rpa, чтобы распакованные
+    // из архивов .rpyc декомпилировались в этот же запуск (а не со второго раза).
+    let rpa_total = rpa_files.len();
     for rpa in &rpa_files {
         if cancel.is_cancelled() {
             break;
@@ -170,10 +160,28 @@ pub async fn prepare_project(
             }
         }
         done += 1;
-        on_progress(done, total, Some(label));
+        on_progress(done, rpa_total, Some(label));
     }
 
-    // --- RPYC: параллельно min(cpus, 4) (ARCH §6.5). ---
+    if cancel.is_cancelled() {
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        return report;
+    }
+
+    // --- Этап 2: сбор и пакетная декомпиляция .rpyc (уже с учётом распакованных из RPA). ---
+    let rpyc_files = collect_files(root, "rpyc", &["__pycache__"]);
+    let rpyc_skipped_existing: Vec<&PathBuf> = rpyc_files
+        .iter()
+        .filter(|p| !cfg.force && p.with_extension("rpy").exists())
+        .collect();
+    let rpyc_to_do: Vec<PathBuf> = rpyc_files
+        .iter()
+        .filter(|p| cfg.force || !p.with_extension("rpy").exists())
+        .cloned()
+        .collect();
+    report.rpyc_skipped += rpyc_skipped_existing.len();
+
+    let total = rpa_total + rpyc_to_do.len();
     if !rpyc_to_do.is_empty() {
         let Some(bin) = cfg.unrpyc_bin.clone() else {
             report.rpyc_errors += rpyc_to_do.len();
@@ -185,26 +193,45 @@ pub async fn prepare_project(
             return report;
         };
 
-        let semaphore = Arc::new(Semaphore::new(cfg.parallelism));
-        let mut set: JoinSet<(PathBuf, Result<sidecar::SidecarLine, AppError>)> = JoinSet::new();
-        for path in rpyc_to_do {
+        // Разбиваем файлы на батчи (до 16 файлов на процесс), чтобы не распаковывать
+        // PyInstaller --onefile на каждый .rpyc отдельно.
+        let parallelism = cfg.parallelism.max(1);
+        let chunk_size = rpyc_to_do.len().div_ceil(parallelism).clamp(1, 16);
+        let chunks: Vec<Vec<PathBuf>> = rpyc_to_do.chunks(chunk_size).map(|c| c.to_vec()).collect();
+        let done_counter = Arc::new(std::sync::atomic::AtomicUsize::new(done));
+        let semaphore = Arc::new(Semaphore::new(parallelism));
+        type FileOutcome = (PathBuf, Result<sidecar::SidecarLine, AppError>);
+        type BatchOutcome = Result<Vec<FileOutcome>, (Vec<PathBuf>, AppError)>;
+
+        let mut set: JoinSet<BatchOutcome> = JoinSet::new();
+
+        for chunk in chunks {
             let sem = semaphore.clone();
             let token = cancel.clone();
             let bin = bin.clone();
             let timeout = cfg.file_timeout;
+            let progress = on_progress.clone();
+            let counter = done_counter.clone();
             set.spawn(async move {
                 let permit = sem.acquire_owned().await;
                 let _permit = match permit {
                     Ok(p) => p,
                     Err(_) => {
-                        return (path, Err(AppError::Internal("seaphore closed".to_string())))
+                        return Err((chunk, AppError::Internal("semaphore closed".to_string())));
                     }
                 };
                 if token.is_cancelled() {
-                    return (path, Err(AppError::Cancelled("cancelled".to_string())));
+                    return Err((chunk, AppError::Cancelled("cancelled".to_string())));
                 }
-                let res = sidecar::decompile_file(&bin, &path, timeout).await;
-                (path, res)
+                match sidecar::decompile_batch(&bin, &chunk, timeout, |path, _| {
+                    let cur = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    progress(cur, total, Some(file_label(path)));
+                })
+                .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(e) => Err((chunk, e)),
+                }
             });
         }
 
@@ -216,28 +243,36 @@ pub async fn prepare_project(
                     break;
                 }
                 match joined {
-                    Ok((_, Ok(line))) if line.is_ok() => {
-                        report.rpyc_processed += 1;
+                    Ok(Ok(batch_results)) => {
+                        for (path, res) in batch_results {
+                            match res {
+                                Ok(line) if line.is_ok() => report.rpyc_processed += 1,
+                                Ok(line) if line.is_skipped() => report.rpyc_skipped += 1,
+                                Ok(line) => {
+                                    report.rpyc_errors += 1;
+                                    let err = line.error.unwrap_or_else(|| line.status.clone());
+                                    push_detail(
+                                        &mut report.rpyc_error_details,
+                                        format!("{}: {err}", file_label(&path)),
+                                    );
+                                }
+                                Err(AppError::Cancelled(_)) => {}
+                                Err(e) => {
+                                    report.rpyc_errors += 1;
+                                    push_detail(
+                                        &mut report.rpyc_error_details,
+                                        format!("{}: {e}", file_label(&path)),
+                                    );
+                                }
+                            }
+                        }
                     }
-                    Ok((_, Ok(line))) if line.is_skipped() => {
-                        report.rpyc_skipped += 1;
-                    }
-                    Ok((path, Ok(line))) => {
-                        report.rpyc_errors += 1;
-                        let err = line.error.unwrap_or_else(|| line.status.clone());
+                    Ok(Err((_, AppError::Cancelled(_)))) => {}
+                    Ok(Err((chunk, e))) => {
+                        report.rpyc_errors += chunk.len();
                         push_detail(
                             &mut report.rpyc_error_details,
-                            format!("{}: {err}", file_label(&path)),
-                        );
-                    }
-                    Ok((_, Err(AppError::Cancelled(_)))) => {
-                        // отмена — не ошибка
-                    }
-                    Ok((path, Err(e))) => {
-                        report.rpyc_errors += 1;
-                        push_detail(
-                            &mut report.rpyc_error_details,
-                            format!("{}: {e}", file_label(&path)),
+                            format!("sidecar batch: {e}"),
                         );
                     }
                     Err(e) => {
@@ -245,8 +280,6 @@ pub async fn prepare_project(
                         push_detail(&mut report.rpyc_error_details, format!("join error: {e}"));
                     }
                 }
-                done += 1;
-                on_progress(done, total, None);
             }
         };
         if tokio::time::timeout(cfg.total_timeout, collect)
@@ -262,7 +295,7 @@ pub async fn prepare_project(
             push_detail(
                 &mut report.rpyc_error_details,
                 format!(
-                    "таймаут подготовки проекта ({} мин): осталось файлов — {remaining}",
+                    "таймаут подготовки проекта ({} мин): осталось батчей — {remaining}",
                     cfg.total_timeout.as_secs() / 60
                 ),
             );
@@ -271,6 +304,223 @@ pub async fn prepare_project(
 
     report.duration_ms = started.elapsed().as_millis() as u64;
     report
+}
+
+/// Отчёт нового `tl`-конвейера ReTR (RETR_ARCH §3.1):
+/// изолированная распаковка `.rpa` в `.retr/cache/unpacked/` → `retr-unrpyc --generate-tl` → SQLite `.retr/project.db`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TlPrepReport {
+    pub rpa_processed: usize,
+    pub rpa_skipped: usize,
+    pub rpa_errors: usize,
+    pub rpyc_processed: usize,
+    pub rpyc_skipped: usize,
+    pub rpyc_errors: usize,
+    pub dialogues_added: usize,
+    pub strings_added: usize,
+    pub import_report: retr_project::ImportReport,
+    pub overview: retr_project::ProjectOverview,
+    pub errors: Vec<String>,
+    pub duration_ms: u64,
+}
+
+fn rel_posix_under(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Полный цикл импорта игры без замусоривания `game/` (RETR_ARCH §3.1):
+/// 1. Извлекает скрипты (`.rpyc`/`.rpy`) из `.rpa` в `<game_root>/.retr/cache/unpacked/` (маркеры в `.retr/cache/markers/`).
+/// 2. Собирает overlay-манифест `.rpyc` (`game/` поверх `.retr/cache/unpacked/`, пропуская `tl/`).
+/// 3. Прогоняет `.rpyc` через `retr-unrpyc --generate-tl <lang> --out <game>/tl/<lang> --context-out .retr/cache/context.json`
+///    с merge-семантикой (существующие переводы не затираются).
+/// 4. Импортирует `game/tl/<lang>/*.rpy` + `context.json` в `<game_root>/.retr/project.db` и прогоняет `retr-qa`.
+pub async fn prepare_tl_project(
+    game_root: &Path,
+    target_lang: &str,
+    cfg: &PrepareConfig,
+    cancel: CancellationToken,
+    on_progress: ProgressSink,
+) -> Result<TlPrepReport, AppError> {
+    let started = Instant::now();
+    let mut report = TlPrepReport::default();
+
+    let game_dir = if game_root.join("game").is_dir() {
+        game_root.join("game")
+    } else {
+        game_root.to_path_buf()
+    };
+    let retr_dir = game_root.join(".retr");
+    let unpacked_dir = retr_dir.join("cache").join("unpacked");
+    let markers_dir = retr_dir.join("cache").join("markers");
+    let context_path = retr_dir.join("cache").join("context.json");
+    let manifest_path = retr_dir.join("cache").join("rpyc_manifest.json");
+    let tl_dir = game_dir.join("tl").join(target_lang);
+    let db_path = retr_dir.join("project.db");
+
+    std::fs::create_dir_all(&unpacked_dir).map_err(|e| AppError::Internal(e.to_string()))?;
+    std::fs::create_dir_all(&markers_dir).map_err(|e| AppError::Internal(e.to_string()))?;
+    std::fs::create_dir_all(&tl_dir).map_err(|e| AppError::Internal(e.to_string()))?;
+
+    // --- Шаг 1: изолированная распаковка скриптов из .rpa в .retr/cache/unpacked/ ---
+    const SCRIPT_EXTS: &[&str] = &["rpyc", "rpy", "rpymc", "rpym"];
+    let rpa_files = collect_files(&game_dir, "rpa", &[]);
+    let rpa_total = rpa_files.len();
+    for (idx, rpa) in rpa_files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled("cancelled".to_string()));
+        }
+        let label = file_label(rpa);
+        let rel_key = rel_posix_under(&game_dir, rpa).replace('/', "__");
+        let marker_file = markers_dir.join(format!("{rel_key}.extracted"));
+        let dest = unpacked_dir.clone();
+        let rpa_path = rpa.clone();
+        let force = cfg.force;
+        let res = tokio::task::spawn_blocking(move || {
+            rpy_rpa::extract_archive_to(&rpa_path, &dest, &marker_file, Some(SCRIPT_EXTS), force)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))?;
+
+        match res {
+            Ok(rep) if rep.already_extracted => report.rpa_skipped += 1,
+            Ok(rep) if rep.is_ok() => report.rpa_processed += 1,
+            Ok(rep) => {
+                report.rpa_errors += 1;
+                push_detail(
+                    &mut report.errors,
+                    format!("{label}: {}", rep.errors.join("; ")),
+                );
+            }
+            Err(e) => {
+                report.rpa_errors += 1;
+                push_detail(&mut report.errors, format!("{label}: {e}"));
+            }
+        }
+        on_progress(idx + 1, rpa_total.max(1), Some(label));
+    }
+
+    // --- Шаг 2: сбор overlay-карты .rpyc (game/ перекрывает .retr/cache/unpacked/) ---
+    let mut rpyc_map: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for p in collect_files(&unpacked_dir, "rpyc", &["__pycache__", "tl"]) {
+        let rel = rel_posix_under(&unpacked_dir, &p);
+        rpyc_map.insert(rel, p);
+    }
+    for p in collect_files(&game_dir, "rpyc", &["__pycache__", "tl"]) {
+        let rel = rel_posix_under(&game_dir, &p);
+        rpyc_map.insert(rel, p);
+    }
+
+    // --- Шаг 3: генерация/мердж tl/<lang>/*.rpy и context.json через retr-unrpyc ---
+    if !rpyc_map.is_empty() {
+        let Some(bin) = cfg.unrpyc_bin.as_ref() else {
+            report.rpyc_errors += rpyc_map.len();
+            push_detail(
+                &mut report.errors,
+                "retr-unrpyc sidecar недоступен: генерация tl из .rpyc пропущена".to_string(),
+            );
+            // Всё равно импортируем уже существующие tl-файлы, если они есть.
+            let mut db = retr_project::ProjectDb::open(&db_path)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            db.set_meta("game_root", &game_root.to_string_lossy())
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            db.set_meta("target_lang", target_lang)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            report.import_report = db
+                .import_tl_dir(&tl_dir, None)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            report.overview = db
+                .overview()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            report.duration_ms = started.elapsed().as_millis() as u64;
+            return Ok(report);
+        };
+
+        let manifest_items: Vec<sidecar::TlManifestItem> = rpyc_map
+            .iter()
+            .map(|(rel, p)| sidecar::TlManifestItem {
+                rel: rel.clone(),
+                path: p.to_string_lossy().into_owned(),
+            })
+            .collect();
+        let manifest_json = serde_json::to_string_pretty(&manifest_items)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        std::fs::write(&manifest_path, manifest_json)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let total_rpyc = manifest_items.len();
+        let mut seen_rpyc = 0usize;
+        let progress_cb = on_progress.clone();
+        let lines = sidecar::generate_tl_manifest(
+            bin,
+            target_lang,
+            Some(&tl_dir),
+            Some(&context_path),
+            &manifest_path,
+            cfg.total_timeout,
+            |line| {
+                seen_rpyc += 1;
+                progress_cb(
+                    seen_rpyc,
+                    total_rpyc,
+                    Some(file_label(Path::new(&line.file))),
+                );
+            },
+        )
+        .await?;
+
+        for line in lines {
+            if line.is_ok() {
+                report.rpyc_processed += 1;
+                report.dialogues_added += line.dialogues_added;
+                report.strings_added += line.strings_added;
+            } else if line.is_skipped() {
+                report.rpyc_skipped += 1;
+            } else {
+                report.rpyc_errors += 1;
+                let msg = line.error.unwrap_or_else(|| line.status.clone());
+                push_detail(
+                    &mut report.errors,
+                    format!("{}: {msg}", file_label(Path::new(&line.file))),
+                );
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled("cancelled".to_string()));
+    }
+
+    // --- Шаг 4: импорт tl + context.json в SQLite (.retr/project.db) ---
+    let db_path_c = db_path.clone();
+    let tl_dir_c = tl_dir.clone();
+    let ctx_opt = if context_path.is_file() {
+        Some(context_path.clone())
+    } else {
+        None
+    };
+    let game_root_str = game_root.to_string_lossy().into_owned();
+    let lang_str = target_lang.to_string();
+
+    let (import_report, overview) = tokio::task::spawn_blocking(move || {
+        let mut db = retr_project::ProjectDb::open(&db_path_c)?;
+        db.set_meta("game_root", &game_root_str)?;
+        db.set_meta("target_lang", &lang_str)?;
+        let imp = db.import_tl_dir(&tl_dir_c, ctx_opt.as_deref())?;
+        let ov = db.overview()?;
+        Ok::<_, retr_project::ProjectError>((imp, ov))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))?
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    report.import_report = import_report;
+    report.overview = overview;
+    report.duration_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -439,6 +689,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpa_containing_rpyc_is_collected_and_decompiled_in_same_run() {
+        let dir = temp_dir("rpa-then-rpyc");
+        let files = vec![rpy_rpa::testutil::SynthFile {
+            path: "from_archive.rpyc",
+            content: SAMPLE_RPYC,
+            prefix_len: 0,
+            split_at: 0,
+        }];
+        let archive_bytes = rpy_rpa::testutil::build_archive(&files, rpy_rpa::RpaVersion::Rpa2, 0);
+        let game = dir.join("game");
+        write_file(&game.join("scripts.rpa"), &archive_bytes);
+
+        let sidecar_bin = crate::sidecar::resolve_unrpyc_bin();
+        let cfg = PrepareConfig {
+            force: false,
+            unrpyc_bin: sidecar_bin.clone(),
+            parallelism: 2,
+            file_timeout: Duration::from_secs(60),
+            total_timeout: Duration::from_secs(120),
+        };
+        let report = prepare_project(&dir, &cfg, CancellationToken::new(), noop_progress()).await;
+
+        assert_eq!(report.rpa_processed, 1);
+        assert!(game.join("from_archive.rpyc").exists());
+        if sidecar_bin.is_some() {
+            assert_eq!(
+                report.rpyc_processed, 1,
+                "unpacked .rpyc must be decompiled in the same run; errors: {:?}",
+                report.rpyc_error_details
+            );
+            assert!(game.join("from_archive.rpy").exists());
+        } else {
+            // Без sidecar .rpyc всё равно должен быть найден в этот же запуск и попасть в ошибки.
+            assert_eq!(report.rpyc_errors, 1);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn broken_rpa_reported_as_error() {
         let dir = temp_dir("broken-rpa");
         let game = dir.join("game");
@@ -453,6 +742,112 @@ mod tests {
         let report = prepare_project(&dir, &cfg, CancellationToken::new(), noop_progress()).await;
         assert_eq!(report.rpa_errors, 1);
         assert!(!report.rpa_error_details.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn prepare_tl_project_extracts_rpa_to_retr_cache_and_populates_sqlite() {
+        let Some(bin) = crate::sidecar::resolve_unrpyc_bin() else {
+            eprintln!("sidecar не собран — тест пропущен");
+            return;
+        };
+        let dir = temp_dir("tl-e2e");
+        let game = dir.join("game");
+        let fake_png = b"not-a-script-asset";
+        let files = vec![
+            rpy_rpa::testutil::SynthFile {
+                path: "sample.rpyc",
+                content: SAMPLE_RPYC,
+                prefix_len: 0,
+                split_at: 0,
+            },
+            rpy_rpa::testutil::SynthFile {
+                path: "images/bg.png",
+                content: fake_png,
+                prefix_len: 0,
+                split_at: 0,
+            },
+        ];
+        let archive_bytes = rpy_rpa::testutil::build_archive(&files, rpy_rpa::RpaVersion::Rpa2, 0);
+        write_file(&game.join("scripts.rpa"), &archive_bytes);
+
+        let cfg = PrepareConfig {
+            force: false,
+            unrpyc_bin: Some(bin),
+            parallelism: 1,
+            file_timeout: Duration::from_secs(60),
+            total_timeout: Duration::from_secs(120),
+        };
+        let rep = prepare_tl_project(
+            &dir,
+            "russian",
+            &cfg,
+            CancellationToken::new(),
+            noop_progress(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.rpa_processed, 1);
+        assert_eq!(rep.rpyc_processed, 1, "errors: {:?}", rep.errors);
+        assert!(rep.dialogues_added >= 1);
+        assert!(rep.overview.total_entries >= 1);
+
+        // Папка game/ НЕ замусорена распакованным .rpyc, картинками и маркером!
+        assert!(!game.join("sample.rpyc").exists());
+        assert!(!game.join("images/bg.png").exists());
+        assert!(!rpy_rpa::is_extracted(&game.join("scripts.rpa")));
+        assert!(dir.join(".retr/cache/unpacked/sample.rpyc").exists());
+        assert!(!dir.join(".retr/cache/unpacked/images/bg.png").exists());
+
+        // Валидный game/tl/russian/sample.rpy и .retr/project.db созданы.
+        let tl_file = game.join("tl/russian/sample.rpy");
+        assert!(tl_file.exists());
+        let tl_before = std::fs::read_to_string(&tl_file).unwrap();
+        assert!(tl_before.contains("translate russian "));
+        assert!(tl_before.contains("Hello, world!"));
+
+        // Полный цикл stage → merge → export → rollback поверх реальной БД.
+        let mut db = retr_project::ProjectDb::open(&dir.join(".retr/project.db")).unwrap();
+        let entries = db
+            .query_entries(&retr_project::EntryFilter::default())
+            .unwrap();
+        assert!(!entries.is_empty());
+        let eid = entries[0].id;
+        let run = db
+            .start_agent_run("builtin_api", Some("test"), None)
+            .unwrap();
+        let st = db
+            .stage_edits(
+                Some(run),
+                &[retr_project::StageEditInput {
+                    entry_id: eid,
+                    proposed_text: "Привет, мир!".to_string(),
+                    expected_rev: Some(entries[0].rev),
+                    reason: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(st.error_count, 0);
+        let merge = db
+            .accept_scope(&retr_project::MergeScope::All, true)
+            .unwrap();
+        assert_eq!(merge.accepted_count, 1);
+        let exp = db
+            .export_dirty_files(&game.join("tl/russian"), false)
+            .unwrap();
+        assert_eq!(exp.files_exported, 1);
+        assert!(std::fs::read_to_string(&tl_file)
+            .unwrap()
+            .contains("Привет, мир!"));
+
+        // Откат чекпоинта и обратный экспорт дают 100% точный roundtrip.
+        db.rollback_checkpoint(merge.checkpoint_id.unwrap())
+            .unwrap();
+        db.export_dirty_files(&game.join("tl/russian"), false)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&tl_file).unwrap(), tl_before);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -3,7 +3,13 @@ import { useTranslation } from "react-i18next";
 import type { ProviderId, ReasoningMode, Settings } from "../../api/types";
 import { Modal } from "../common/Modal";
 import { applyUiLanguage, UI_LANGUAGES } from "../../i18n";
-import { providerLabel, PROVIDERS, reasoningLabel, REASONING_MODES } from "../../store/ai";
+import {
+  providerLabel,
+  PROVIDERS,
+  reasoningLabel,
+  REASONING_MODES,
+  useAiStore,
+} from "../../store/ai";
 import { useSettingsStore } from "../../store/settings";
 import { useUiStore } from "../../store/ui";
 import { applyTheme, THEMES } from "../../theme";
@@ -62,6 +68,7 @@ export function SettingsDialog() {
     if (ok) {
       applyUiLanguage(draft.ui_language);
       applyTheme(draft.theme);
+      void useAiStore.getState().init();
       setOpen(false);
     }
   }

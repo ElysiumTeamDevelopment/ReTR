@@ -4,7 +4,6 @@ pub mod doc;
 pub mod project;
 pub mod session;
 pub mod settings;
-pub mod translate;
 
 use serde::Serialize;
 

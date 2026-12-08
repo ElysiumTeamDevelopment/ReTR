@@ -137,10 +137,9 @@ impl OpenAiCompatProvider {
     }
 }
 
-/// Reasoning-поля под основные OpenAI-совместимые серверы разом (best effort):
-/// `reasoning_effort` (OpenAI/vLLM/LM Studio), `reasoning` (OpenRouter),
-/// `thinking` (DeepSeek), `enable_thinking` (Qwen3). Непонятные серверу поля
-/// обычно игнорируются; Auto не шлёт ничего.
+/// Передаёт только стандартное OpenAI-поле `reasoning_effort`, чтобы строгие
+/// OpenAI-совместимые серверы не возвращали HTTP 400 на неизвестные вендорные поля.
+/// `Auto` не шлёт ничего.
 fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
@@ -153,21 +152,16 @@ fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_
     match reasoning {
         Reasoning::Auto => {}
         Reasoning::Off => {
-            body["reasoning"] = serde_json::json!({ "enabled": false });
-            body["thinking"] = serde_json::json!({ "type": "disabled" });
-            body["enable_thinking"] = serde_json::json!(false);
+            body["reasoning_effort"] = serde_json::json!("none");
         }
-        level => {
-            let effort = match level {
-                Reasoning::Low => "low",
-                Reasoning::Medium => "medium",
-                Reasoning::High => "high",
-                _ => unreachable!("handled above"),
-            };
-            body["reasoning_effort"] = serde_json::json!(effort);
-            body["reasoning"] = serde_json::json!({ "effort": effort });
-            body["thinking"] = serde_json::json!({ "type": "enabled" });
-            body["enable_thinking"] = serde_json::json!(true);
+        Reasoning::Low => {
+            body["reasoning_effort"] = serde_json::json!("low");
+        }
+        Reasoning::Medium => {
+            body["reasoning_effort"] = serde_json::json!("medium");
+        }
+        Reasoning::High => {
+            body["reasoning_effort"] = serde_json::json!("high");
         }
     }
     body
@@ -261,16 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn chat_body_off_disables_vendor_fields() {
+    fn chat_body_off_uses_standard_reasoning_effort_only() {
         let body = chat_body("m", &sample_prompt(), Reasoning::Off);
-        assert_eq!(body["reasoning"]["enabled"], false);
-        assert_eq!(body["thinking"]["type"], "disabled");
-        assert_eq!(body["enable_thinking"], false);
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
     }
 
     #[test]
-    fn chat_body_levels_set_vendor_fields() {
+    fn chat_body_levels_set_standard_reasoning_effort_only() {
         for (level, effort) in [
             (Reasoning::Low, "low"),
             (Reasoning::Medium, "medium"),
@@ -278,9 +272,9 @@ mod tests {
         ] {
             let body = chat_body("m", &sample_prompt(), level);
             assert_eq!(body["reasoning_effort"], effort);
-            assert_eq!(body["reasoning"]["effort"], effort);
-            assert_eq!(body["thinking"]["type"], "enabled");
-            assert_eq!(body["enable_thinking"], true);
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("enable_thinking").is_none());
         }
     }
 
