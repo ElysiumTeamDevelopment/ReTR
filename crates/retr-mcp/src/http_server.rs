@@ -276,7 +276,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 401);
 
-        // С правильным токеном -> 14 инструментов
+        // С правильным токеном -> 15 инструментов
         let ok = client
             .post(&handle.url)
             .bearer_auth(&handle.bearer_token)
@@ -286,7 +286,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok.status().as_u16(), 200);
         let body: Value = ok.json().await.unwrap();
-        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 15);
 
         // Вызов tools/call project_overview
         let call = client

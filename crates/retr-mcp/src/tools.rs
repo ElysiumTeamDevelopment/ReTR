@@ -1,9 +1,9 @@
-//! JSON Schema определения 14 предметных MCP-инструментов ReTR (RETR_ARCH §6.1).
+//! JSON Schema определения 15 предметных MCP-инструментов ReTR (RETR_ARCH §6.1).
 
 use rpy_ai::ToolDefinition;
 use serde_json::json;
 
-/// Полный набор из 14 инструментов ReTR MCP Server.
+/// Полный набор из 15 инструментов ReTR MCP Server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -197,12 +197,17 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "spawn_subagent".into(),
-            description: "Запускает изолированного субагента в дочерней сессии с полным доступом к MCP-инструментам перевода/Библии/QA и возвращает его отчёт. Удобно для делегирования отдельной сцены, QA-вычитки или поиска терминов на быструю или сильную модель.".into(),
+            description: "Запускает изолированного субагента в дочерней сессии с полным доступом к MCP-инструментам перевода/Библии/QA. По умолчанию (background: true) стартует в фоне без блокировки — можно запускать сколько угодно субагентов параллельно.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Короткий заголовок задачи субагента (напр. «Перевод сцены day1»)" },
                     "task": { "type": "string", "description": "Чёткое задание для субагента (file_id, scene_label, требования и ожидаемый отчёт)" },
+                    "background": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Если true (по умолчанию), запускает субагента в фоне без блокировки чата. Если false — дождаться завершения и вернуть результат сразу."
+                    },
                     "profile": {
                         "type": "string",
                         "enum": ["same", "fast", "strong"],
@@ -212,6 +217,16 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "model": { "type": "string", "description": "ID модели (если разрешено пользователем в Настройках)" }
                 },
                 "required": ["title", "task"]
+            }),
+        },
+        ToolDefinition {
+            name: "subagent_status".into(),
+            description: "Проверяет статус и итоговый ответ фонового субагента (или возвращает список всех субагентов проекта, если session_id не передан).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer", "description": "ID дочерней сессии субагента (опционально — без него вернёт список всех субагентов)" }
+                }
             }),
         },
     ]

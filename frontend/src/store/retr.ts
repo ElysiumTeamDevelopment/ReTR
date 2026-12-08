@@ -2050,7 +2050,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         void get().refreshProjectState();
         void get().reloadEntries();
         break;
-      case "done":
+      case "done": {
+        const finishedSess = get().sessions.find((sess) => sess.id === ev.session_id);
         set((s) => {
           const next = { ...s.streamingBySession };
           delete next[ev.session_id];
@@ -2059,12 +2060,22 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
             lastErrorBySession: { ...s.lastErrorBySession, [ev.session_id]: null },
           };
         });
+        if (
+          finishedSess &&
+          finishedSess.kind === "subagent" &&
+          get().activeSessionId !== ev.session_id
+        ) {
+          useUiStore
+            .getState()
+            .pushToast("info", `Субагент «${finishedSess.title}» завершил работу`);
+        }
         void get().loadSessions();
         void get().refreshProjectState();
         void get().reloadEntries();
         void get().loadBible();
         void get().loadQaRules();
         break;
+      }
       case "error":
         set((s) => {
           const next = { ...s.streamingBySession };

@@ -17,6 +17,7 @@ export function ProjectsSidebar() {
   const selectSession = useRetrStore((s) => s.selectSession);
   const renameSession = useRetrStore((s) => s.renameSession);
   const deleteSession = useRetrStore((s) => s.deleteSession);
+  const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
 
   const [renamingSessionId, setRenamingSessionId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -239,32 +240,59 @@ export function ProjectsSidebar() {
                           </div>
 
                           {/* Nested child subagents / batch chunk workers */}
-                          {children.map((ch) => (
-                            <button
-                              key={ch.id}
-                              type="button"
-                              className="proj-sublink"
-                              style={{
-                                paddingLeft: 14,
-                                fontSize: 10.5,
-                                background:
-                                  activeSessionId === ch.id ? "var(--tertiary-cont)" : undefined,
-                                color: activeSessionId === ch.id ? "var(--tertiary)" : undefined,
-                              }}
-                              onClick={() => void selectSession(ch.id)}
-                            >
-                              <span
+                          {children.map((ch) => {
+                            const chRunning =
+                              ch.status === "running" || Boolean(streamingBySession[ch.id]);
+                            return (
+                              <div
+                                key={ch.id}
+                                role="button"
+                                tabIndex={0}
+                                className="proj-sublink"
                                 style={{
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
+                                  paddingLeft: 14,
+                                  fontSize: 10.5,
+                                  background:
+                                    activeSessionId === ch.id ? "var(--tertiary-cont)" : undefined,
+                                  color: activeSessionId === ch.id ? "var(--tertiary)" : undefined,
+                                }}
+                                onClick={() => void selectSession(ch.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    void selectSession(ch.id);
+                                  }
                                 }}
                               >
-                                ↳ {ch.title}
-                              </span>
-                              {ch.status === "running" && <span className="status-dot busy" />}
-                            </button>
-                          ))}
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  ↳ {ch.title}
+                                </span>
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  {chRunning && <span className="status-dot busy" />}
+                                  {chRunning && (
+                                    <button
+                                      type="button"
+                                      className="ctx-chip-x"
+                                      title="Остановить субагента"
+                                      aria-label={`Остановить субагента ${ch.title}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void cancelAgentTurn(ch.id);
+                                      }}
+                                    >
+                                      ■
+                                    </button>
+                                  )}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       );
                     })}

@@ -813,14 +813,14 @@ fn spawn_chat_turn<R: Runtime>(
         Ok(out)
     });
 
-    // Подключаем триггер `spawn_subagent` (без вложенных субагентов, с маршрутизацией по профилям fast/strong/same).
+    // Подключаем триггер `spawn_subagent`: по умолчанию запускает неограниченное число
+    // фоновых субагентов параллельно (без блокировки родительского чата), либо ждёт при `background: false`.
     let app_sub = app.clone();
     let ep_sub = endpoint.clone();
     let key_sub = api_key.clone();
     let model_sub = model_override.clone();
     let db_sub = db_path.clone();
-    let cancel_sub = cancel.child_token();
-    let tx_sub = tx.clone();
+    let cancel_parent_for_sync = cancel.clone();
     let run_cfg_sub = run_cfg.clone();
     let subagent_trigger = Arc::new(move |req: retr_mcp::SubagentTriggerRequest| {
         let st = app_sub.state::<AppState>();
@@ -848,24 +848,37 @@ fn spawn_chat_turn<R: Runtime>(
 
         let child_session = {
             let db = ProjectDb::open(&db_sub).map_err(|e| e.to_string())?;
-            db.create_chat_session(
-                req.title.trim(),
-                "subagent",
-                Some(session_id),
+            let sess = db
+                .create_chat_session(
+                    req.title.trim(),
+                    "subagent",
+                    Some(session_id),
+                    None,
+                    None,
+                    Some("builtin_api"),
+                    Some(&target_ep.id),
+                    Some(&effective_model),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = db.update_chat_session_telemetry(
+                sess.id,
+                "running",
+                0,
+                0,
                 None,
-                None,
-                Some("builtin_api"),
-                Some(&target_ep.id),
-                Some(&effective_model),
-            )
-            .map_err(|e| e.to_string())?
+                target_ep.context_limit,
+            );
+            sess
         };
 
-        let _ = tx_sub.try_send(AgentEvent::SubagentCreated {
-            parent_session_id: Some(session_id),
-            child_session_id: child_session.id,
-            title: child_session.title.clone(),
-        });
+        let _ = app_sub.emit(
+            "agent://event",
+            &AgentEvent::SubagentCreated {
+                parent_session_id: Some(session_id),
+                child_session_id: child_session.id,
+                title: child_session.title.clone(),
+            },
+        );
 
         let child_mcp = Arc::new(McpService::from_db_path(db_sub.clone()));
         let child_cfg = AgentRunConfig {
@@ -875,31 +888,90 @@ fn spawn_chat_turn<R: Runtime>(
             auto_compact_threshold_pct: run_cfg_sub.auto_compact_threshold_pct,
         };
 
+        // Независимый канал событий и токен отмены для каждого субагента —
+        // фоновый субагент продолжает жить и стримить даже после завершения родительского хода,
+        // и его можно остановить отдельно из сайдбара.
+        let child_cancel = if req.background {
+            CancellationToken::new()
+        } else {
+            cancel_parent_for_sync.child_token()
+        };
+        lock(&st.chat_cancels).insert(child_session.id, child_cancel.clone());
+
+        let (child_tx, mut child_rx) = mpsc::channel::<AgentEvent>(128);
+        let app_child_emit = app_sub.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(ev) = child_rx.recv().await {
+                let _ = app_child_emit.emit("agent://event", &ev);
+            }
+        });
+
+        if req.background {
+            let db_bg = db_sub.clone();
+            let app_bg_done = app_sub.clone();
+            let child_id = child_session.id;
+            let ep_bg = target_ep.clone();
+            let model_bg = effective_model.clone();
+            let task_bg = req.task;
+            tauri::async_runtime::spawn(async move {
+                let _ = BuiltinApiDriver::run_chat_turn_with_config(
+                    &db_bg,
+                    child_mcp,
+                    ep_bg,
+                    target_key,
+                    Some(model_bg),
+                    child_id,
+                    task_bg,
+                    Vec::new(),
+                    None,
+                    child_cfg,
+                    child_tx,
+                    child_cancel,
+                )
+                .await;
+                let st_done = app_bg_done.state::<AppState>();
+                lock(&st_done.chat_cancels).remove(&child_id);
+            });
+
+            return Ok(serde_json::json!({
+                "ok": true,
+                "background": true,
+                "status": "running",
+                "session_id": child_session.id,
+                "title": child_session.title,
+                "endpoint_id": target_ep.id,
+                "model": effective_model,
+                "note": note,
+            }));
+        }
+
         let handle = tokio::runtime::Handle::current();
-        let child_result = handle
-            .block_on(BuiltinApiDriver::run_chat_turn_with_config(
-                &db_sub,
-                child_mcp,
-                target_ep.clone(),
-                target_key,
-                Some(effective_model.clone()),
-                child_session.id,
-                req.task,
-                Vec::new(),
-                None,
-                child_cfg,
-                tx_sub.clone(),
-                cancel_sub.clone(),
-            ))
-            .map_err(|e| e.to_string())?;
+        let child_result = handle.block_on(BuiltinApiDriver::run_chat_turn_with_config(
+            &db_sub,
+            child_mcp,
+            target_ep.clone(),
+            target_key,
+            Some(effective_model.clone()),
+            child_session.id,
+            req.task,
+            Vec::new(),
+            None,
+            child_cfg,
+            child_tx,
+            child_cancel,
+        ));
+        lock(&st.chat_cancels).remove(&child_session.id);
+        let final_text = child_result.map_err(|e| e.to_string())?;
 
         Ok(serde_json::json!({
             "ok": true,
+            "background": false,
+            "status": "completed",
             "session_id": child_session.id,
             "title": child_session.title,
             "endpoint_id": target_ep.id,
             "model": effective_model,
-            "result": child_result,
+            "result": final_text,
             "note": note,
         }))
     });

@@ -339,6 +339,15 @@ export function AgentView() {
                   {activeSession.kind === "batch_worker" ? "Воркер" : "Субагент"}
                 </span>
                 <strong className="agent-top-title">{activeSession.title}</strong>
+                {(activeSession.status === "running" || isStreaming) && (
+                  <button
+                    type="button"
+                    className="m3-btn danger sm"
+                    onClick={() => void cancelAgentTurn(activeSession.id)}
+                  >
+                    Остановить
+                  </button>
+                )}
               </div>
             ) : (
               <>

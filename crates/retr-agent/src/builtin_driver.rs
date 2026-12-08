@@ -535,7 +535,9 @@ impl BuiltinApiDriver {
                     tool_calls: resp.tool_calls.clone(),
                 });
 
-                for tc in resp.tool_calls {
+                // Запускаем все вызовы инструментов этого хода параллельно (сохраняя
+                // детерминированный порядок `ToolResult` для KV-кэша и протоколов).
+                for tc in &resp.tool_calls {
                     if cancel.is_cancelled() {
                         return Err(AgentError::Cancelled);
                     }
@@ -547,47 +549,71 @@ impl BuiltinApiDriver {
                             arguments: tc.arguments.clone(),
                         })
                         .await;
+                }
 
+                let mut join_set = tokio::task::JoinSet::new();
+                for (idx, tc) in resp.tool_calls.into_iter().enumerate() {
                     let mcp_clone = mcp.clone();
                     let sk = session_key.clone();
-                    let name_c = tc.name.clone();
-                    let args_c = tc.arguments.clone();
-                    let tool_res = tokio::task::spawn_blocking(move || {
-                        mcp_clone.call_tool(&sk, Some(run_id), &name_c, args_c)
-                    })
-                    .await
-                    .map_err(|e| AgentError::Other(format!("spawn_blocking: {e}")))?;
+                    let events_tx_c = events_tx.clone();
+                    join_set.spawn(async move {
+                        let name_c = tc.name.clone();
+                        let args_c = tc.arguments.clone();
+                        let tool_res = tokio::task::spawn_blocking(move || {
+                            mcp_clone.call_tool(&sk, Some(run_id), &name_c, args_c)
+                        })
+                        .await
+                        .map_err(|e| format!("spawn_blocking: {e}"))
+                        .and_then(|r| r);
 
-                    let (ok, content_str, summary) = match tool_res {
-                        Ok(val) => {
-                            let s = val.to_string();
-                            let sum = summarize_tool_result(&tc.name, &val);
-                            (true, s, sum)
-                        }
-                        Err(err) => (false, json!({ "error": err }).to_string(), err),
-                    };
+                        let (ok, content_str, summary) = match tool_res {
+                            Ok(val) => {
+                                let s = val.to_string();
+                                let sum = summarize_tool_result(&tc.name, &val);
+                                (true, s, sum)
+                            }
+                            Err(err) => (false, json!({ "error": err }).to_string(), err),
+                        };
 
+                        let _ = events_tx_c
+                            .send(AgentEvent::ToolCallResult {
+                                session_id,
+                                call_id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                ok,
+                                summary: summary.clone(),
+                            })
+                            .await;
+
+                        (idx, tc.id, tc.name, ok, content_str, summary)
+                    });
+                }
+
+                let mut completed = Vec::new();
+                while let Some(joined) = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        join_set.abort_all();
+                        return Err(AgentError::Cancelled);
+                    }
+                    res = join_set.join_next() => res,
+                } {
+                    let item =
+                        joined.map_err(|e| AgentError::Other(format!("tool task join: {e}")))?;
+                    completed.push(item);
+                }
+                completed.sort_by_key(|(idx, ..)| *idx);
+
+                for (_, tc_id, tc_name, ok, content_str, summary) in completed {
                     timeline_blocks.push(json!({
                         "type": "tool",
-                        "id": tc.id,
-                        "name": tc.name,
+                        "id": tc_id,
+                        "name": tc_name,
                         "ok": ok,
                         "summary": summary,
                     }));
-
-                    let _ = events_tx
-                        .send(AgentEvent::ToolCallResult {
-                            session_id,
-                            call_id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            ok,
-                            summary,
-                        })
-                        .await;
-
                     llm_messages.push(LlmMessage::ToolResult {
-                        tool_call_id: tc.id,
-                        name: tc.name,
+                        tool_call_id: tc_id,
+                        name: tc_name,
                         content: content_str,
                     });
                 }
@@ -814,7 +840,20 @@ fn summarize_tool_result(name: &str, val: &Value) -> String {
         }
         "spawn_subagent" => {
             let model = val["model"].as_str().unwrap_or("subagent");
-            format!("субагент ({model})")
+            if val["background"].as_bool() == Some(true) {
+                let sid = val["session_id"].as_i64().unwrap_or(0);
+                format!("фон #{sid} ({model})")
+            } else {
+                format!("субагент ({model})")
+            }
+        }
+        "subagent_status" => {
+            if let Some(st) = val["status"].as_str() {
+                format!("статус: {st}")
+            } else {
+                let n = val["count"].as_u64().unwrap_or(0);
+                format!("субагентов: {n}")
+            }
         }
         "start_batch_translate" => {
             let chunks = val["total_chunks"].as_u64().unwrap_or(0);

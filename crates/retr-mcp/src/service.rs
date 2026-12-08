@@ -37,6 +37,8 @@ pub struct BatchTriggerRequest {
 pub struct SubagentTriggerRequest {
     pub title: String,
     pub task: String,
+    #[serde(default = "default_true")]
+    pub background: bool,
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
@@ -145,6 +147,7 @@ impl McpService {
             "upsert_qa_rule" => self.tool_upsert_qa_rule(run_id, &args),
             "start_batch_translate" => self.tool_start_batch_translate(&args),
             "spawn_subagent" => self.tool_spawn_subagent(&args),
+            "subagent_status" => self.tool_subagent_status(&args),
             other => Err(format!("unknown MCP tool: `{other}`")),
         }
     }
@@ -696,6 +699,57 @@ impl McpService {
             }))
         }
     }
+
+    fn tool_subagent_status(&self, args: &Value) -> Result<Value, String> {
+        let target_id = args.get("session_id").and_then(|v| v.as_i64());
+        self.with_db(|db| {
+            if let Some(sid) = target_id {
+                let sess = db.get_chat_session(sid).map_err(|e| e.to_string())?;
+                let msgs = db.list_chat_messages(sid).map_err(|e| e.to_string())?;
+                let last_reply = msgs
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "assistant")
+                    .map(|m| m.content.clone());
+                return Ok(json!({
+                    "session_id": sess.id,
+                    "title": sess.title,
+                    "kind": sess.kind,
+                    "status": sess.status,
+                    "model": sess.model,
+                    "tokens_in": sess.tokens_in,
+                    "tokens_out": sess.tokens_out,
+                    "last_reply": last_reply,
+                }));
+            }
+
+            let sessions = db.list_chat_sessions().map_err(|e| e.to_string())?;
+            let mut items = Vec::new();
+            for s in sessions.into_iter().filter(|s| s.kind == "subagent") {
+                let last_reply = db.list_chat_messages(s.id).ok().and_then(|msgs| {
+                    msgs.into_iter()
+                        .rev()
+                        .find(|m| m.role == "assistant")
+                        .map(|m| {
+                            let preview: String = m.content.chars().take(240).collect();
+                            preview
+                        })
+                });
+                items.push(json!({
+                    "session_id": s.id,
+                    "parent_session_id": s.parent_session_id,
+                    "title": s.title,
+                    "status": s.status,
+                    "model": s.model,
+                    "last_reply_preview": last_reply,
+                }));
+            }
+            Ok(json!({
+                "count": items.len(),
+                "subagents": items,
+            }))
+        })
+    }
 }
 
 fn match_text(text: &str, q_lower: &str, re: Option<&Regex>) -> bool {
@@ -848,7 +902,7 @@ mod tests {
         }
 
         let tools = crate::tool_definitions();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         let body = rpy_ai::endpoint::build_gemini_chat_body(
             &[rpy_ai::LlmMessage::User {
                 content: "Собери Библию".into(),
@@ -858,7 +912,7 @@ mod tests {
         let decls = body["tools"][0]["functionDeclarations"]
             .as_array()
             .expect("functionDeclarations array");
-        assert_eq!(decls.len(), 14);
+        assert_eq!(decls.len(), 15);
         for decl in decls {
             let name = decl["name"].as_str().unwrap();
             if let Some(params) = decl.get("parameters") {
