@@ -6,6 +6,8 @@ members = [
     "crates/rpy-ai",
     "crates/retr-qa",
     "crates/retr-project",
+    "crates/retr-mcp",
+    "crates/retr-agent",
     "src-tauri",
 ]
 
@@ -22,6 +24,8 @@ rpy-rpa = { path = "crates/rpy-rpa" }
 rpy-ai = { path = "crates/rpy-ai" }
 retr-qa = { path = "crates/retr-qa" }
 retr-project = { path = "crates/retr-project" }
+retr-mcp = { path = "crates/retr-mcp" }
+retr-agent = { path = "crates/retr-agent" }
 
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"

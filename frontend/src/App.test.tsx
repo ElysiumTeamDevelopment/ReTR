@@ -80,6 +80,12 @@ const apiMocks = vi.hoisted(() => ({
   retrListScenes: vi.fn(),
   retrQueryEntries: vi.fn(),
   retrGetBible: vi.fn(),
+  retrEndpointsList: vi.fn(),
+  retrListSessions: vi.fn(),
+  retrCreateSession: vi.fn(),
+  retrListMessages: vi.fn(),
+  retrListQaRules: vi.fn(),
+  retrBatchList: vi.fn(),
   appAbout: vi.fn(),
 }));
 
@@ -100,6 +106,7 @@ vi.mock("./api/events", () => ({
   onExitRequested: vi.fn(async () => () => undefined),
   onJobProgress: vi.fn(async () => () => undefined),
   onJobFinished: vi.fn(async () => () => undefined),
+  onAgentEvent: vi.fn(async () => () => undefined),
 }));
 
 vi.mock("./api/dialogs", () => ({
@@ -135,6 +142,53 @@ beforeEach(() => {
     characters: [],
     glossary: [],
   });
+  apiMocks.retrEndpointsList.mockResolvedValue({
+    endpoints: [],
+    active_endpoint_id: null,
+  });
+  apiMocks.retrListSessions.mockResolvedValue([
+    {
+      id: 1,
+      title: "Основная сессия",
+      kind: "main",
+      parent_session_id: null,
+      batch_job_id: null,
+      batch_chunk_id: null,
+      driver_kind: "builtin_api",
+      profile_id: null,
+      model: "gpt-4o-mini",
+      external_session_id: null,
+      status: "idle",
+      tokens_in: 0,
+      tokens_out: 0,
+      context_used: 0,
+      context_limit: 128000,
+      created_at: 1000,
+      updated_at: 1000,
+    },
+  ]);
+  apiMocks.retrCreateSession.mockResolvedValue({
+    id: 2,
+    title: "Сессия #2",
+    kind: "main",
+    parent_session_id: null,
+    batch_job_id: null,
+    batch_chunk_id: null,
+    driver_kind: "builtin_api",
+    profile_id: null,
+    model: "gpt-4o-mini",
+    external_session_id: null,
+    status: "idle",
+    tokens_in: 0,
+    tokens_out: 0,
+    context_used: 0,
+    context_limit: 128000,
+    created_at: 1001,
+    updated_at: 1001,
+  });
+  apiMocks.retrListMessages.mockResolvedValue([]);
+  apiMocks.retrListQaRules.mockResolvedValue([]);
+  apiMocks.retrBatchList.mockResolvedValue([]);
   apiMocks.appAbout.mockResolvedValue({
     name: "ReTR",
     version: "0.99.0",
@@ -154,6 +208,15 @@ beforeEach(() => {
     entries: [],
     stagedPreview: [],
     activityFeed: [],
+    endpoints: [],
+    activeEndpointId: null,
+    sessions: [],
+    activeSessionId: null,
+    messages: [],
+    streamingBySession: {},
+    qaRules: [],
+    batchJobs: [],
+    inlineEditEntryId: null,
   });
 });
 
@@ -193,5 +256,13 @@ describe("App (Stage 2 Compact M3)", () => {
 
     fireEvent.click(screen.getByTestId("theme-opt-obsidian"));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("obsidian"));
+  });
+
+  it("supports creating a new agent session from ProjectsSidebar", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("new-session-btn")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("new-session-btn"));
+    await waitFor(() => expect(apiMocks.retrCreateSession).toHaveBeenCalledTimes(1));
   });
 });

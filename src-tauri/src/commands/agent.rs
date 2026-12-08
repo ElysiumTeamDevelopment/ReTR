@@ -1,0 +1,760 @@
+//! IPC-команды Этапа 3: API Endpoints, QA-резолвы и правила, мульти-сессии и субагенты,
+//! стриминговый BuiltinApiDriver, авто-сборка Библии, inline `Ctrl+K` и возобновляемый `BatchEngine`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use retr_agent::prompts::build_bible_prompt;
+use retr_agent::{
+    AgentEvent, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment, InlineEditRequest,
+};
+use retr_mcp::McpService;
+use retr_project::{
+    BatchJobSummary, ChatMessageRow, ChatSessionRow, CheckpointRow, EntryRow, ProjectDb,
+    ProjectOverview, QaAction, QaResolutionRow, QaSuppressionRuleInput, QaSuppressionRuleRow,
+    StageEditsReport,
+};
+use rpy_ai::{ApiEndpoint, EndpointClient};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::AppError;
+use crate::keystore::mask_key_tail;
+use crate::{lock, AppState};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiEndpointInfo {
+    #[serde(flatten)]
+    pub endpoint: ApiEndpoint,
+    pub key_present: bool,
+    pub masked_tail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EndpointsListOk {
+    pub endpoints: Vec<ApiEndpointInfo>,
+    pub active_endpoint_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QaRuleMutationResult {
+    pub rule: Option<QaSuppressionRuleRow>,
+    pub checkpoint_id: i64,
+    pub rules: Vec<QaSuppressionRuleRow>,
+    pub overview: ProjectOverview,
+    pub checkpoints: Vec<CheckpointRow>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QaResolveResult {
+    pub resolution: QaResolutionRow,
+    pub entry: EntryRow,
+    pub overview: ProjectOverview,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InlineEditResult {
+    pub report: StageEditsReport,
+    pub overview: ProjectOverview,
+}
+
+fn endpoint_key_name(id: &str) -> String {
+    format!("endpoint:{id}")
+}
+
+fn active_db_path_and_lang(state: &AppState) -> Result<(PathBuf, String), AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".to_string()))?;
+    Ok((proj.db_path.clone(), proj.target_lang.clone()))
+}
+
+fn resolve_endpoint_and_key(
+    state: &AppState,
+    endpoint_id: Option<&str>,
+) -> Result<(ApiEndpoint, Option<String>), AppError> {
+    let settings = lock(&state.settings).get().clone();
+    let target_id = endpoint_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(settings.active_endpoint_id.as_deref());
+
+    let ep = match target_id {
+        Some(id) => settings
+            .api_endpoints
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("API endpoint `{id}` not found")))?,
+        None => settings.api_endpoints.first().cloned().ok_or_else(|| {
+            AppError::Validation(
+                "Нет настроенных API Endpoints. Добавьте эндпоинт в Настройках.".into(),
+            )
+        })?,
+    };
+    let key = state.keys.get(&endpoint_key_name(&ep.id))?;
+    Ok((ep, key))
+}
+
+fn build_endpoints_list(state: &AppState) -> Result<EndpointsListOk, AppError> {
+    let s = lock(&state.settings).get().clone();
+    let mut out = Vec::with_capacity(s.api_endpoints.len());
+    for ep in s.api_endpoints {
+        let key = state.keys.get(&endpoint_key_name(&ep.id)).ok().flatten();
+        let key_present = key.as_ref().is_some_and(|k| !k.trim().is_empty());
+        let masked_tail = key.as_deref().map(mask_key_tail);
+        out.push(ApiEndpointInfo {
+            endpoint: ep,
+            key_present,
+            masked_tail,
+        });
+    }
+    Ok(EndpointsListOk {
+        endpoints: out,
+        active_endpoint_id: s.active_endpoint_id,
+    })
+}
+
+// ── 1. API Endpoints CRUD + Keyring + List Models ────────────────────────────
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoints_list(state: State<'_, AppState>) -> Result<EndpointsListOk, AppError> {
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_upsert(
+    state: State<'_, AppState>,
+    endpoint: ApiEndpoint,
+    api_key: Option<String>,
+) -> Result<EndpointsListOk, AppError> {
+    if endpoint.id.trim().is_empty() || endpoint.name.trim().is_empty() {
+        return Err(AppError::Validation(
+            "id и name эндпоинта не могут быть пустыми".into(),
+        ));
+    }
+    if let Some(k) = api_key {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            state.keys.set(&endpoint_key_name(&endpoint.id), trimmed)?;
+        }
+    }
+    {
+        let mut store = lock(&state.settings);
+        let mut list = store.get().api_endpoints.clone();
+        if let Some(slot) = list.iter_mut().find(|e| e.id == endpoint.id) {
+            *slot = endpoint.clone();
+        } else {
+            list.push(endpoint.clone());
+        }
+        let active = store
+            .get()
+            .active_endpoint_id
+            .clone()
+            .unwrap_or_else(|| endpoint.id.clone());
+        store.patch(serde_json::json!({
+            "api_endpoints": list,
+            "active_endpoint_id": active,
+        }))?;
+    }
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_delete(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<EndpointsListOk, AppError> {
+    let _ = state.keys.delete(&endpoint_key_name(&id));
+    {
+        let mut store = lock(&state.settings);
+        let mut list = store.get().api_endpoints.clone();
+        list.retain(|e| e.id != id);
+        let active = if store.get().active_endpoint_id.as_deref() == Some(id.as_str()) {
+            list.first().map(|e| e.id.clone())
+        } else {
+            store.get().active_endpoint_id.clone()
+        };
+        store.patch(serde_json::json!({
+            "api_endpoints": list,
+            "active_endpoint_id": active,
+        }))?;
+    }
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_set_active(
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> Result<EndpointsListOk, AppError> {
+    {
+        let mut store = lock(&state.settings);
+        store.patch(serde_json::json!({ "active_endpoint_id": id }))?;
+    }
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_key_set(
+    state: State<'_, AppState>,
+    id: String,
+    key: String,
+) -> Result<EndpointsListOk, AppError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("API key cannot be empty".into()));
+    }
+    state.keys.set(&endpoint_key_name(&id), trimmed)?;
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_key_delete(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<EndpointsListOk, AppError> {
+    state.keys.delete(&endpoint_key_name(&id))?;
+    build_endpoints_list(&state)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_list_models(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<String>, AppError> {
+    let (ep, key) = resolve_endpoint_and_key(&state, Some(&id))?;
+    let client = EndpointClient::new(ep, key);
+    Ok(client.list_models().await?)
+}
+
+// ── 2. QA Resolutions & Suppression Rules (RETR_ARCH §5.1) ──────────────────
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_resolve_qa_issue(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    qa_code: String,
+    action: QaAction,
+    reason: String,
+) -> Result<QaResolveResult, AppError> {
+    let mut guard = lock(&state.retr);
+    let proj = guard
+        .as_mut()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    let resolution = proj
+        .db
+        .resolve_qa_issue(entry_id, &qa_code, action, &reason, false, None)?;
+    let entry = proj.db.get_entry(entry_id)?;
+    let overview = proj.db.overview()?;
+    Ok(QaResolveResult {
+        resolution,
+        entry,
+        overview,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_clear_qa_resolution(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    qa_code: String,
+) -> Result<EntryRow, AppError> {
+    let mut guard = lock(&state.retr);
+    let proj = guard
+        .as_mut()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    proj.db.clear_qa_resolution(entry_id, &qa_code)?;
+    Ok(proj.db.get_entry(entry_id)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_list_qa_rules(
+    state: State<'_, AppState>,
+) -> Result<Vec<QaSuppressionRuleRow>, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.list_qa_rules()?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_upsert_qa_rule(
+    state: State<'_, AppState>,
+    rule: QaSuppressionRuleInput,
+) -> Result<QaRuleMutationResult, AppError> {
+    let mut guard = lock(&state.retr);
+    let proj = guard
+        .as_mut()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    let (saved, checkpoint_id) = proj.db.upsert_qa_rule(&rule, false, None)?;
+    Ok(QaRuleMutationResult {
+        rule: Some(saved),
+        checkpoint_id,
+        rules: proj.db.list_qa_rules()?,
+        overview: proj.db.overview()?,
+        checkpoints: proj.db.list_checkpoints(30)?,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_delete_qa_rule(
+    state: State<'_, AppState>,
+    rule_id: i64,
+) -> Result<QaRuleMutationResult, AppError> {
+    let mut guard = lock(&state.retr);
+    let proj = guard
+        .as_mut()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    let checkpoint_id = proj.db.delete_qa_rule(rule_id, false, None)?;
+    Ok(QaRuleMutationResult {
+        rule: None,
+        checkpoint_id,
+        rules: proj.db.list_qa_rules()?,
+        overview: proj.db.overview()?,
+        checkpoints: proj.db.list_checkpoints(30)?,
+    })
+}
+
+// ── 3. Multi-Sessions & Subagent Transcripts (RETR_ARCH §8.2) ───────────────
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_list_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatSessionRow>, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.list_chat_sessions()?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_create_session(
+    state: State<'_, AppState>,
+    title: String,
+    driver_kind: Option<String>,
+    profile_id: Option<String>,
+    model: Option<String>,
+) -> Result<ChatSessionRow, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.create_chat_session(
+        &title,
+        "main",
+        None,
+        None,
+        None,
+        driver_kind.as_deref().or(Some("builtin_api")),
+        profile_id.as_deref(),
+        model.as_deref(),
+    )?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_rename_session(
+    state: State<'_, AppState>,
+    session_id: i64,
+    title: String,
+) -> Result<ChatSessionRow, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.rename_chat_session(session_id, &title)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_delete_session(
+    state: State<'_, AppState>,
+    session_id: i64,
+) -> Result<bool, AppError> {
+    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
+        tok.cancel();
+    }
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.delete_chat_session(session_id)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_list_messages(
+    state: State<'_, AppState>,
+    session_id: i64,
+) -> Result<Vec<ChatMessageRow>, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.list_chat_messages(session_id)?)
+}
+
+// ── 4. Streaming Agent Chat, Auto-Build Bible & Inline Ctrl+K ───────────────
+
+struct ChatTurnArgs {
+    session_id: i64,
+    prompt: String,
+    endpoint: ApiEndpoint,
+    api_key: Option<String>,
+    model_override: Option<String>,
+    attachments: Vec<EntryAttachment>,
+}
+
+fn spawn_chat_turn<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    args: ChatTurnArgs,
+) -> Result<(), AppError> {
+    let ChatTurnArgs {
+        session_id,
+        prompt,
+        endpoint,
+        api_key,
+        model_override,
+        attachments,
+    } = args;
+    let (db_path, _) = active_db_path_and_lang(state)?;
+
+    // Отменяем предыдущий незавершённый ход в этой же сессии, если он был.
+    let cancel = CancellationToken::new();
+    {
+        let mut cancels = lock(&state.chat_cancels);
+        if let Some(prev) = cancels.insert(session_id, cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
+    let app_emit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = app_emit.emit("agent://event", &ev);
+        }
+    });
+
+    // Подключаем триггер `start_batch_translate` в McpService, чтобы агент мог запускать BatchEngine прямо из чата!
+    let app_batch = app.clone();
+    let ep_batch = endpoint.clone();
+    let key_batch = api_key.clone();
+    let model_batch = model_override.clone();
+    let db_batch = db_path.clone();
+    let trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
+        let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
+        let cfg = BatchConfig {
+            file_ids: req.file_ids,
+            scene_labels: req.scene_labels,
+            only_untranslated: req.only_untranslated,
+            ..Default::default()
+        };
+        let job = BatchEngine::create_job(
+            &mut db,
+            "builtin_api",
+            Some(&ep_batch.id),
+            model_batch.as_deref().or(Some(&ep_batch.default_model)),
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        let st = app_batch.state::<AppState>();
+        spawn_batch_job_runner(
+            &app_batch,
+            &st,
+            db_batch.clone(),
+            job.id,
+            Some(session_id),
+            ep_batch.clone(),
+            key_batch.clone(),
+            model_batch.clone(),
+        );
+        serde_json::to_value(&job).map_err(|e| e.to_string())
+    });
+
+    let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(trigger));
+    let app_done = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = BuiltinApiDriver::run_chat_turn(
+            &db_path,
+            mcp,
+            endpoint,
+            api_key,
+            model_override,
+            session_id,
+            prompt,
+            attachments,
+            tx,
+            cancel,
+        )
+        .await;
+        let st = app_done.state::<AppState>();
+        lock(&st.chat_cancels).remove(&session_id);
+    });
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_send<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session_id: i64,
+    prompt: String,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+    attachments: Option<Vec<EntryAttachment>>,
+) -> Result<(), AppError> {
+    if prompt.trim().is_empty() {
+        return Err(AppError::Validation("empty prompt".into()));
+    }
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    spawn_chat_turn(
+        &app,
+        &state,
+        ChatTurnArgs {
+            session_id,
+            prompt,
+            endpoint: ep,
+            api_key: key,
+            model_override: model,
+            attachments: attachments.unwrap_or_default(),
+        },
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_cancel(
+    state: State<'_, AppState>,
+    session_id: i64,
+) -> Result<bool, AppError> {
+    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
+        tok.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_build_bible<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session_id: i64,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+) -> Result<(), AppError> {
+    let (_, target_lang) = active_db_path_and_lang(&state)?;
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let prompt = build_bible_prompt(&target_lang);
+    spawn_chat_turn(
+        &app,
+        &state,
+        ChatTurnArgs {
+            session_id,
+            prompt,
+            endpoint: ep,
+            api_key: key,
+            model_override: model,
+            attachments: Vec::new(),
+        },
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_inline_edit(
+    state: State<'_, AppState>,
+    entry_ids: Vec<i64>,
+    instruction: String,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+) -> Result<InlineEditResult, AppError> {
+    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let report = BuiltinApiDriver::run_inline_edit(
+        &db_path,
+        ep,
+        key,
+        InlineEditRequest {
+            entry_ids,
+            instruction,
+            model_override: model,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        retr_agent::AgentError::Ai(ai) => AppError::from(ai),
+        retr_agent::AgentError::Project(p) => AppError::from(p),
+        other => AppError::Internal(other.to_string()),
+    })?;
+
+    let overview = {
+        let guard = lock(&state.retr);
+        let proj = guard
+            .as_ref()
+            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        proj.db.overview()?
+    };
+    Ok(InlineEditResult { report, overview })
+}
+
+// ── 5. Resumable BatchEngine Commands ────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_batch_job_runner<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    db_path: PathBuf,
+    job_id: i64,
+    parent_session_id: Option<i64>,
+    endpoint: ApiEndpoint,
+    api_key: Option<String>,
+    model_override: Option<String>,
+) {
+    let cancel = CancellationToken::new();
+    {
+        let mut cancels = lock(&state.batch_cancels);
+        if let Some(prev) = cancels.insert(job_id, cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
+    let app_emit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = app_emit.emit("agent://event", &ev);
+        }
+    });
+
+    let app_done = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = BatchEngine::run_job(
+            &db_path,
+            job_id,
+            parent_session_id,
+            endpoint,
+            api_key,
+            model_override,
+            tx,
+            cancel,
+        )
+        .await;
+        let st = app_done.state::<AppState>();
+        lock(&st.batch_cancels).remove(&job_id);
+    });
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_batch_list(state: State<'_, AppState>) -> Result<Vec<BatchJobSummary>, AppError> {
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj.db.list_batch_jobs(20)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_batch_start<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    config: BatchConfig,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+    parent_session_id: Option<i64>,
+) -> Result<BatchJobSummary, AppError> {
+    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let job = {
+        let mut guard = lock(&state.retr);
+        let proj = guard
+            .as_mut()
+            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        BatchEngine::create_job(
+            &mut proj.db,
+            "builtin_api",
+            Some(&ep.id),
+            model.as_deref().or(Some(&ep.default_model)),
+            &config,
+        )
+        .map_err(|e| AppError::Validation(e.to_string()))?
+    };
+
+    spawn_batch_job_runner(
+        &app,
+        &state,
+        db_path,
+        job.id,
+        parent_session_id,
+        ep,
+        key,
+        model,
+    );
+    Ok(job)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_batch_pause(
+    state: State<'_, AppState>,
+    job_id: i64,
+) -> Result<BatchJobSummary, AppError> {
+    if let Some(tok) = lock(&state.batch_cancels).remove(&job_id) {
+        tok.cancel();
+    }
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    proj.db.update_batch_job_status(job_id, "paused")?;
+    Ok(proj.db.get_batch_job(job_id)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_batch_resume<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    job_id: i64,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+    parent_session_id: Option<i64>,
+) -> Result<BatchJobSummary, AppError> {
+    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let job = {
+        let guard = lock(&state.retr);
+        let proj = guard
+            .as_ref()
+            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        proj.db.update_batch_job_status(job_id, "running")?;
+        proj.db.get_batch_job(job_id)?
+    };
+    spawn_batch_job_runner(
+        &app,
+        &state,
+        db_path,
+        job_id,
+        parent_session_id,
+        ep,
+        key,
+        model,
+    );
+    Ok(job)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_batch_cancel(
+    state: State<'_, AppState>,
+    job_id: i64,
+) -> Result<BatchJobSummary, AppError> {
+    if let Some(tok) = lock(&state.batch_cancels).remove(&job_id) {
+        tok.cancel();
+    }
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    proj.db.update_batch_job_status(job_id, "cancelled")?;
+    Ok(proj.db.get_batch_job(job_id)?)
+}

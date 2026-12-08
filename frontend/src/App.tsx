@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { onJobFinished, onJobProgress } from "./api/events";
+import { onAgentEvent, onJobFinished, onJobProgress } from "./api/events";
 import { AgentView } from "./components/agent/AgentView";
 import { ProjectsSidebar } from "./components/agent/ProjectsSidebar";
 import { BibleDrawer } from "./components/bible/BibleEditor";
@@ -25,6 +25,7 @@ export default function App() {
       .then(() => {
         if (settingsRef()?.check_updates_on_start) void checkForUpdatesOnStart();
       });
+    void useRetrStore.getState().loadEndpoints();
     void useRetrStore.getState().loadRecentProjects();
     void useRetrStore.getState().refreshProjectState();
 
@@ -38,6 +39,7 @@ export default function App() {
     };
     register(onJobProgress((payload) => useRetrStore.getState().handleJobProgress(payload)));
     register(onJobFinished((payload) => useRetrStore.getState().handleJobFinished(payload)));
+    register(onAgentEvent((payload) => useRetrStore.getState().handleAgentEvent(payload)));
 
     return () => {
       alive = false;

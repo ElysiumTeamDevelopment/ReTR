@@ -50,6 +50,18 @@ export function useHotkeys(): void {
         return;
       }
 
+      // Ctrl+K — inline правка выделенной строки в Workbench (Stage 3)
+      if (!e.shiftKey && key === "k") {
+        const st = useRetrStore.getState();
+        if (st.uiMode === "workbench" && st.selectedEntryId !== null) {
+          e.preventDefault();
+          st.setInlineEditEntryId(
+            st.inlineEditEntryId === st.selectedEntryId ? null : st.selectedEntryId,
+          );
+        }
+        return;
+      }
+
       // Ctrl+, — открыть/закрыть Настройки
       if (!e.shiftKey && key === ",") {
         e.preventDefault();

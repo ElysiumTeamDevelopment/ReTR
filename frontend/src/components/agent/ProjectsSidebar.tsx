@@ -5,17 +5,31 @@ import { IconClose, IconPlus } from "../common/Icons";
 export function ProjectsSidebar() {
   const recentProjects = useRetrStore((s) => s.recentProjects);
   const project = useRetrStore((s) => s.project);
+  const sessions = useRetrStore((s) => s.sessions);
+  const activeSessionId = useRetrStore((s) => s.activeSessionId);
+  const streamingBySession = useRetrStore((s) => s.streamingBySession);
+
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
   const openProject = useRetrStore((s) => s.openProject);
   const removeRecentProject = useRetrStore((s) => s.removeRecentProject);
-  const setUiMode = useRetrStore((s) => s.setUiMode);
-  const setWorkbenchTab = useRetrStore((s) => s.setWorkbenchTab);
-  const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
+  const createSession = useRetrStore((s) => s.createSession);
+  const selectSession = useRetrStore((s) => s.selectSession);
+  const deleteSession = useRetrStore((s) => s.deleteSession);
 
   const handleAdd = async () => {
     const folder = await pickProjectFolder();
     if (folder) await inspectFolderForOpen(folder);
   };
+
+  const mainSessions = sessions.filter((s) => s.kind === "main");
+  const childSessionsByParent = new Map<number, typeof sessions>();
+  for (const s of sessions) {
+    if (s.kind !== "main" && s.parent_session_id !== null) {
+      const list = childSessionsByParent.get(s.parent_session_id) ?? [];
+      list.push(s);
+      childSessionsByParent.set(s.parent_session_id, list);
+    }
+  }
 
   return (
     <aside className="sidebar-projects" aria-label="Проекты переводов">
@@ -29,7 +43,7 @@ export function ProjectsSidebar() {
       <div className="projects-scroll">
         {recentProjects.length === 0 ? (
           <div className="hud-muted" style={{ padding: "8px 4px", lineHeight: 1.5 }}>
-            Здесь появятся ваши игры и моды Ren&apos;Py с живым прогрессом перевода.
+            Здесь появятся ваши игры и моды Ren&apos;Py с живым прогрессом перевода и сессиями.
           </div>
         ) : (
           recentProjects.map((item) => {
@@ -97,37 +111,99 @@ export function ProjectsSidebar() {
                   </button>
                 </div>
 
+                {/* Multi-sessions + Subagent transcripts tree inside active project */}
                 {isActive && (
                   <div className="proj-sublinks" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="proj-sublink"
-                      onClick={() => setUiMode("workbench")}
-                    >
-                      <span>Таблица Workbench</span>
-                      <span className="hud-mono">{project.files.length} ф.</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="proj-sublink"
-                      onClick={() => setBibleDrawerOpen(true)}
-                    >
-                      <span>Библия перевода</span>
-                      <span className="hud-mono">
-                        {project.overview.characters_count}п · {project.overview.glossary_count}г
+                    <div className="hud-row" style={{ padding: "2px 4px" }}>
+                      <span className="sb-title" style={{ fontSize: 9.5 }}>
+                        Сессии ({mainSessions.length})
                       </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="proj-sublink"
-                      onClick={() => {
-                        setUiMode("workbench");
-                        setWorkbenchTab("checkpoints");
-                      }}
-                    >
-                      <span>Чекпоинты</span>
-                      <span className="hud-mono">{project.checkpoints.length}</span>
-                    </button>
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        style={{ padding: "0 5px", fontSize: 10.5 }}
+                        onClick={() => void createSession()}
+                        data-testid="new-session-btn"
+                      >
+                        + Сессия
+                      </button>
+                    </div>
+
+                    {mainSessions.map((sess) => {
+                      const isSel = activeSessionId === sess.id;
+                      const isRunning =
+                        sess.status === "running" || Boolean(streamingBySession[sess.id]);
+                      const children = childSessionsByParent.get(sess.id) ?? [];
+
+                      return (
+                        <div key={sess.id}>
+                          <div
+                            className={`proj-sublink ${isSel ? "active" : ""}`}
+                            style={{
+                              background: isSel ? "var(--primary-cont)" : undefined,
+                              color: isSel ? "var(--on-primary-cont)" : undefined,
+                            }}
+                            onClick={() => void selectSession(sess.id)}
+                            role="button"
+                            tabIndex={0}
+                          >
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {sess.title}
+                            </span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              {isRunning && <span className="status-dot busy" />}
+                              {mainSessions.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="ctx-chip-x"
+                                  title="Удалить сессию"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void deleteSession(sess.id);
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </span>
+                          </div>
+
+                          {/* Nested child subagents / batch chunk workers */}
+                          {children.map((ch) => (
+                            <button
+                              key={ch.id}
+                              type="button"
+                              className="proj-sublink"
+                              style={{
+                                paddingLeft: 14,
+                                fontSize: 10.5,
+                                background:
+                                  activeSessionId === ch.id ? "var(--tertiary-cont)" : undefined,
+                                color: activeSessionId === ch.id ? "var(--tertiary)" : undefined,
+                              }}
+                              onClick={() => void selectSession(ch.id)}
+                            >
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                ↳ {ch.title}
+                              </span>
+                              {ch.status === "running" && <span className="status-dot busy" />}
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

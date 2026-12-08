@@ -372,3 +372,159 @@ pub struct ExportReport {
     pub files_exported: usize,
     pub entries_written: usize,
 }
+
+/// Действие резолва QA-находки (RETR_ARCH §5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QaAction {
+    Ignore,
+    Resolved,
+    NeedsHumanReview,
+}
+
+impl QaAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QaAction::Ignore => "ignore",
+            QaAction::Resolved => "resolved",
+            QaAction::NeedsHumanReview => "needs_human_review",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ignore" => QaAction::Ignore,
+            "needs_human_review" => QaAction::NeedsHumanReview,
+            _ => QaAction::Resolved,
+        }
+    }
+}
+
+/// Запись точечного резолва QA (`qa_resolutions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaResolutionRow {
+    pub id: i64,
+    pub entry_id: i64,
+    pub qa_code: String,
+    pub action: QaAction,
+    pub entry_rev: i64,
+    pub reason: String,
+    pub created_by: String,
+    pub run_id: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Входные данные для добавления/обновления правила подавления QA (`qa_suppression_rules`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaSuppressionRuleInput {
+    #[serde(default)]
+    pub id: Option<i64>,
+    pub qa_code: String,
+    pub scope: String,
+    #[serde(default)]
+    pub scope_value: Option<String>,
+    pub pattern_type: String,
+    pub pattern_value: String,
+    pub reason: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Сохранённое проектное правило подавления QA (`qa_suppression_rules`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaSuppressionRuleRow {
+    pub id: i64,
+    pub qa_code: String,
+    pub scope: String,
+    pub scope_value: Option<String>,
+    pub pattern_type: String,
+    pub pattern_value: String,
+    pub reason: String,
+    pub enabled: bool,
+    pub created_by: String,
+    pub run_id: Option<i64>,
+    pub created_at: i64,
+}
+
+impl From<&QaSuppressionRuleRow> for retr_qa::QaSuppressionRule {
+    fn from(r: &QaSuppressionRuleRow) -> Self {
+        Self {
+            qa_code: r.qa_code.clone(),
+            scope: r.scope.clone(),
+            scope_value: r.scope_value.clone(),
+            pattern_type: r.pattern_type.clone(),
+            pattern_value: r.pattern_value.clone(),
+            enabled: r.enabled,
+        }
+    }
+}
+
+/// Сессия чата внутри проекта (`chat_sessions`: main / subagent / batch_worker).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionRow {
+    pub id: i64,
+    pub title: String,
+    pub kind: String,
+    pub parent_session_id: Option<i64>,
+    pub batch_job_id: Option<i64>,
+    pub batch_chunk_id: Option<i64>,
+    pub driver_kind: Option<String>,
+    pub profile_id: Option<String>,
+    pub model: Option<String>,
+    pub external_session_id: Option<String>,
+    pub status: String,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub context_used: i64,
+    pub context_limit: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Сообщение в истории сессии / чата субагента (`chat_messages`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageRow {
+    pub id: i64,
+    pub session_id: i64,
+    pub run_id: Option<i64>,
+    pub role: String,
+    pub content: String,
+    pub tool_calls_json: Option<String>,
+    pub attachments_json: Option<String>,
+    pub created_at: i64,
+}
+
+/// Сводка по задаче батч-перевода (`batch_jobs` + счётчики `batch_chunks`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchJobSummary {
+    pub id: i64,
+    pub driver_kind: String,
+    pub profile_id: Option<String>,
+    pub model: Option<String>,
+    pub status: String,
+    pub config_json: String,
+    pub total_chunks: usize,
+    pub done_chunks: usize,
+    pub running_chunks: usize,
+    pub failed_chunks: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Один чанк батч-перевода (`batch_chunks`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchChunkRow {
+    pub id: i64,
+    pub job_id: i64,
+    pub file_id: i64,
+    pub scene_label: Option<String>,
+    pub entry_ids: Vec<i64>,
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}

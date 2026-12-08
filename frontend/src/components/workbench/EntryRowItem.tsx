@@ -17,6 +17,9 @@ export const EntryRowItem = memo(function EntryRowItem({
 }: EntryRowItemProps) {
   const draft = useRetrStore((s) => s.drafts[entry.id]);
   const candIdxRaw = useRetrStore((s) => s.candidateIndex[entry.id] ?? 0);
+  const inlineEditEntryId = useRetrStore((s) => s.inlineEditEntryId);
+  const inlineEditBusy = useRetrStore((s) => s.inlineEditBusy);
+
   const selectEntry = useRetrStore((s) => s.selectEntry);
   const setDraft = useRetrStore((s) => s.setDraft);
   const clearDraft = useRetrStore((s) => s.clearDraft);
@@ -26,12 +29,17 @@ export const EntryRowItem = memo(function EntryRowItem({
   const setReviewStatus = useRetrStore((s) => s.setReviewStatus);
   const acceptSingle = useRetrStore((s) => s.acceptSingle);
   const rejectScope = useRetrStore((s) => s.rejectScope);
+  const setInlineEditEntryId = useRetrStore((s) => s.setInlineEditEntryId);
+  const runInlineEdit = useRetrStore((s) => s.runInlineEdit);
+  const resolveQaIssue = useRetrStore((s) => s.resolveQaIssue);
 
   const [editing, setEditing] = useState(false);
+  const [inlineInstruction, setInlineInstruction] = useState("");
 
   const hasDraft = draft !== undefined;
   const isEditing = editing || hasDraft;
   const editValue = hasDraft ? draft : entry.current_text;
+  const isInlineOpen = inlineEditEntryId === entry.id;
 
   const stagedList = entry.pending_staged;
   const hasStaged = stagedList.length > 0;
@@ -55,6 +63,13 @@ export const EntryRowItem = memo(function EntryRowItem({
 
   const dirs = entry.context?.stage_directions ?? [];
 
+  const submitInlineEdit = async () => {
+    const instr = inlineInstruction.trim();
+    if (!instr) return;
+    const ok = await runInlineEdit([entry.id], instr);
+    if (ok) setInlineInstruction("");
+  };
+
   return (
     <div>
       {showStageStrip && dirs.length > 0 && (
@@ -65,6 +80,57 @@ export const EntryRowItem = memo(function EntryRowItem({
               {d}
             </span>
           ))}
+        </div>
+      )}
+
+      {/* Inline Ctrl+K instruction bar directly above the active row */}
+      {isInlineOpen && (
+        <div
+          className="stage-strip"
+          style={{
+            background: "var(--tertiary-cont)",
+            borderColor: "var(--tertiary)",
+            padding: "6px 8px",
+            gap: 6,
+          }}
+          data-testid={`inline-ctrlk-${entry.id}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span className="badge staged">✦ Ctrl+K</span>
+          <input
+            className="m3-input"
+            style={{ flex: 1, padding: "3px 7px", fontSize: 11.5 }}
+            autoFocus
+            placeholder="Инструкция агенту для этой строки (напр. «разговорнее», «короче»)…"
+            value={inlineInstruction}
+            disabled={inlineEditBusy}
+            onChange={(e) => setInlineInstruction(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void submitInlineEdit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setInlineEditEntryId(null);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="m3-btn primary sm"
+            disabled={inlineEditBusy || !inlineInstruction.trim()}
+            onClick={() => void submitInlineEdit()}
+          >
+            {inlineEditBusy ? "…" : "Применить"}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setInlineEditEntryId(null)}
+            aria-label="Закрыть Ctrl+K"
+          >
+            <IconClose size={11} />
+          </button>
         </div>
       )}
 
@@ -223,7 +289,7 @@ export const EntryRowItem = memo(function EntryRowItem({
             </div>
           )}
 
-          {/* Footer: Review status, QA badges, manual approve */}
+          {/* Footer: Review status, QA badges (with quick ignore), Ctrl+K & Approve */}
           <div className="entry-foot">
             <div className="entry-foot-left">
               {entry.review_status === "approved" && <span className="badge ok">Approved</span>}
@@ -238,11 +304,34 @@ export const EntryRowItem = memo(function EntryRowItem({
                   title={iss.message}
                 >
                   {iss.code}
+                  <button
+                    type="button"
+                    className="ctx-chip-x"
+                    title="Игнорировать это QA-замечание для текущей ревизии"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void resolveQaIssue(entry.id, iss.code, "ignore", "Проверено вручную");
+                    }}
+                  >
+                    ✓
+                  </button>
                 </span>
               ))}
             </div>
 
             <div className="entry-foot-right" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="m3-btn ghost sm"
+                style={{ padding: "1px 6px", fontSize: 10.5 }}
+                title="Быстрая правка агентом (Ctrl+K)"
+                onClick={() => {
+                  void selectEntry(entry.id);
+                  setInlineEditEntryId(isInlineOpen ? null : entry.id);
+                }}
+              >
+                ✦ Ctrl+K
+              </button>
               {entry.current_text.trim() !== "" && (
                 <button
                   type="button"

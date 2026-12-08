@@ -611,3 +611,195 @@ export interface ExportTlResult {
   files: FileSummary[];
   external_modified: string[];
 }
+
+// --- Stage 3: Unified API Endpoints, QA Suppression Rules, Multi-Sessions, Agent & Batch ---
+
+export type ApiProtocol = "open_ai_compat" | "gemini_native" | "anthropic";
+
+export interface ApiEndpoint {
+  id: string;
+  name: string;
+  protocol: ApiProtocol;
+  base_url: string;
+  default_model: string;
+  reasoning: ReasoningMode;
+  max_concurrency: number;
+  request_delay_ms: number;
+}
+
+export interface ApiEndpointInfo extends ApiEndpoint {
+  key_present: boolean;
+  masked_tail: string | null;
+}
+
+export interface EndpointsListOk {
+  endpoints: ApiEndpointInfo[];
+  active_endpoint_id: string | null;
+}
+
+export type QaAction = "ignore" | "resolved" | "needs_human_review";
+
+export interface QaResolutionRow {
+  id: number;
+  entry_id: number;
+  qa_code: string;
+  action: QaAction;
+  entry_rev: number;
+  reason: string;
+  created_by: string;
+  run_id: number | null;
+  created_at: number;
+}
+
+export interface QaSuppressionRuleInput {
+  id?: number | null;
+  qa_code: string;
+  scope: "project" | "file" | "scene" | "speaker" | "block_kind" | string;
+  scope_value?: string | null;
+  pattern_type:
+    | "exact_orig"
+    | "contains_orig"
+    | "regex_orig"
+    | "glossary_term"
+    | "length_ratio"
+    | "always"
+    | string;
+  pattern_value: string;
+  reason: string;
+  enabled: boolean;
+}
+
+export interface QaSuppressionRuleRow {
+  id: number;
+  qa_code: string;
+  scope: string;
+  scope_value: string | null;
+  pattern_type: string;
+  pattern_value: string;
+  reason: string;
+  enabled: boolean;
+  created_by: string;
+  run_id: number | null;
+  created_at: number;
+}
+
+export interface QaRuleMutationResult {
+  rule: QaSuppressionRuleRow | null;
+  checkpoint_id: number;
+  rules: QaSuppressionRuleRow[];
+  overview: ProjectOverview;
+  checkpoints: CheckpointRow[];
+}
+
+export interface QaResolveResult {
+  resolution: QaResolutionRow;
+  entry: EntryRow;
+  overview: ProjectOverview;
+}
+
+export interface ChatSessionRow {
+  id: number;
+  title: string;
+  kind: "main" | "subagent" | "batch_worker" | string;
+  parent_session_id: number | null;
+  batch_job_id: number | null;
+  batch_chunk_id: number | null;
+  driver_kind: string | null;
+  profile_id: string | null;
+  model: string | null;
+  external_session_id: string | null;
+  status: string;
+  tokens_in: number;
+  tokens_out: number;
+  context_used: number;
+  context_limit: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatMessageRow {
+  id: number;
+  session_id: number;
+  run_id: number | null;
+  role: "user" | "assistant" | "tool" | "system" | string;
+  content: string;
+  tool_calls_json: string | null;
+  attachments_json: string | null;
+  created_at: number;
+}
+
+export interface EntryAttachment {
+  entry_id: number;
+  file_id?: number | null;
+  scene_label?: string | null;
+}
+
+export interface BatchConfig {
+  file_ids: number[];
+  scene_labels: string[];
+  only_untranslated: boolean;
+  chunk_size: number;
+  max_qa_retries: number;
+}
+
+export interface BatchJobSummary {
+  id: number;
+  driver_kind: string;
+  profile_id: string | null;
+  model: string | null;
+  status: string;
+  config_json: string;
+  total_chunks: number;
+  done_chunks: number;
+  running_chunks: number;
+  failed_chunks: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface InlineEditResult {
+  report: StageEditsReport;
+  overview: ProjectOverview;
+}
+
+export type AgentEvent =
+  | { type: "text_delta"; session_id: number; delta: string }
+  | {
+      type: "tool_call_start";
+      session_id: number;
+      call_id: string;
+      name: string;
+      arguments: unknown;
+    }
+  | {
+      type: "tool_call_result";
+      session_id: number;
+      call_id: string;
+      name: string;
+      ok: boolean;
+      summary: string;
+    }
+  | {
+      type: "usage_update";
+      session_id: number;
+      tokens_in: number;
+      tokens_out: number;
+      context_used: number;
+    }
+  | {
+      type: "subagent_created";
+      parent_session_id: number | null;
+      child_session_id: number;
+      title: string;
+    }
+  | {
+      type: "batch_progress";
+      job_id: number;
+      status: string;
+      done_chunks: number;
+      total_chunks: number;
+      failed_chunks: number;
+      current_label: string | null;
+    }
+  | { type: "done"; session_id: number; run_id: number; final_text: string }
+  | { type: "error"; session_id: number; code: string; message: string };

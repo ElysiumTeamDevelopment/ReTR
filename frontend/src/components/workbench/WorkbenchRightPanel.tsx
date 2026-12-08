@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { EntryRow, MergeScope } from "../../api/types";
+import type { EntryAttachment, EntryRow, MergeScope } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
-import { IconCheck, IconClose } from "../common/Icons";
+import { IconCheck, IconClose, IconPlus } from "../common/Icons";
 
 interface WorkbenchRightPanelProps {
   selectedEntry: EntryRow | null;
@@ -11,9 +11,19 @@ interface WorkbenchRightPanelProps {
 const MIN_WIDTH = 250;
 const MAX_WIDTH = 460;
 
+function parseTools(json: string | null): Array<{ id?: string; name: string; ok?: boolean; summary?: string }> {
+  if (!json) return [];
+  try {
+    const arr = JSON.parse(json);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Сворачиваемая правая панель Workbench в стиле Cursor:
- * вкладки «Чат» (общая лента с Agent Focus + контекстный чип выбранной строки/сцены)
+ * вкладки «Чат» (мульти-сессии, живой стриминг, просмотр субагентов, контекстный чип `@файл #строка`)
  * и «Инспектор» (AST-ремарки, метаданные и Translation Memory).
  */
 export function WorkbenchRightPanel({
@@ -24,26 +34,39 @@ export function WorkbenchRightPanel({
   const selectedFileId = useRetrStore((s) => s.selectedFileId);
   const selectedSceneLabel = useRetrStore((s) => s.selectedSceneLabel);
   const rightPanelTab = useRetrStore((s) => s.rightPanelTab);
-  const activityFeed = useRetrStore((s) => s.activityFeed);
+  const sessions = useRetrStore((s) => s.sessions);
+  const activeSessionId = useRetrStore((s) => s.activeSessionId);
+  const messages = useRetrStore((s) => s.messages);
+  const streamingBySession = useRetrStore((s) => s.streamingBySession);
+  const endpoints = useRetrStore((s) => s.endpoints);
+  const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
   const tmMatch = useRetrStore((s) => s.tmMatch);
 
   const setInspectorOpen = useRetrStore((s) => s.setInspectorOpen);
   const setRightPanelTab = useRetrStore((s) => s.setRightPanelTab);
+  const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
+  const selectSession = useRetrStore((s) => s.selectSession);
+  const createSession = useRetrStore((s) => s.createSession);
+  const sendAgentPrompt = useRetrStore((s) => s.sendAgentPrompt);
   const runQuickCommand = useRetrStore((s) => s.runQuickCommand);
+  const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const setDraft = useRetrStore((s) => s.setDraft);
   const commitDraft = useRetrStore((s) => s.commitDraft);
 
-  const [width, setWidth] = useState(304);
+  const [width, setWidth] = useState(312);
   const [composerText, setComposerText] = useState("");
   const [attachContext, setAttachContext] = useState(true);
   const feedEndRef = useRef<HTMLDivElement>(null);
+
+  const liveStream =
+    activeSessionId !== null ? streamingBySession[activeSessionId] ?? null : null;
 
   useEffect(() => {
     if (rightPanelTab === "chat") {
       feedEndRef.current?.scrollIntoView?.({ block: "end" });
     }
-  }, [activityFeed.length, rightPanelTab]);
+  }, [messages.length, liveStream?.text, rightPanelTab]);
 
   const activeFileName = useMemo(() => {
     if (!project) return null;
@@ -86,10 +109,25 @@ export function WorkbenchRightPanel({
     const text = composerText.trim();
     if (!text) return;
     setComposerText("");
-    await runQuickCommand(text);
+    if (text.startsWith("/")) {
+      await runQuickCommand(text);
+      return;
+    }
+    const attachments: EntryAttachment[] =
+      attachContext && selectedEntry
+        ? [
+            {
+              entry_id: selectedEntry.id,
+              file_id: selectedEntry.file_id,
+              scene_label: selectedEntry.scene_label,
+            },
+          ]
+        : [];
+    await sendAgentPrompt(text, attachments);
   };
 
   const pendingStaged = project?.overview.pending_staged_count ?? 0;
+  const activeEp = endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null;
 
   return (
     <aside
@@ -141,6 +179,32 @@ export function WorkbenchRightPanel({
       {/* Tab 1: Cursor-style Compact Agent Chat */}
       {rightPanelTab === "chat" && (
         <div className="wb-chat-wrap" data-testid="workbench-chat-tab">
+          {/* Session selector + New session button */}
+          {sessions.length > 0 && (
+            <div className="wb-chat-staged-bar">
+              <select
+                className="m3-select"
+                style={{ flex: 1, minWidth: 0, padding: "2px 6px", fontSize: 11 }}
+                value={activeSessionId ?? sessions[0].id}
+                onChange={(e) => void selectSession(Number(e.target.value))}
+              >
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.kind === "main" ? s.title : `↳ ${s.title}`}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="icon-btn"
+                title="Новая сессия чата"
+                onClick={() => void createSession()}
+              >
+                <IconPlus size={12} />
+              </button>
+            </div>
+          )}
+
           {pendingStaged > 0 && (
             <div className="wb-chat-staged-bar">
               <span className="badge staged">+{pendingStaged} staged</span>
@@ -155,32 +219,55 @@ export function WorkbenchRightPanel({
           )}
 
           <div className="wb-chat-scroll">
-            {activityFeed.length === 0 ? (
+            {messages.length === 0 && !liveStream ? (
               <div className="hud-muted" style={{ padding: "6px 2px", lineHeight: 1.5 }}>
-                Чат с агентом синхронизирован с режимом Agent Focus. Выделите реплику слева, чтобы
-                прикрепить её как контекст.
+                Чат синхронизирован с Agent Focus. Выделите реплику слева, чтобы прикрепить её как
+                контекст, или нажмите <code>Ctrl+K</code> для точечной правки.
               </div>
             ) : (
-              activityFeed.map((msg) =>
-                msg.role === "user" ? (
+              messages.map((msg) => {
+                const tools = parseTools(msg.tool_calls_json);
+                return msg.role === "user" ? (
                   <div key={msg.id} className="msg-user compact">
-                    {msg.text}
+                    {msg.content}
                   </div>
                 ) : (
                   <div key={msg.id} className="msg-agent compact">
-                    {msg.tools && msg.tools.length > 0 && (
+                    {tools.length > 0 && (
                       <div className="tool-strip">
-                        {msg.tools.map((t, i) => (
-                          <span key={i} className="tool-chip">
-                            <span className="ok-mark">✓</span> {t}
+                        {tools.map((t, i) => (
+                          <span key={t.id ?? i} className="tool-chip">
+                            <span className="ok-mark">{t.ok === false ? "✕" : "✓"}</span> {t.name}
                           </span>
                         ))}
                       </div>
                     )}
-                    <div className="agent-text compact">{msg.text}</div>
+                    {msg.content && (
+                      <div className="agent-text compact" style={{ whiteSpace: "pre-wrap" }}>
+                        {msg.content}
+                      </div>
+                    )}
                   </div>
-                ),
-              )
+                );
+              })
+            )}
+
+            {liveStream && (
+              <div className="msg-agent compact">
+                {liveStream.tools.length > 0 && (
+                  <div className="tool-strip">
+                    {liveStream.tools.map((t) => (
+                      <span key={t.id} className="tool-chip">
+                        <span className="ok-mark">{t.ok === undefined ? "…" : t.ok ? "✓" : "✕"}</span>{" "}
+                        {t.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="agent-text compact" style={{ whiteSpace: "pre-wrap" }}>
+                  {liveStream.text || "Агент работает…"}
+                </div>
+              </div>
             )}
             <div ref={feedEndRef} />
           </div>
@@ -228,17 +315,39 @@ export function WorkbenchRightPanel({
               />
 
               <div className="composer-bar">
-                <span className="drv-chip" style={{ fontSize: 10 }}>
-                  Agent · Этап 3
-                </span>
-                <button
-                  type="button"
-                  className="m3-btn primary sm"
-                  disabled={!composerText.trim()}
-                  onClick={() => void handleSend()}
-                >
-                  ↵
-                </button>
+                {activeEp ? (
+                  <span className="drv-chip" style={{ fontSize: 10 }}>
+                    {activeEp.name}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="drv-chip"
+                    style={{ fontSize: 10 }}
+                    onClick={() => setSettingsOpen(true)}
+                  >
+                    + API Endpoint
+                  </button>
+                )}
+
+                {liveStream ? (
+                  <button
+                    type="button"
+                    className="m3-btn danger sm"
+                    onClick={() => void cancelAgentTurn(activeSessionId)}
+                  >
+                    Стоп
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="m3-btn primary sm"
+                    disabled={!composerText.trim()}
+                    onClick={() => void handleSend()}
+                  >
+                    ↵
+                  </button>
+                )}
               </div>
             </div>
           </div>

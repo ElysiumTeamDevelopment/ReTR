@@ -603,7 +603,7 @@ ReTR проектируется так, чтобы **минимизироват�
 
 ---
 
-### Этап 3 — Единый `API Endpoint`, `ReTR MCP Server`, встроенный Агент и `BatchEngine` (~2 недели)
+### Этап 3 — Единый `API Endpoint`, `ReTR MCP Server`, встроенный Агент и `BatchEngine` (~2 недели) ✅
 - Рефакторинг `rpy-ai` в единый **`API Endpoint`** (профили OpenAI-compat, Gemini, Anthropic, Local + SSE-стриминг + tool calling + экран настроек эндпоинтов).
 - Расширить `retr-qa` и `retr-project`: таблицы `qa_resolutions` и `qa_suppression_rules` (§5.1 — резолв/игнор с привязкой к `rev`, проектные правила исключений с чекпоинтами и защитой критичных `Error` от молчаливого скрытия агентом), а также `chat_sessions` / `chat_messages` (мульти-сессии внутри каждого проекта и полные транскрипты субагентов/воркеров чанков).
 - Создать `crates/retr-mcp` (13 инструментов §6 + локальный Streamable HTTP + stdio-мост).

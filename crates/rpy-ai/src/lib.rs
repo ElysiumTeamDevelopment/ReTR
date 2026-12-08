@@ -1,5 +1,6 @@
 //! ИИ-провайдеры ReTR: Gemini, OpenAI-совместимые API и таблица языков.
 
+pub mod endpoint;
 pub mod gemini;
 pub mod http;
 pub mod languages;
@@ -8,5 +9,9 @@ pub mod prompt;
 pub mod provider;
 pub mod sanitize;
 
+pub use endpoint::{
+    ApiEndpoint, ApiProtocol, EndpointClient, LlmMessage, LlmResponse, TokenUsage, ToolCall,
+    ToolDefinition,
+};
 pub use languages::Language;
 pub use provider::{AiError, AiProvider, Reasoning, RefineRequest};

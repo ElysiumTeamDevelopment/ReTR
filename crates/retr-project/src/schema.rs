@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -176,6 +176,67 @@ CREATE TABLE IF NOT EXISTS tm_entries (
     hits            INTEGER NOT NULL DEFAULT 1,
     updated_at      INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS qa_resolutions (
+    id              INTEGER PRIMARY KEY,
+    entry_id        INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    qa_code         TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    entry_rev       INTEGER NOT NULL,
+    reason          TEXT NOT NULL,
+    created_by      TEXT NOT NULL,
+    run_id          INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL,
+    UNIQUE(entry_id, qa_code)
+);
+CREATE INDEX IF NOT EXISTS idx_qa_resolutions_entry ON qa_resolutions(entry_id);
+
+CREATE TABLE IF NOT EXISTS qa_suppression_rules (
+    id              INTEGER PRIMARY KEY,
+    qa_code         TEXT NOT NULL,
+    scope           TEXT NOT NULL,
+    scope_value     TEXT,
+    pattern_type    TEXT NOT NULL,
+    pattern_value   TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    created_by      TEXT NOT NULL,
+    run_id          INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id                  INTEGER PRIMARY KEY,
+    title               TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'main',
+    parent_session_id   INTEGER REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    batch_job_id        INTEGER REFERENCES batch_jobs(id) ON DELETE SET NULL,
+    batch_chunk_id      INTEGER REFERENCES batch_chunks(id) ON DELETE SET NULL,
+    driver_kind         TEXT,
+    profile_id          TEXT,
+    model               TEXT,
+    external_session_id TEXT,
+    status              TEXT NOT NULL DEFAULT 'idle',
+    tokens_in           INTEGER NOT NULL DEFAULT 0,
+    tokens_out          INTEGER NOT NULL DEFAULT 0,
+    context_used        INTEGER NOT NULL DEFAULT 0,
+    context_limit       INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_parent ON chat_sessions(parent_session_id);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id               INTEGER PRIMARY KEY,
+    session_id       INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    run_id           INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    role             TEXT NOT NULL,
+    content          TEXT NOT NULL DEFAULT '',
+    tool_calls_json  TEXT,
+    attachments_json TEXT,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
 "#;
 
 pub fn configure_and_migrate(conn: &Connection) -> Result<()> {
@@ -186,8 +247,23 @@ pub fn configure_and_migrate(conn: &Connection) -> Result<()> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    // Миграция v1 -> v2: колонка `session_id` в `agent_runs` (безопасно для существующих БД).
+    let has_session_col: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(agent_runs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "session_id")
+    };
+    if !has_session_col {
+        conn.execute(
+            "ALTER TABLE agent_runs ADD COLUMN session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL",
+            [],
+        )?;
+    }
     conn.execute(
-        "INSERT OR IGNORE INTO project_meta (key, value) VALUES ('schema_version', ?1)",
+        "INSERT INTO project_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [SCHEMA_VERSION],
     )?;
     conn.execute(

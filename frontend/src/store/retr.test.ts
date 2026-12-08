@@ -14,6 +14,13 @@ const mocks = vi.hoisted(() => ({
   retrRollbackCheckpoint: vi.fn(),
   retrGetBible: vi.fn(),
   retrRecomputeQa: vi.fn(),
+  retrListSessions: vi.fn(),
+  retrCreateSession: vi.fn(),
+  retrListMessages: vi.fn(),
+  retrListQaRules: vi.fn(),
+  retrResolveQaIssue: vi.fn(),
+  retrUpsertQaRule: vi.fn(),
+  retrBatchList: vi.fn(),
 }));
 
 vi.mock("../api/ipc", () => ({
@@ -104,6 +111,10 @@ beforeEach(() => {
     characters: [],
     glossary: [],
   });
+  mocks.retrListSessions.mockResolvedValue([]);
+  mocks.retrListMessages.mockResolvedValue([]);
+  mocks.retrListQaRules.mockResolvedValue([]);
+  mocks.retrBatchList.mockResolvedValue([]);
   useRetrStore.setState({
     uiMode: "agent",
     project: null,
@@ -111,6 +122,12 @@ beforeEach(() => {
     drafts: {},
     candidateIndex: {},
     activityFeed: [],
+    sessions: [],
+    activeSessionId: null,
+    messages: [],
+    streamingBySession: {},
+    qaRules: [],
+    batchJobs: [],
   });
 });
 
@@ -155,5 +172,117 @@ describe("useRetrStore", () => {
     await useRetrStore.getState().runQuickCommand("/qa");
     expect(mocks.retrRecomputeQa).toHaveBeenCalledTimes(1);
     expect(useRetrStore.getState().project?.overview.qa_warning_count).toBe(2);
+  });
+
+  it("tracks streaming deltas, tool chips, and clears stream on done", async () => {
+    await useRetrStore.getState().openProject("C:/games/TestMod", "russian");
+    useRetrStore.getState().handleAgentEvent({
+      type: "text_delta",
+      session_id: 7,
+      delta: "Привет",
+    });
+    useRetrStore.getState().handleAgentEvent({
+      type: "tool_call_start",
+      session_id: 7,
+      call_id: "c1",
+      name: "stage_edits",
+      arguments: { edits: [] },
+    });
+    useRetrStore.getState().handleAgentEvent({
+      type: "tool_call_result",
+      session_id: 7,
+      call_id: "c1",
+      name: "stage_edits",
+      ok: true,
+      summary: "staged 3",
+    });
+
+    const stream = useRetrStore.getState().streamingBySession[7];
+    expect(stream?.text).toBe("Привет");
+    expect(stream?.tools).toEqual([
+      { id: "c1", name: "stage_edits", ok: true, summary: "staged 3" },
+    ]);
+
+    useRetrStore.getState().handleAgentEvent({
+      type: "done",
+      session_id: 7,
+      run_id: 1,
+      final_text: "Готово",
+    });
+    expect(useRetrStore.getState().streamingBySession[7]).toBeUndefined();
+  });
+
+  it("creates sessions and resolves QA warnings / rules", async () => {
+    await useRetrStore.getState().openProject("C:/games/TestMod", "russian");
+    mocks.retrCreateSession.mockResolvedValue({
+      id: 9,
+      title: "Сцена 1",
+      kind: "main",
+      parent_session_id: null,
+      batch_job_id: null,
+      batch_chunk_id: null,
+      driver_kind: "builtin_api",
+      profile_id: null,
+      model: null,
+      external_session_id: null,
+      status: "idle",
+      tokens_in: 0,
+      tokens_out: 0,
+      context_used: 0,
+      context_limit: 128000,
+      created_at: 100,
+      updated_at: 100,
+    });
+    const created = await useRetrStore.getState().createSession("Сцена 1");
+    expect(created?.id).toBe(9);
+    expect(useRetrStore.getState().activeSessionId).toBe(9);
+
+    mocks.retrResolveQaIssue.mockResolvedValue({
+      entry: { ...sampleEntry, qa_status: "ok", qa_issues: [] },
+      overview: baseOverview,
+    });
+    const resolved = await useRetrStore
+      .getState()
+      .resolveQaIssue(101, "QA_UNTRANSLATED", "ignore", "Интернациональное слово");
+    expect(resolved).toBe(true);
+    expect(mocks.retrResolveQaIssue).toHaveBeenCalledWith(
+      101,
+      "QA_UNTRANSLATED",
+      "ignore",
+      "Интернациональное слово",
+    );
+
+    mocks.retrUpsertQaRule.mockResolvedValue({
+      rule: null,
+      checkpoint_id: 1,
+      rules: [
+        {
+          id: 1,
+          qa_code: "QA_UNTRANSLATED",
+          scope: "project",
+          scope_value: null,
+          pattern_type: "regex_orig",
+          pattern_value: "^OK$",
+          reason: "Международное слово",
+          created_by: "user",
+          run_id: null,
+          enabled: true,
+          created_at: 200,
+        },
+      ],
+      overview: baseOverview,
+      checkpoints: [],
+    });
+    const okRule = await useRetrStore.getState().upsertQaRule({
+      qa_code: "QA_UNTRANSLATED",
+      scope: "project",
+      scope_value: null,
+      pattern_type: "regex_orig",
+      pattern_value: "^OK$",
+      reason: "Международное слово",
+      enabled: true,
+    });
+    expect(okRule).toBe(true);
+    expect(useRetrStore.getState().qaRules).toHaveLength(1);
   });
 });

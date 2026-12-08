@@ -94,6 +94,32 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::retr::retr_export_tl,
             commands::retr::retr_find_tm_exact,
             commands::retr::retr_open_in_explorer,
+            commands::agent::retr_endpoints_list,
+            commands::agent::retr_endpoint_upsert,
+            commands::agent::retr_endpoint_delete,
+            commands::agent::retr_endpoint_set_active,
+            commands::agent::retr_endpoint_key_set,
+            commands::agent::retr_endpoint_key_delete,
+            commands::agent::retr_endpoint_list_models,
+            commands::agent::retr_resolve_qa_issue,
+            commands::agent::retr_clear_qa_resolution,
+            commands::agent::retr_list_qa_rules,
+            commands::agent::retr_upsert_qa_rule,
+            commands::agent::retr_delete_qa_rule,
+            commands::agent::retr_list_sessions,
+            commands::agent::retr_create_session,
+            commands::agent::retr_rename_session,
+            commands::agent::retr_delete_session,
+            commands::agent::retr_list_messages,
+            commands::agent::retr_agent_send,
+            commands::agent::retr_agent_cancel,
+            commands::agent::retr_agent_build_bible,
+            commands::agent::retr_agent_inline_edit,
+            commands::agent::retr_batch_list,
+            commands::agent::retr_batch_start,
+            commands::agent::retr_batch_pause,
+            commands::agent::retr_batch_resume,
+            commands::agent::retr_batch_cancel,
             commands::app::app_about,
         ])
         .build(mock_context(noop_assets()))
@@ -1607,6 +1633,104 @@ translate russian strings:
         json!({ "force_overwrite_external": false }),
     );
     assert_eq!(err["code"], "E_CONFLICT");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_stage3_endpoints_qa_rules_and_multi_sessions_ipc() {
+    let dir = temp_dir("retr-stage3-ipc");
+    let game_root = dir.join("vn_s3");
+    let tl_dir = game_root.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    std::fs::write(
+        tl_dir.join("script.rpy"),
+        r#"translate russian strings:
+
+    old "Save"
+    new "Сохранить текущую игру сейчас немедленно"
+"#,
+    )
+    .unwrap();
+
+    let (_app, webview) = build_app_memory_keys(Some(dir.join("cfg")));
+
+    // 1. API Endpoints CRUD + keyring
+    let eps: Value = invoke_ok(
+        &webview,
+        "retr_endpoint_upsert",
+        json!({
+            "endpoint": {
+                "id": "or",
+                "name": "OpenRouter",
+                "protocol": "open_ai_compat",
+                "base_url": "https://openrouter.ai/api/v1",
+                "default_model": "anthropic/claude-sonnet-4",
+                "reasoning": "auto",
+                "max_concurrency": 2,
+                "request_delay_ms": 100
+            },
+            "api_key": "sk-or-secret-9999"
+        }),
+    );
+    assert_eq!(eps["active_endpoint_id"], "or");
+    assert_eq!(eps["endpoints"][0]["key_present"], true);
+    assert_eq!(eps["endpoints"][0]["masked_tail"], "...9999");
+
+    // 2. Открываем проект -> строка Save имеет QA Warning QA_LENGTH_OVERFLOW.
+    let opened: Value = invoke_ok(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": "russian" }),
+    );
+    assert_eq!(opened["overview"]["qa_warning_count"], 1);
+
+    // Создаём правило подавления length_ratio=12.0 -> QA warning исчезает!
+    let rule_res: Value = invoke_ok(
+        &webview,
+        "retr_upsert_qa_rule",
+        json!({
+            "rule": {
+                "qa_code": "QA_LENGTH_OVERFLOW",
+                "scope": "project",
+                "scope_value": null,
+                "pattern_type": "length_ratio",
+                "pattern_value": "12.0",
+                "reason": "Широкие кнопки",
+                "enabled": true
+            }
+        }),
+    );
+    assert_eq!(rule_res["overview"]["qa_warning_count"], 0);
+    assert_eq!(rule_res["rules"].as_array().unwrap().len(), 1);
+
+    // 3. Мульти-сессии чата внутри проекта
+    let s1: Value = invoke_ok(
+        &webview,
+        "retr_create_session",
+        json!({ "title": "Акт 1", "driver_kind": "builtin_api", "profile_id": "or", "model": null }),
+    );
+    let s2: Value = invoke_ok(
+        &webview,
+        "retr_create_session",
+        json!({ "title": "Сборка Библии", "driver_kind": "builtin_api", "profile_id": "or", "model": null }),
+    );
+    let list: Value = invoke_ok(&webview, "retr_list_sessions", Value::Null);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    let renamed: Value = invoke_ok(
+        &webview,
+        "retr_rename_session",
+        json!({ "session_id": s1["id"], "title": "Акт 1 — Финал" }),
+    );
+    assert_eq!(renamed["title"], "Акт 1 — Финал");
+
+    let deleted: Value = invoke_ok(
+        &webview,
+        "retr_delete_session",
+        json!({ "session_id": s2["id"] }),
+    );
+    assert_eq!(deleted, true);
 
     std::fs::remove_dir_all(&dir).ok();
 }

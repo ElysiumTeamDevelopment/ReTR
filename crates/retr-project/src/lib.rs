@@ -14,7 +14,9 @@ pub mod export;
 pub mod import;
 pub mod merge;
 pub mod model;
+pub mod qa_rules;
 pub mod schema;
+pub mod sessions;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -815,5 +817,172 @@ translate russian strings:
         let after = db.get_bible().unwrap();
         assert!(after.characters.is_empty());
         assert!(after.glossary.is_empty());
+    }
+
+    #[test]
+    fn qa_resolutions_suppression_rules_and_agent_guardrail() {
+        let dir = temp_dir("qa-rules");
+        let tl_dir = dir.join("game/tl/russian");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        std::fs::write(tl_dir.join("script.rpy"), SAMPLE_TL).unwrap();
+
+        let mut db = ProjectDb::open(&dir.join(".retr/project.db")).unwrap();
+        db.import_tl_dir(&tl_dir, None).unwrap();
+        let entries = db.query_entries(&EntryFilter::default()).unwrap();
+        let e0 = entries[0].id; // Good morning, [player]!
+        let e2 = entries[2].id; // Start Game (string)
+
+        // 1. Warning QA_LENGTH_OVERFLOW на UI-строке.
+        db.update_entry_text(
+            e2,
+            "Начать новую приключенческую визуальную новеллу прямо сейчас",
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.get_entry(e2).unwrap().qa_status, QaStatus::Warning);
+
+        // Агент создаёт правило length_ratio=8.0 -> предупреждение исчезает!
+        let (rule, cp_rule) = db
+            .upsert_qa_rule(
+                &QaSuppressionRuleInput {
+                    id: None,
+                    qa_code: "QA_LENGTH_OVERFLOW".into(),
+                    scope: "block_kind".into(),
+                    scope_value: Some("string".into()),
+                    pattern_type: "length_ratio".into(),
+                    pattern_value: "8.0".into(),
+                    reason: "Широкие кнопки в главном меню".into(),
+                    enabled: true,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rule.created_by, "agent");
+        assert_eq!(db.get_entry(e2).unwrap().qa_status, QaStatus::Ok);
+
+        // Откат чекпоинта правила возвращает предупреждение обратно!
+        db.rollback_checkpoint(cp_rule).unwrap();
+        db.recompute_all_qa().unwrap();
+        assert_eq!(db.get_entry(e2).unwrap().qa_status, QaStatus::Warning);
+
+        // 2. Предохранитель §5.1: агент НЕ может молча подавить Error (QA_VAR_MISMATCH) ни правилом, ни resolve!
+        db.update_entry_text(e0, "Доброе утро!", None).unwrap();
+        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Error);
+
+        assert!(db
+            .upsert_qa_rule(
+                &QaSuppressionRuleInput {
+                    id: None,
+                    qa_code: "QA_VAR_MISMATCH".into(),
+                    scope: "project".into(),
+                    scope_value: None,
+                    pattern_type: "always".into(),
+                    pattern_value: String::new(),
+                    reason: "cheat".into(),
+                    enabled: true,
+                },
+                true,
+                None,
+            )
+            .is_err());
+
+        let res_agent = db
+            .resolve_qa_issue(
+                e0,
+                "QA_VAR_MISMATCH",
+                QaAction::Ignore,
+                "skip var",
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res_agent.action, QaAction::NeedsHumanReview);
+        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Error);
+
+        // Человек может принудительно проигнорировать, но при следующем редактировании (rev++) QA снова сработает!
+        let res_human = db
+            .resolve_qa_issue(
+                e0,
+                "QA_VAR_MISMATCH",
+                QaAction::Ignore,
+                "намеренно",
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res_human.action, QaAction::Ignore);
+        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Ok);
+
+        db.update_entry_text(e0, "Доброе утро!!", None).unwrap();
+        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Error);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_sessions_subagents_and_batch_jobs_persist() {
+        let db = ProjectDb::open_in_memory().unwrap();
+        let main1 = db
+            .create_chat_session(
+                "Акт 1",
+                "main",
+                None,
+                None,
+                None,
+                Some("builtin_api"),
+                None,
+                Some("gpt-4o"),
+            )
+            .unwrap();
+        let main2 = db
+            .create_chat_session(
+                "Сборка Библии",
+                "main",
+                None,
+                None,
+                None,
+                Some("builtin_api"),
+                None,
+                None,
+            )
+            .unwrap();
+        let sub = db
+            .create_chat_session(
+                "Чанк 1/4 · sleepover",
+                "batch_worker",
+                Some(main1.id),
+                None,
+                None,
+                Some("builtin_api"),
+                None,
+                Some("gpt-4o"),
+            )
+            .unwrap();
+
+        db.append_chat_message(sub.id, None, "user", "Translate chunk 1", None, None)
+            .unwrap();
+        db.append_chat_message(
+            sub.id,
+            None,
+            "assistant",
+            "Done 25 lines",
+            Some("[\"stage_edits\"]"),
+            None,
+        )
+        .unwrap();
+
+        let sessions = db.list_chat_sessions().unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sub.parent_session_id, Some(main1.id));
+        let msgs = db.list_chat_messages(sub.id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, "assistant");
+
+        // Удаление родительской сессии каскадно удаляет дочерних субагентов.
+        db.delete_chat_session(main1.id).unwrap();
+        let remaining = db.list_chat_sessions().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, main2.id);
     }
 }

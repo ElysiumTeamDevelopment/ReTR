@@ -109,4 +109,17 @@ describe("useHotkeys (Stage 2)", () => {
     expect(useRetrStore.getState().inspectorOpen).toBe(true);
     expect(useRetrStore.getState().rightPanelTab).toBe("chat");
   });
+
+  it("Ctrl+K toggles inline edit bar for selected Workbench entry", () => {
+    useRetrStore.setState({
+      uiMode: "workbench",
+      selectedEntryId: 42,
+      inlineEditEntryId: null,
+    });
+    render(<Harness />);
+    pressKey({ ctrlKey: true, key: "k" });
+    expect(useRetrStore.getState().inlineEditEntryId).toBe(42);
+    pressKey({ ctrlKey: true, key: "k" });
+    expect(useRetrStore.getState().inlineEditEntryId).toBeNull();
+  });
 });

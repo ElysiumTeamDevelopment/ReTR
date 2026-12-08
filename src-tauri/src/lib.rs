@@ -28,6 +28,10 @@ pub struct AppState {
     pub jobs: Mutex<jobs::JobRegistry>,
     /// Активный открытый проект ReTR (`.retr/project.db`, Stage 2).
     pub retr: Mutex<Option<commands::retr::ActiveRetrProject>>,
+    /// Токены отмены активных чат-сессий агента (Stage 3).
+    pub chat_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
+    /// Токены отмены активных задач BatchEngine (Stage 3).
+    pub batch_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
     /// API-ключи: keyring в проде, память в тестах (ARCH §6.6).
     pub keys: Box<dyn keystore::KeyStore>,
     /// Кэш списков моделей: provider -> (момент, модели).
@@ -47,6 +51,8 @@ impl AppState {
             settings: Mutex::new(settings::SettingsStore::load(config_dir)),
             jobs: Mutex::new(jobs::JobRegistry::new()),
             retr: Mutex::new(None),
+            chat_cancels: Mutex::new(HashMap::new()),
+            batch_cancels: Mutex::new(HashMap::new()),
             keys,
             model_cache: Mutex::new(HashMap::new()),
             exiting: AtomicBool::new(false),
@@ -262,6 +268,32 @@ pub fn run() {
             commands::retr::retr_export_tl,
             commands::retr::retr_find_tm_exact,
             commands::retr::retr_open_in_explorer,
+            commands::agent::retr_endpoints_list,
+            commands::agent::retr_endpoint_upsert,
+            commands::agent::retr_endpoint_delete,
+            commands::agent::retr_endpoint_set_active,
+            commands::agent::retr_endpoint_key_set,
+            commands::agent::retr_endpoint_key_delete,
+            commands::agent::retr_endpoint_list_models,
+            commands::agent::retr_resolve_qa_issue,
+            commands::agent::retr_clear_qa_resolution,
+            commands::agent::retr_list_qa_rules,
+            commands::agent::retr_upsert_qa_rule,
+            commands::agent::retr_delete_qa_rule,
+            commands::agent::retr_list_sessions,
+            commands::agent::retr_create_session,
+            commands::agent::retr_rename_session,
+            commands::agent::retr_delete_session,
+            commands::agent::retr_list_messages,
+            commands::agent::retr_agent_send,
+            commands::agent::retr_agent_cancel,
+            commands::agent::retr_agent_build_bible,
+            commands::agent::retr_agent_inline_edit,
+            commands::agent::retr_batch_list,
+            commands::agent::retr_batch_start,
+            commands::agent::retr_batch_pause,
+            commands::agent::retr_batch_resume,
+            commands::agent::retr_batch_cancel,
             commands::app::app_about,
         ])
         .run(tauri::generate_context!())

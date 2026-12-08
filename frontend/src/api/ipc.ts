@@ -3,11 +3,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AboutOk,
+  ApiEndpoint,
   ApiKeyStatusOk,
+  BatchConfig,
+  BatchJobSummary,
   BibleMutationResult,
   BibleSnapshot,
   BibleWritePolicy,
   CharacterCard,
+  ChatMessageRow,
+  ChatSessionRow,
   CheckpointRow,
   ClearMarkersOk,
   CloseOk,
@@ -15,10 +20,13 @@ import type {
   DetectedLanguages,
   DocMeta,
   EditOk,
+  EndpointsListOk,
+  EntryAttachment,
   EntryFilter,
   EntryRow,
   ExportTlResult,
   GlossaryTermInput,
+  InlineEditResult,
   InsertOk,
   LanguagesOk,
   MarkerOk,
@@ -34,6 +42,11 @@ import type {
   ProjectPrepareOk,
   ProvidersOk,
   ProviderId,
+  QaAction,
+  QaResolveResult,
+  QaRuleMutationResult,
+  QaSuppressionRuleInput,
+  QaSuppressionRuleRow,
   ReasoningMode,
   RecentProjectEntry,
   RecentProjectSummary,
@@ -298,6 +311,123 @@ export const api = {
     call<TmMatch | null>("retr_find_tm_exact", { original_text: originalText }),
   retrOpenInExplorer: (path?: string | null) =>
     call<void>("retr_open_in_explorer", { path: path ?? null }),
+
+  // --- Stage 3: Unified API Endpoints, QA Rules, Multi-Sessions, Agent & Batch ---
+  retrEndpointsList: () => call<EndpointsListOk>("retr_endpoints_list"),
+  retrEndpointUpsert: (endpoint: ApiEndpoint, apiKey?: string | null) =>
+    call<EndpointsListOk>("retr_endpoint_upsert", { endpoint, api_key: apiKey ?? null }),
+  retrEndpointDelete: (id: string) => call<EndpointsListOk>("retr_endpoint_delete", { id }),
+  retrEndpointSetActive: (id: string | null) =>
+    call<EndpointsListOk>("retr_endpoint_set_active", { id }),
+  retrEndpointKeySet: (id: string, key: string) =>
+    call<EndpointsListOk>("retr_endpoint_key_set", { id, key }),
+  retrEndpointKeyDelete: (id: string) =>
+    call<EndpointsListOk>("retr_endpoint_key_delete", { id }),
+  retrEndpointListModels: (id: string) => call<string[]>("retr_endpoint_list_models", { id }),
+
+  retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
+    call<QaResolveResult>("retr_resolve_qa_issue", {
+      entry_id: entryId,
+      qa_code: qaCode,
+      action,
+      reason,
+    }),
+  retrClearQaResolution: (entryId: number, qaCode: string) =>
+    call<EntryRow>("retr_clear_qa_resolution", { entry_id: entryId, qa_code: qaCode }),
+  retrListQaRules: () => call<QaSuppressionRuleRow[]>("retr_list_qa_rules"),
+  retrUpsertQaRule: (rule: QaSuppressionRuleInput) =>
+    call<QaRuleMutationResult>("retr_upsert_qa_rule", { rule }),
+  retrDeleteQaRule: (ruleId: number) =>
+    call<QaRuleMutationResult>("retr_delete_qa_rule", { rule_id: ruleId }),
+
+  retrListSessions: () => call<ChatSessionRow[]>("retr_list_sessions"),
+  retrCreateSession: (
+    title: string,
+    opts?: { driverKind?: string; profileId?: string | null; model?: string | null },
+  ) =>
+    call<ChatSessionRow>("retr_create_session", {
+      title,
+      driver_kind: opts?.driverKind ?? "builtin_api",
+      profile_id: opts?.profileId ?? null,
+      model: opts?.model ?? null,
+    }),
+  retrRenameSession: (sessionId: number, title: string) =>
+    call<ChatSessionRow>("retr_rename_session", { session_id: sessionId, title }),
+  retrDeleteSession: (sessionId: number) =>
+    call<boolean>("retr_delete_session", { session_id: sessionId }),
+  retrListMessages: (sessionId: number) =>
+    call<ChatMessageRow[]>("retr_list_messages", { session_id: sessionId }),
+
+  retrAgentSend: (
+    sessionId: number,
+    prompt: string,
+    opts?: {
+      endpointId?: string | null;
+      model?: string | null;
+      attachments?: EntryAttachment[];
+    },
+  ) =>
+    call<void>("retr_agent_send", {
+      session_id: sessionId,
+      prompt,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+      attachments: opts?.attachments ?? [],
+    }),
+  retrAgentCancel: (sessionId: number) =>
+    call<boolean>("retr_agent_cancel", { session_id: sessionId }),
+  retrAgentBuildBible: (
+    sessionId: number,
+    opts?: { endpointId?: string | null; model?: string | null },
+  ) =>
+    call<void>("retr_agent_build_bible", {
+      session_id: sessionId,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+    }),
+  retrAgentInlineEdit: (
+    entryIds: number[],
+    instruction: string,
+    opts?: { endpointId?: string | null; model?: string | null },
+  ) =>
+    call<InlineEditResult>("retr_agent_inline_edit", {
+      entry_ids: entryIds,
+      instruction,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+    }),
+
+  retrBatchList: () => call<BatchJobSummary[]>("retr_batch_list"),
+  retrBatchStart: (
+    config: BatchConfig,
+    opts?: {
+      endpointId?: string | null;
+      model?: string | null;
+      parentSessionId?: number | null;
+    },
+  ) =>
+    call<BatchJobSummary>("retr_batch_start", {
+      config,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+      parent_session_id: opts?.parentSessionId ?? null,
+    }),
+  retrBatchPause: (jobId: number) => call<BatchJobSummary>("retr_batch_pause", { job_id: jobId }),
+  retrBatchResume: (
+    jobId: number,
+    opts?: {
+      endpointId?: string | null;
+      model?: string | null;
+      parentSessionId?: number | null;
+    },
+  ) =>
+    call<BatchJobSummary>("retr_batch_resume", {
+      job_id: jobId,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+      parent_session_id: opts?.parentSessionId ?? null,
+    }),
+  retrBatchCancel: (jobId: number) => call<BatchJobSummary>("retr_batch_cancel", { job_id: jobId }),
 };
 
 export type DocMetaEvent = { doc_id: number; meta: DocMeta };

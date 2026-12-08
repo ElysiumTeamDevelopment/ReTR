@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use retr_qa::{lint_entry, BlockKind, GlossaryTerm, QaInput};
+use retr_qa::{
+    lint_entry_with_rules, BlockKind, GlossaryTerm, QaInput, QaRuleContext, QaSuppressionRule,
+};
 use rusqlite::{params, OptionalExtension};
 
 use crate::error::{ProjectError, Result};
@@ -422,68 +424,142 @@ impl ProjectDb {
         Ok(cp_id)
     }
 
-    /// Пересчитывает QA по всем `entries` и всем `pending` `staged_edits` (например, после правки глоссария).
+    /// Пересчитывает QA по всем `entries` и всем `pending` `staged_edits`
+    /// (с учётом глоссария, проектных правил `qa_suppression_rules` и актуальных `qa_resolutions`).
     pub fn recompute_all_qa(&mut self) -> Result<usize> {
         let glossary: Vec<GlossaryTerm> = self
             .load_glossary_entries()?
             .iter()
             .map(GlossaryTerm::from)
             .collect();
+        let rules: Vec<QaSuppressionRule> = self
+            .list_qa_rules()?
+            .iter()
+            .map(QaSuppressionRule::from)
+            .collect();
+        let resolutions = self.load_all_active_resolutions()?;
 
         let tx = self.conn.transaction()?;
         let mut count = 0usize;
 
         {
+            struct EntryQaRow {
+                id: i64,
+                orig: String,
+                cur: String,
+                kind_s: String,
+                status_s: String,
+                scene_label: Option<String>,
+                speaker_tag: Option<String>,
+                file_rel_path: String,
+            }
             let mut select = tx.prepare(
-                "SELECT id, original_text, current_text, block_kind, review_status FROM entries",
+                "SELECT e.id, e.original_text, e.current_text, e.block_kind, e.review_status,
+                        e.scene_label, e.speaker_tag, f.rel_tl_path
+                 FROM entries e
+                 JOIN files f ON f.id = e.file_id",
             )?;
-            let rows: Vec<(i64, String, String, String, String)> = select
+            let rows: Vec<EntryQaRow> = select
                 .query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok(EntryQaRow {
+                        id: r.get(0)?,
+                        orig: r.get(1)?,
+                        cur: r.get(2)?,
+                        kind_s: r.get(3)?,
+                        status_s: r.get(4)?,
+                        scene_label: r.get(5)?,
+                        speaker_tag: r.get(6)?,
+                        file_rel_path: r.get(7)?,
+                    })
                 })?
                 .collect::<std::result::Result<_, _>>()?;
             drop(select);
 
             let mut upd =
                 tx.prepare("UPDATE entries SET qa_status = ?1, qa_json = ?2 WHERE id = ?3")?;
-            for (id, orig, cur, kind_s, status_s) in rows {
-                let qa = lint_entry(&QaInput {
-                    original_text: &orig,
-                    translated_text: &cur,
-                    block_kind: BlockKind::parse(&kind_s),
-                    glossary: &glossary,
-                    allow_empty: ReviewStatus::parse(&status_s) == ReviewStatus::Untranslated,
-                });
+            for row in rows {
+                let bk = BlockKind::parse(&row.kind_s);
+                let resolved = resolutions.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+                let qa = lint_entry_with_rules(
+                    &QaInput {
+                        original_text: &row.orig,
+                        translated_text: &row.cur,
+                        block_kind: bk,
+                        glossary: &glossary,
+                        allow_empty: ReviewStatus::parse(&row.status_s)
+                            == ReviewStatus::Untranslated,
+                    },
+                    &QaRuleContext {
+                        file_rel_path: Some(&row.file_rel_path),
+                        scene_label: row.scene_label.as_deref(),
+                        speaker_tag: row.speaker_tag.as_deref(),
+                        block_kind: Some(bk),
+                    },
+                    &rules,
+                    resolved,
+                );
                 let qa_json = serde_json::to_string(&qa.issues)?;
-                upd.execute(params![qa.status.as_str(), qa_json, id])?;
+                upd.execute(params![qa.status.as_str(), qa_json, row.id])?;
                 count += 1;
             }
         }
 
         {
+            struct StagedQaRow {
+                sid: i64,
+                orig: String,
+                prop: String,
+                kind_s: String,
+                scene_label: Option<String>,
+                speaker_tag: Option<String>,
+                file_rel_path: String,
+            }
             let mut select = tx.prepare(
-                "SELECT s.id, e.original_text, s.proposed_text, e.block_kind
+                "SELECT s.id, e.original_text, s.proposed_text, e.block_kind,
+                        e.scene_label, e.speaker_tag, f.rel_tl_path
                  FROM staged_edits s
                  JOIN entries e ON e.id = s.entry_id
+                 JOIN files f ON f.id = e.file_id
                  WHERE s.state = 'pending'",
             )?;
-            let rows: Vec<(i64, String, String, String)> = select
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            let rows: Vec<StagedQaRow> = select
+                .query_map([], |r| {
+                    Ok(StagedQaRow {
+                        sid: r.get(0)?,
+                        orig: r.get(1)?,
+                        prop: r.get(2)?,
+                        kind_s: r.get(3)?,
+                        scene_label: r.get(4)?,
+                        speaker_tag: r.get(5)?,
+                        file_rel_path: r.get(6)?,
+                    })
+                })?
                 .collect::<std::result::Result<_, _>>()?;
             drop(select);
 
             let mut upd =
                 tx.prepare("UPDATE staged_edits SET qa_status = ?1, qa_json = ?2 WHERE id = ?3")?;
-            for (sid, orig, prop, kind_s) in rows {
-                let qa = lint_entry(&QaInput {
-                    original_text: &orig,
-                    translated_text: &prop,
-                    block_kind: BlockKind::parse(&kind_s),
-                    glossary: &glossary,
-                    allow_empty: false,
-                });
+            for row in rows {
+                let bk = BlockKind::parse(&row.kind_s);
+                let qa = lint_entry_with_rules(
+                    &QaInput {
+                        original_text: &row.orig,
+                        translated_text: &row.prop,
+                        block_kind: bk,
+                        glossary: &glossary,
+                        allow_empty: false,
+                    },
+                    &QaRuleContext {
+                        file_rel_path: Some(&row.file_rel_path),
+                        scene_label: row.scene_label.as_deref(),
+                        speaker_tag: row.speaker_tag.as_deref(),
+                        block_kind: Some(bk),
+                    },
+                    &rules,
+                    &[],
+                );
                 let qa_json = serde_json::to_string(&qa.issues)?;
-                upd.execute(params![qa.status.as_str(), qa_json, sid])?;
+                upd.execute(params![qa.status.as_str(), qa_json, row.sid])?;
                 count += 1;
             }
         }

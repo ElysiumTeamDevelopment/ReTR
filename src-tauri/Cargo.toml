@@ -32,6 +32,8 @@ rpy-rpa = { workspace = true }
 rpy-ai = { workspace = true }
 retr-qa = { workspace = true }
 retr-project = { workspace = true }
+retr-mcp = { workspace = true }
+retr-agent = { workspace = true }
 
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }

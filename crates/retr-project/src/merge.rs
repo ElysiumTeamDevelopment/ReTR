@@ -2,13 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use retr_qa::{lint_entry, BlockKind, GlossaryTerm, QaInput, QaStatus};
+use retr_qa::{
+    lint_entry, lint_entry_with_rules, BlockKind, GlossaryTerm, QaInput, QaRuleContext, QaStatus,
+    QaSuppressionRule,
+};
 use rusqlite::{params, OptionalExtension};
 
 use crate::error::{ProjectError, Result};
 use crate::model::{
-    CharacterCard, CheckpointRow, GlossaryEntry, MergeReport, MergeScope, RejectTarget,
-    ReviewStatus, StageEditInput, StageEditOutcome, StageEditsReport,
+    CharacterCard, CheckpointRow, GlossaryEntry, MergeReport, MergeScope, QaSuppressionRuleRow,
+    RejectTarget, ReviewStatus, StageEditInput, StageEditOutcome, StageEditsReport,
 };
 use crate::{normalize_tm_key, now_ts, ProjectDb};
 
@@ -27,14 +30,41 @@ impl ProjectDb {
             .iter()
             .map(GlossaryTerm::from)
             .collect();
+        let rules: Vec<QaSuppressionRule> = self
+            .list_qa_rules()?
+            .iter()
+            .map(QaSuppressionRule::from)
+            .collect();
         let now = now_ts();
         let tx = self.conn.transaction()?;
 
-        let (file_id, orig, block_kind_s, old_rev): (i64, String, String, i64) = tx
+        let (file_id, orig, block_kind_s, old_rev, scene_label, speaker_tag, file_rel_path): (
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = tx
             .query_row(
-                "SELECT file_id, original_text, block_kind, rev FROM entries WHERE id = ?1",
+                "SELECT e.file_id, e.original_text, e.block_kind, e.rev,
+                        e.scene_label, e.speaker_tag, f.rel_tl_path
+                 FROM entries e
+                 JOIN files f ON f.id = e.file_id
+                 WHERE e.id = ?1",
                 [entry_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| ProjectError::NotFound(format!("entry {entry_id}")))?;
@@ -47,13 +77,24 @@ impl ProjectDb {
             }
         });
 
-        let qa = lint_entry(&QaInput {
-            original_text: &orig,
-            translated_text: new_text,
-            block_kind: BlockKind::parse(&block_kind_s),
-            glossary: &glossary,
-            allow_empty: status == ReviewStatus::Untranslated,
-        });
+        let bk = BlockKind::parse(&block_kind_s);
+        let qa = lint_entry_with_rules(
+            &QaInput {
+                original_text: &orig,
+                translated_text: new_text,
+                block_kind: bk,
+                glossary: &glossary,
+                allow_empty: status == ReviewStatus::Untranslated,
+            },
+            &QaRuleContext {
+                file_rel_path: Some(&file_rel_path),
+                scene_label: scene_label.as_deref(),
+                speaker_tag: speaker_tag.as_deref(),
+                block_kind: Some(bk),
+            },
+            &rules,
+            &[],
+        );
         let qa_json = serde_json::to_string(&qa.issues)?;
         let new_rev = old_rev + 1;
 
@@ -112,16 +153,41 @@ impl ProjectDb {
             .iter()
             .map(GlossaryTerm::from)
             .collect();
+        let rules: Vec<QaSuppressionRule> = self
+            .list_qa_rules()?
+            .iter()
+            .map(QaSuppressionRule::from)
+            .collect();
         let now = now_ts();
         let mut report = StageEditsReport::default();
 
         let tx = self.conn.transaction()?;
         for edit in edits {
-            let (orig, block_kind_s, cur_rev): (String, String, i64) = tx
+            let (orig, block_kind_s, cur_rev, scene_label, speaker_tag, file_rel_path): (
+                String,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                String,
+            ) = tx
                 .query_row(
-                    "SELECT original_text, block_kind, rev FROM entries WHERE id = ?1",
+                    "SELECT e.original_text, e.block_kind, e.rev,
+                            e.scene_label, e.speaker_tag, f.rel_tl_path
+                     FROM entries e
+                     JOIN files f ON f.id = e.file_id
+                     WHERE e.id = ?1",
                     [edit.entry_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or_else(|| ProjectError::NotFound(format!("entry {}", edit.entry_id)))?;
@@ -139,13 +205,24 @@ impl ProjectDb {
                 0
             };
 
-            let qa = lint_entry(&QaInput {
-                original_text: &orig,
-                translated_text: &edit.proposed_text,
-                block_kind: BlockKind::parse(&block_kind_s),
-                glossary: &glossary,
-                allow_empty: false,
-            });
+            let bk = BlockKind::parse(&block_kind_s);
+            let qa = lint_entry_with_rules(
+                &QaInput {
+                    original_text: &orig,
+                    translated_text: &edit.proposed_text,
+                    block_kind: bk,
+                    glossary: &glossary,
+                    allow_empty: false,
+                },
+                &QaRuleContext {
+                    file_rel_path: Some(&file_rel_path),
+                    scene_label: scene_label.as_deref(),
+                    speaker_tag: speaker_tag.as_deref(),
+                    block_kind: Some(bk),
+                },
+                &rules,
+                &[],
+            );
             let qa_json = serde_json::to_string(&qa.issues)?;
 
             tx.execute(
@@ -799,6 +876,44 @@ impl ProjectDb {
                             )?;
                         } else {
                             tx.execute("DELETE FROM glossary WHERE source_term = ?1", [&item_key])?;
+                        }
+                        restored += 1;
+                    }
+                    "qa_rule" => {
+                        if let Some(ref bj) = before_json {
+                            let r: QaSuppressionRuleRow = serde_json::from_str(bj)?;
+                            tx.execute(
+                                "INSERT INTO qa_suppression_rules (
+                                    id, qa_code, scope, scope_value, pattern_type, pattern_value,
+                                    reason, enabled, created_by, run_id, created_at
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                 ON CONFLICT(id) DO UPDATE SET
+                                    qa_code = excluded.qa_code,
+                                    scope = excluded.scope,
+                                    scope_value = excluded.scope_value,
+                                    pattern_type = excluded.pattern_type,
+                                    pattern_value = excluded.pattern_value,
+                                    reason = excluded.reason,
+                                    enabled = excluded.enabled",
+                                params![
+                                    r.id,
+                                    r.qa_code,
+                                    r.scope,
+                                    r.scope_value,
+                                    r.pattern_type,
+                                    r.pattern_value,
+                                    r.reason,
+                                    i64::from(r.enabled),
+                                    r.created_by,
+                                    r.run_id,
+                                    r.created_at
+                                ],
+                            )?;
+                        } else if let Ok(rule_id) = item_key.parse::<i64>() {
+                            tx.execute(
+                                "DELETE FROM qa_suppression_rules WHERE id = ?1",
+                                [rule_id],
+                            )?;
                         }
                         restored += 1;
                     }

@@ -1,0 +1,13 @@
+//! ReTR MCP Server (`crates/retr-mcp`, RETR_ARCH §6).
+//!
+//! Единый предметный API из 13 инструментов для встроенного `BuiltinApiDriver` (in-process)
+//! и внешних harness'ов (локальный Streamable HTTP `127.0.0.1:<port>` + stdio-мост).
+
+pub mod http_server;
+pub mod service;
+pub mod stdio_bridge;
+pub mod tools;
+
+pub use http_server::{McpHttpHandle, McpHttpServer};
+pub use service::{BatchTriggerRequest, McpService};
+pub use tools::tool_definitions;

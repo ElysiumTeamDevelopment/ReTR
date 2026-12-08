@@ -3193,10 +3193,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "retr-agent"
+version = "0.99.0"
+dependencies = [
+ "retr-mcp",
+ "retr-project",
+ "retr-qa",
+ "rpy-ai",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "retr-app"
 version = "0.99.0"
 dependencies = [
  "keyring",
+ "retr-agent",
+ "retr-mcp",
  "retr-project",
  "retr-qa",
  "rpy-ai",
@@ -3218,10 +3236,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "retr-mcp"
+version = "0.99.0"
+dependencies = [
+ "regex",
+ "reqwest 0.12.28",
+ "retr-project",
+ "retr-qa",
+ "rpy-ai",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "retr-project"
 version = "0.99.0"
 dependencies = [
  "hex",
+ "regex",
  "retr-qa",
  "rpy-core",
  "rusqlite",

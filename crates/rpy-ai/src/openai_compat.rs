@@ -167,7 +167,7 @@ fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_
     body
 }
 
-fn normalize_base_url(url: &str) -> String {
+pub(crate) fn normalize_base_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     trimmed
         .strip_suffix("/v1")

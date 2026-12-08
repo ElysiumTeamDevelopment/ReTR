@@ -1,0 +1,375 @@
+//! Персистентные мульти-сессии чата (`chat_sessions`), полные транскрипты субагентов
+//! (`chat_messages`) и очередь `batch_jobs` / `batch_chunks` (RETR_ARCH §4, §7.3, §8.2).
+
+use rusqlite::{params, OptionalExtension};
+
+use crate::error::{ProjectError, Result};
+use crate::model::{BatchChunkRow, BatchJobSummary, ChatMessageRow, ChatSessionRow};
+use crate::{now_ts, ProjectDb};
+
+fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSessionRow> {
+    Ok(ChatSessionRow {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        kind: r.get(2)?,
+        parent_session_id: r.get(3)?,
+        batch_job_id: r.get(4)?,
+        batch_chunk_id: r.get(5)?,
+        driver_kind: r.get(6)?,
+        profile_id: r.get(7)?,
+        model: r.get(8)?,
+        external_session_id: r.get(9)?,
+        status: r.get(10)?,
+        tokens_in: r.get(11)?,
+        tokens_out: r.get(12)?,
+        context_used: r.get(13)?,
+        context_limit: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+    })
+}
+
+impl ProjectDb {
+    /// Создаёт новую сессию чата (`main`, `subagent` или `batch_worker`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_chat_session(
+        &self,
+        title: &str,
+        kind: &str,
+        parent_session_id: Option<i64>,
+        batch_job_id: Option<i64>,
+        batch_chunk_id: Option<i64>,
+        driver_kind: Option<&str>,
+        profile_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<ChatSessionRow> {
+        let now = now_ts();
+        let clean_title = if title.trim().is_empty() {
+            "Новая сессия"
+        } else {
+            title.trim()
+        };
+        self.conn.execute(
+            "INSERT INTO chat_sessions (
+                title, kind, parent_session_id, batch_job_id, batch_chunk_id,
+                driver_kind, profile_id, model, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'idle', ?9, ?9)",
+            params![
+                clean_title,
+                kind,
+                parent_session_id,
+                batch_job_id,
+                batch_chunk_id,
+                driver_kind,
+                profile_id,
+                model,
+                now
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_chat_session(id)
+    }
+
+    pub fn get_chat_session(&self, session_id: i64) -> Result<ChatSessionRow> {
+        self.conn
+            .query_row(
+                "SELECT id, title, kind, parent_session_id, batch_job_id, batch_chunk_id,
+                        driver_kind, profile_id, model, external_session_id, status,
+                        tokens_in, tokens_out, context_used, context_limit, created_at, updated_at
+                 FROM chat_sessions WHERE id = ?1",
+                [session_id],
+                map_session,
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("chat_session #{session_id}")))
+    }
+
+    /// Список всех сессий проекта (основные + дочерние субагенты/воркеры).
+    pub fn list_chat_sessions(&self) -> Result<Vec<ChatSessionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, kind, parent_session_id, batch_job_id, batch_chunk_id,
+                    driver_kind, profile_id, model, external_session_id, status,
+                    tokens_in, tokens_out, context_used, context_limit, created_at, updated_at
+             FROM chat_sessions
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_session)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn rename_chat_session(&self, session_id: i64, title: &str) -> Result<ChatSessionRow> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(ProjectError::InvalidArgument(
+                "название сессии не может быть пустым".to_string(),
+            ));
+        }
+        let now = now_ts();
+        let n = self.conn.execute(
+            "UPDATE chat_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, now, session_id],
+        )?;
+        if n == 0 {
+            return Err(ProjectError::NotFound(format!(
+                "chat_session #{session_id}"
+            )));
+        }
+        self.get_chat_session(session_id)
+    }
+
+    pub fn delete_chat_session(&self, session_id: i64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM chat_sessions WHERE id = ?1", [session_id])?;
+        Ok(n > 0)
+    }
+
+    /// Обновляет статус и счётчики токенов/контекста сессии.
+    pub fn update_chat_session_telemetry(
+        &self,
+        session_id: i64,
+        status: &str,
+        add_tokens_in: i64,
+        add_tokens_out: i64,
+        context_used: Option<i64>,
+        context_limit: Option<i64>,
+    ) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "UPDATE chat_sessions
+             SET status = ?1,
+                 tokens_in = tokens_in + ?2,
+                 tokens_out = tokens_out + ?3,
+                 context_used = COALESCE(?4, context_used),
+                 context_limit = COALESCE(?5, context_limit),
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![
+                status,
+                add_tokens_in,
+                add_tokens_out,
+                context_used,
+                context_limit,
+                now,
+                session_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Добавляет сообщение в историю сессии (`chat_messages`) и обновляет `chat_sessions.updated_at`.
+    pub fn append_chat_message(
+        &self,
+        session_id: i64,
+        run_id: Option<i64>,
+        role: &str,
+        content: &str,
+        tool_calls_json: Option<&str>,
+        attachments_json: Option<&str>,
+    ) -> Result<ChatMessageRow> {
+        let now = now_ts();
+        self.conn.execute(
+            "INSERT INTO chat_messages (
+                session_id, run_id, role, content, tool_calls_json, attachments_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                run_id,
+                role,
+                content,
+                tool_calls_json,
+                attachments_json,
+                now
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        Ok(ChatMessageRow {
+            id,
+            session_id,
+            run_id,
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls_json: tool_calls_json.map(ToString::to_string),
+            attachments_json: attachments_json.map(ToString::to_string),
+            created_at: now,
+        })
+    }
+
+    /// Возвращает все сообщения указанной сессии (или чата субагента) по порядку.
+    pub fn list_chat_messages(&self, session_id: i64) -> Result<Vec<ChatMessageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, run_id, role, content, tool_calls_json, attachments_json, created_at
+             FROM chat_messages
+             WHERE session_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([session_id], |r| {
+                Ok(ChatMessageRow {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    run_id: r.get(2)?,
+                    role: r.get(3)?,
+                    content: r.get(4)?,
+                    tool_calls_json: r.get(5)?,
+                    attachments_json: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ── Batch Jobs & Chunks (RETR_ARCH §4, §7.3) ─────────────────────────────
+
+    /// Создаёт задачу массового перевода `batch_jobs` вместе с упорядоченными `batch_chunks`.
+    pub fn create_batch_job(
+        &mut self,
+        driver_kind: &str,
+        profile_id: Option<&str>,
+        model: Option<&str>,
+        config_json: &str,
+        chunks: &[(i64, Option<String>, Vec<i64>)],
+    ) -> Result<BatchJobSummary> {
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO batch_jobs (driver_kind, profile_id, model, status, config_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?5)",
+            params![driver_kind, profile_id, model, config_json, now],
+        )?;
+        let job_id = tx.last_insert_rowid();
+        for (file_id, scene_label, entry_ids) in chunks {
+            let ids_json = serde_json::to_string(entry_ids)?;
+            tx.execute(
+                "INSERT INTO batch_chunks (job_id, file_id, scene_label, entry_ids_json, status, attempts, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5)",
+                params![job_id, file_id, scene_label, ids_json, now],
+            )?;
+        }
+        tx.commit()?;
+        self.get_batch_job(job_id)
+    }
+
+    pub fn get_batch_job(&self, job_id: i64) -> Result<BatchJobSummary> {
+        self.conn
+            .query_row(
+                "SELECT j.id, j.driver_kind, j.profile_id, j.model, j.status, j.config_json,
+                        j.created_at, j.updated_at,
+                        (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id),
+                        (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status = 'done'),
+                        (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status IN ('running', 'qa_retry')),
+                        (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status = 'failed')
+                 FROM batch_jobs j WHERE j.id = ?1",
+                [job_id],
+                |r| {
+                    Ok(BatchJobSummary {
+                        id: r.get(0)?,
+                        driver_kind: r.get(1)?,
+                        profile_id: r.get(2)?,
+                        model: r.get(3)?,
+                        status: r.get(4)?,
+                        config_json: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        total_chunks: r.get::<_, i64>(8)? as usize,
+                        done_chunks: r.get::<_, i64>(9)? as usize,
+                        running_chunks: r.get::<_, i64>(10)? as usize,
+                        failed_chunks: r.get::<_, i64>(11)? as usize,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("batch_job #{job_id}")))
+    }
+
+    pub fn list_batch_jobs(&self, limit: usize) -> Result<Vec<BatchJobSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT j.id, j.driver_kind, j.profile_id, j.model, j.status, j.config_json,
+                    j.created_at, j.updated_at,
+                    (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id),
+                    (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status = 'done'),
+                    (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status IN ('running', 'qa_retry')),
+                    (SELECT COUNT(*) FROM batch_chunks c WHERE c.job_id = j.id AND c.status = 'failed')
+             FROM batch_jobs j
+             ORDER BY j.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok(BatchJobSummary {
+                    id: r.get(0)?,
+                    driver_kind: r.get(1)?,
+                    profile_id: r.get(2)?,
+                    model: r.get(3)?,
+                    status: r.get(4)?,
+                    config_json: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    total_chunks: r.get::<_, i64>(8)? as usize,
+                    done_chunks: r.get::<_, i64>(9)? as usize,
+                    running_chunks: r.get::<_, i64>(10)? as usize,
+                    failed_chunks: r.get::<_, i64>(11)? as usize,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_batch_chunks(&self, job_id: i64) -> Result<Vec<BatchChunkRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job_id, file_id, scene_label, entry_ids_json, status, attempts, last_error, updated_at
+             FROM batch_chunks WHERE job_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([job_id], |r| {
+                let ids_json: String = r.get(4)?;
+                let entry_ids: Vec<i64> = serde_json::from_str(&ids_json).unwrap_or_default();
+                Ok(BatchChunkRow {
+                    id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    file_id: r.get(2)?,
+                    scene_label: r.get(3)?,
+                    entry_ids,
+                    status: r.get(5)?,
+                    attempts: r.get(6)?,
+                    last_error: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_batch_job_status(&self, job_id: i64, status: &str) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "UPDATE batch_jobs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_batch_chunk(
+        &self,
+        chunk_id: i64,
+        status: &str,
+        attempts: i64,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "UPDATE batch_chunks
+             SET status = ?1, attempts = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![status, attempts, last_error, now, chunk_id],
+        )?;
+        Ok(())
+    }
+}

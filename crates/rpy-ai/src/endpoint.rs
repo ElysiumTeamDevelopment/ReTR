@@ -1,0 +1,1096 @@
+//! Единый профиль `API Endpoint` с поддержкой OpenAI-compatible, Google Gemini Native
+//! и Anthropic Messages (SSE-стриминг, tool calling, usage, локальные модели без ключа — RETR_ARCH §7.1).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::http::api_client;
+use crate::openai_compat::normalize_base_url;
+use crate::provider::{
+    classify_body_error, classify_response_error, classify_transport_error, AiError, Reasoning,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    OpenAiCompat,
+    GeminiNative,
+    Anthropic,
+}
+
+fn default_concurrency() -> u8 {
+    2
+}
+
+fn default_delay_ms() -> u64 {
+    200
+}
+
+/// Профиль подключения LLM (`Settings.api_endpoints`, ключ хранится строго в OS Keyring как `endpoint:<id>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpoint {
+    pub id: String,
+    pub name: String,
+    pub protocol: ApiProtocol,
+    pub base_url: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub reasoning: Reasoning,
+    #[serde(default = "default_concurrency")]
+    pub max_concurrency: u8,
+    #[serde(default = "default_delay_ms")]
+    pub request_delay_ms: u64,
+}
+
+/// Описание инструмента (MCP tool -> LLM tool calling).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// Вызов инструмента от LLM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Сообщение в унифицированном диалоге `EndpointClient`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum LlmMessage {
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    Assistant {
+        content: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LlmResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: TokenUsage,
+}
+
+pub struct EndpointClient {
+    client: reqwest::Client,
+    endpoint: ApiEndpoint,
+    api_key: Option<String>,
+}
+
+impl EndpointClient {
+    pub fn new(endpoint: ApiEndpoint, api_key: Option<String>) -> Self {
+        let key = api_key.and_then(|k| {
+            let t = k.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+        Self {
+            client: api_client().clone(),
+            endpoint,
+            api_key: key,
+        }
+    }
+
+    pub fn endpoint(&self) -> &ApiEndpoint {
+        &self.endpoint
+    }
+
+    /// Список доступных моделей эндпоинта.
+    pub async fn list_models(&self) -> Result<Vec<String>, AiError> {
+        match self.endpoint.protocol {
+            ApiProtocol::OpenAiCompat => self.list_openai_models().await,
+            ApiProtocol::GeminiNative => self.list_gemini_models().await,
+            ApiProtocol::Anthropic => self.list_anthropic_models().await,
+        }
+    }
+
+    async fn list_openai_models(&self) -> Result<Vec<String>, AiError> {
+        let base = normalize_base_url(&self.endpoint.base_url);
+        let url = format!("{base}/v1/models");
+        let mut req = self.client.get(&url);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.text().await.map_err(classify_body_error)?;
+        if !status.is_success() {
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &body,
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| AiError::Other(format!("invalid models response: {e}")))?;
+        let mut models: Vec<String> = parsed
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        Ok(models)
+    }
+
+    async fn list_gemini_models(&self) -> Result<Vec<String>, AiError> {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let base = if base.is_empty() {
+            crate::gemini::DEFAULT_BASE_URL
+        } else {
+            base
+        };
+        let key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| AiError::Auth("Gemini API key is not configured".into()))?;
+        let url = format!("{base}/models?pageSize=1000");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+            .map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.text().await.map_err(classify_body_error)?;
+        if !status.is_success() {
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &body,
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| AiError::Other(format!("invalid gemini models response: {e}")))?;
+        let mut models: Vec<String> = parsed
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| {
+                        m.get("supportedGenerationMethods")
+                            .and_then(|g| g.as_array())
+                            .is_some_and(|methods| {
+                                methods
+                                    .iter()
+                                    .any(|x| x.as_str() == Some("generateContent"))
+                            })
+                    })
+                    .filter_map(|m| {
+                        m.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        Ok(models)
+    }
+
+    async fn list_anthropic_models(&self) -> Result<Vec<String>, AiError> {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let base = if base.is_empty() {
+            "https://api.anthropic.com"
+        } else {
+            base
+        };
+        let key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| AiError::Auth("Anthropic API key is not configured".into()))?;
+        let url = format!("{base}/v1/models");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+            .map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.text().await.map_err(classify_body_error)?;
+        if !status.is_success() {
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &body,
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| AiError::Other(format!("invalid anthropic models response: {e}")))?;
+        let mut models: Vec<String> = parsed
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        Ok(models)
+    }
+
+    /// Унифицированный чат с tool calling и SSE-стримингом по выбранному протоколу.
+    pub async fn chat_stream<F>(
+        &self,
+        model_override: Option<&str>,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        on_delta: F,
+    ) -> Result<LlmResponse, AiError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.endpoint.default_model.trim());
+        if model.is_empty() {
+            return Err(AiError::ModelNotFound(
+                "model is not specified for API endpoint".into(),
+            ));
+        }
+
+        if self.endpoint.request_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(
+                self.endpoint.request_delay_ms.min(500),
+            ))
+            .await;
+        }
+
+        match self.endpoint.protocol {
+            ApiProtocol::OpenAiCompat => self.chat_openai(model, messages, tools, on_delta).await,
+            ApiProtocol::GeminiNative => self.chat_gemini(model, messages, tools, on_delta).await,
+            ApiProtocol::Anthropic => self.chat_anthropic(model, messages, tools, on_delta).await,
+        }
+    }
+
+    async fn chat_openai<F>(
+        &self,
+        model: &str,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        mut on_delta: F,
+    ) -> Result<LlmResponse, AiError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let base = normalize_base_url(&self.endpoint.base_url);
+        let url = format!("{base}/v1/chat/completions");
+
+        let api_msgs: Vec<Value> = messages
+            .iter()
+            .map(|m| match m {
+                LlmMessage::System { content } => json!({ "role": "system", "content": content }),
+                LlmMessage::User { content } => json!({ "role": "user", "content": content }),
+                LlmMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    let mut obj = json!({ "role": "assistant", "content": content });
+                    if !tool_calls.is_empty() {
+                        let tcs: Vec<Value> = tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments.to_string(),
+                                    }
+                                })
+                            })
+                            .collect();
+                        obj["tool_calls"] = Value::Array(tcs);
+                    }
+                    obj
+                }
+                LlmMessage::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": content,
+                }),
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": model,
+            "messages": api_msgs,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if !tools.is_empty() {
+            let api_tools: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(api_tools);
+        }
+        match self.endpoint.reasoning {
+            Reasoning::Auto => {}
+            Reasoning::Off => {
+                body["reasoning_effort"] = json!("none");
+            }
+            Reasoning::Low => {
+                body["reasoning_effort"] = json!("low");
+            }
+            Reasoning::Medium => {
+                body["reasoning_effort"] = json!("medium");
+            }
+            Reasoning::High => {
+                body["reasoning_effort"] = json!("high");
+            }
+        }
+
+        let mut req = self.client.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let mut resp = req.send().await.map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() {
+            let err_body = resp.text().await.map_err(classify_body_error)?;
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &err_body,
+            ));
+        }
+
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Если локальный сервер проигнорировал `stream: true` и вернул обычный JSON — разбираем его штатно.
+        if content_type.contains("application/json") && !content_type.contains("event-stream") {
+            let raw = resp.text().await.map_err(classify_body_error)?;
+            let parsed: Value = serde_json::from_str(&raw)
+                .map_err(|e| AiError::Other(format!("invalid openai response: {e}")))?;
+            return parse_openai_non_stream(&parsed, &mut on_delta);
+        }
+
+        let mut full_text = String::new();
+        let mut usage = TokenUsage::default();
+        let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut buf = String::new();
+
+        while let Some(chunk) = resp.chunk().await.map_err(classify_body_error)? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if line.is_empty() || !line.starts_with("data:") {
+                    continue;
+                }
+                let data = line.trim_start_matches("data:").trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(u) = v.get("usage") {
+                    if let Some(pi) = u.get("prompt_tokens").and_then(|x| x.as_i64()) {
+                        usage.input_tokens = pi;
+                    }
+                    if let Some(po) = u.get("completion_tokens").and_then(|x| x.as_i64()) {
+                        usage.output_tokens = po;
+                    }
+                }
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"))
+                {
+                    if let Some(txt) = delta.get("content").and_then(|x| x.as_str()) {
+                        if !txt.is_empty() {
+                            full_text.push_str(txt);
+                            on_delta(txt);
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                        for tc in tcs {
+                            let idx =
+                                tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            let entry = tc_acc.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                                entry.0.push_str(id);
+                            }
+                            if let Some(f) = tc.get("function") {
+                                if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                                    entry.1.push_str(name);
+                                }
+                                if let Some(args) = f.get("arguments").and_then(|x| x.as_str()) {
+                                    entry.2.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let tool_calls = tc_acc
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, args_str))| {
+                let arguments = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                ToolCall {
+                    id: if id.is_empty() {
+                        format!("call_{idx}")
+                    } else {
+                        id
+                    },
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        Ok(LlmResponse {
+            text: full_text,
+            tool_calls,
+            usage,
+        })
+    }
+
+    async fn chat_gemini<F>(
+        &self,
+        model: &str,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        mut on_delta: F,
+    ) -> Result<LlmResponse, AiError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let base = if base.is_empty() {
+            crate::gemini::DEFAULT_BASE_URL
+        } else {
+            base
+        };
+        let key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| AiError::Auth("Gemini API key is not configured".into()))?;
+        let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
+
+        let mut system_parts: Vec<Value> = Vec::new();
+        let mut contents: Vec<Value> = Vec::new();
+        for m in messages {
+            match m {
+                LlmMessage::System { content } => system_parts.push(json!({ "text": content })),
+                LlmMessage::User { content } => contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": content }],
+                })),
+                LlmMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    let mut parts = Vec::new();
+                    if !content.is_empty() {
+                        parts.push(json!({ "text": content }));
+                    }
+                    for tc in tool_calls {
+                        parts.push(json!({
+                            "functionCall": { "name": tc.name, "args": tc.arguments }
+                        }));
+                    }
+                    if !parts.is_empty() {
+                        contents.push(json!({ "role": "model", "parts": parts }));
+                    }
+                }
+                LlmMessage::ToolResult { name, content, .. } => {
+                    let resp_val: Value = serde_json::from_str(content)
+                        .unwrap_or_else(|_| json!({ "output": content }));
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{
+                            "functionResponse": {
+                                "name": name,
+                                "response": { "result": resp_val }
+                            }
+                        }]
+                    }));
+                }
+            }
+        }
+
+        let mut body = json!({ "contents": contents });
+        if !system_parts.is_empty() {
+            body["systemInstruction"] = json!({ "parts": system_parts });
+        }
+        if !tools.is_empty() {
+            let decls: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        }
+
+        let mut resp = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() {
+            let err_body = resp.text().await.map_err(classify_body_error)?;
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &err_body,
+            ));
+        }
+
+        let mut full_text = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage = TokenUsage::default();
+        let mut buf = String::new();
+        let mut call_seq = 1usize;
+
+        while let Some(chunk) = resp.chunk().await.map_err(classify_body_error)? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if line.is_empty() || !line.starts_with("data:") {
+                    continue;
+                }
+                let data = line.trim_start_matches("data:").trim();
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(u) = v.get("usageMetadata") {
+                    if let Some(pi) = u.get("promptTokenCount").and_then(|x| x.as_i64()) {
+                        usage.input_tokens = pi;
+                    }
+                    if let Some(po) = u.get("candidatesTokenCount").and_then(|x| x.as_i64()) {
+                        usage.output_tokens = po;
+                    }
+                }
+                if let Some(parts) = v
+                    .get("candidates")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                {
+                    for p in parts {
+                        if p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
+                        if let Some(txt) = p.get("text").and_then(|t| t.as_str()) {
+                            if !txt.is_empty() {
+                                full_text.push_str(txt);
+                                on_delta(txt);
+                            }
+                        }
+                        if let Some(fc) = p.get("functionCall") {
+                            if let Some(name) = fc.get("name").and_then(|n| n.as_str()) {
+                                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                tool_calls.push(ToolCall {
+                                    id: format!("gemini_call_{call_seq}"),
+                                    name: name.to_string(),
+                                    arguments: args,
+                                });
+                                call_seq += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(LlmResponse {
+            text: full_text,
+            tool_calls,
+            usage,
+        })
+    }
+
+    async fn chat_anthropic<F>(
+        &self,
+        model: &str,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        mut on_delta: F,
+    ) -> Result<LlmResponse, AiError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let base = if base.is_empty() {
+            "https://api.anthropic.com"
+        } else {
+            base
+        };
+        let key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| AiError::Auth("Anthropic API key is not configured".into()))?;
+        let url = format!("{base}/v1/messages");
+
+        let mut system_chunks: Vec<String> = Vec::new();
+        let mut api_msgs: Vec<Value> = Vec::new();
+        for m in messages {
+            match m {
+                LlmMessage::System { content } => system_chunks.push(content.clone()),
+                LlmMessage::User { content } => api_msgs.push(json!({
+                    "role": "user",
+                    "content": content,
+                })),
+                LlmMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    let mut blocks = Vec::new();
+                    if !content.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": content }));
+                    }
+                    for tc in tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }));
+                    }
+                    api_msgs.push(json!({ "role": "assistant", "content": blocks }));
+                }
+                LlmMessage::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => api_msgs.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content,
+                    }]
+                })),
+            }
+        }
+
+        let mut body = json!({
+            "model": model,
+            "max_tokens": 4096,
+            "messages": api_msgs,
+            "stream": true,
+        });
+        if !system_chunks.is_empty() {
+            body["system"] = json!(system_chunks.join("\n\n"));
+        }
+        if !tools.is_empty() {
+            let api_tools: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(api_tools);
+        }
+
+        let mut resp = self
+            .client
+            .post(&url)
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(classify_transport_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() {
+            let err_body = resp.text().await.map_err(classify_body_error)?;
+            return Err(classify_response_error(
+                Some(status.as_u16()),
+                &headers,
+                &err_body,
+            ));
+        }
+
+        let mut full_text = String::new();
+        let mut usage = TokenUsage::default();
+        let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut buf = String::new();
+
+        while let Some(chunk) = resp.chunk().await.map_err(classify_body_error)? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if line.is_empty() || !line.starts_with("data:") {
+                    continue;
+                }
+                let data = line.trim_start_matches("data:").trim();
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "message_start" => {
+                        if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
+                            if let Some(i) = u.get("input_tokens").and_then(|x| x.as_i64()) {
+                                usage.input_tokens = i;
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(u) = v.get("usage") {
+                            if let Some(o) = u.get("output_tokens").and_then(|x| x.as_i64()) {
+                                usage.output_tokens = o;
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        if let Some(cb) = v.get("content_block") {
+                            if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                                let id = cb
+                                    .get("id")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let name = cb
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                tc_acc.insert(idx, (id, name, String::new()));
+                            }
+                        }
+                    }
+                    "content_block_delta" => {
+                        let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        if let Some(delta) = v.get("delta") {
+                            match delta.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                "text_delta" => {
+                                    if let Some(txt) = delta.get("text").and_then(|t| t.as_str()) {
+                                        if !txt.is_empty() {
+                                            full_text.push_str(txt);
+                                            on_delta(txt);
+                                        }
+                                    }
+                                }
+                                "input_json_delta" => {
+                                    if let Some(part) =
+                                        delta.get("partial_json").and_then(|t| t.as_str())
+                                    {
+                                        if let Some(entry) = tc_acc.get_mut(&idx) {
+                                            entry.2.push_str(part);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let tool_calls = tc_acc
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, args_str))| {
+                let arguments = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                ToolCall {
+                    id: if id.is_empty() {
+                        format!("toolu_{idx}")
+                    } else {
+                        id
+                    },
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        Ok(LlmResponse {
+            text: full_text,
+            tool_calls,
+            usage,
+        })
+    }
+}
+
+fn parse_openai_non_stream<F>(parsed: &Value, on_delta: &mut F) -> Result<LlmResponse, AiError>
+where
+    F: FnMut(&str),
+{
+    let mut usage = TokenUsage::default();
+    if let Some(u) = parsed.get("usage") {
+        usage.input_tokens = u.get("prompt_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        usage.output_tokens = u
+            .get("completion_tokens")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+    }
+    let msg = parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"));
+    let text = msg
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !text.is_empty() {
+        on_delta(&text);
+    }
+    let tool_calls: Vec<ToolCall> = msg
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, tc)| {
+                    let f = tc.get("function")?;
+                    let name = f.get("name")?.as_str()?.to_string();
+                    let args_str = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+                    let arguments = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                    let id = tc
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("call_{i}"));
+                    Some(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(LlmResponse {
+        text,
+        tool_calls,
+        usage,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_sse(sse_body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn openai_compat_streams_text_tool_calls_and_usage() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Привет, \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"мир!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_scene\",\"arguments\":\"{\\\"file_id\\\":1}\"}}]}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":35},\"choices\":[]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let url = spawn_mock_sse(sse).await;
+        let ep = ApiEndpoint {
+            id: "local".into(),
+            name: "Mock OpenAI".into(),
+            protocol: ApiProtocol::OpenAiCompat,
+            base_url: url,
+            default_model: "test-model".into(),
+            reasoning: Reasoning::Auto,
+            max_concurrency: 2,
+            request_delay_ms: 0,
+        };
+        let client = EndpointClient::new(ep, None);
+        let mut streamed = String::new();
+        let res = client
+            .chat_stream(
+                None,
+                &[LlmMessage::User {
+                    content: "Hi".into(),
+                }],
+                &[],
+                |d| streamed.push_str(d),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Привет, мир!");
+        assert_eq!(streamed, "Привет, мир!");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].name, "read_scene");
+        assert_eq!(res.tool_calls[0].arguments["file_id"], 1);
+        assert_eq!(res.usage.input_tokens, 120);
+        assert_eq!(res.usage.output_tokens, 35);
+    }
+
+    #[tokio::test]
+    async fn gemini_native_filters_thought_and_parses_function_call() {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true},{\"text\":\"Готово!\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"project_overview\",\"args\":{}}}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":12}}\n\n"
+        );
+        let url = spawn_mock_sse(sse).await;
+        let ep = ApiEndpoint {
+            id: "gem".into(),
+            name: "Gemini".into(),
+            protocol: ApiProtocol::GeminiNative,
+            base_url: url,
+            default_model: "gemini-2.5-flash".into(),
+            reasoning: Reasoning::Auto,
+            max_concurrency: 2,
+            request_delay_ms: 0,
+        };
+        let client = EndpointClient::new(ep, Some("test-key".into()));
+        let res = client
+            .chat_stream(
+                None,
+                &[LlmMessage::User {
+                    content: "status".into(),
+                }],
+                &[],
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Готово!");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].name, "project_overview");
+        assert_eq!(res.usage.input_tokens, 50);
+    }
+
+    #[tokio::test]
+    async fn anthropic_streams_text_and_tool_use() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":88}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Анализирую сцену.\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_bible\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"section\\\":\\\"all\\\"}\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":21}}\n\n"
+        );
+        let url = spawn_mock_sse(sse).await;
+        let ep = ApiEndpoint {
+            id: "anth".into(),
+            name: "Anthropic".into(),
+            protocol: ApiProtocol::Anthropic,
+            base_url: url,
+            default_model: "claude-sonnet-4-5".into(),
+            reasoning: Reasoning::Auto,
+            max_concurrency: 2,
+            request_delay_ms: 0,
+        };
+        let client = EndpointClient::new(ep, Some("sk-ant-test".into()));
+        let res = client
+            .chat_stream(
+                None,
+                &[LlmMessage::User {
+                    content: "bible".into(),
+                }],
+                &[],
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Анализирую сцену.");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].name, "get_bible");
+        assert_eq!(res.tool_calls[0].arguments["section"], "all");
+        assert_eq!(res.usage.input_tokens, 88);
+        assert_eq!(res.usage.output_tokens, 21);
+    }
+}

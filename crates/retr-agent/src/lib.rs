@@ -1,0 +1,110 @@
+//! ReTR Agent Engine (`crates/retr-agent`, RETR_ARCH §7.2–7.3).
+//!
+//! Содержит:
+//! - `BuiltinApiDriver`: интерактивный стриминговый цикл поверх единого `API Endpoint` и 13 инструментов `retr-mcp`;
+//! - `BatchEngine`: возобновляемый конвейер массового перевода по сценам с авто-QA ретраями и дочерними транскриптами `batch_worker`.
+
+pub mod batch;
+pub mod builtin_driver;
+pub mod prompts;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+pub use batch::{plan_batch_chunks, BatchConfig, BatchEngine};
+pub use builtin_driver::{BuiltinApiDriver, InlineEditRequest};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverKind {
+    BuiltinApi,
+    Acp,
+    ClaudeCode,
+    Codex,
+    PiRpc,
+}
+
+impl DriverKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DriverKind::BuiltinApi => "builtin_api",
+            DriverKind::Acp => "acp",
+            DriverKind::ClaudeCode => "claude_code",
+            DriverKind::Codex => "codex",
+            DriverKind::PiRpc => "pi_rpc",
+        }
+    }
+}
+
+/// Прикреплённый пользователем контекст (`@file #row` из Workbench).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EntryAttachment {
+    pub entry_id: i64,
+    pub file_id: Option<i64>,
+    pub scene_label: Option<String>,
+}
+
+/// События стриминга агента и батча (`agent://event` на фронтенд).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    TextDelta {
+        session_id: i64,
+        delta: String,
+    },
+    ToolCallStart {
+        session_id: i64,
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    ToolCallResult {
+        session_id: i64,
+        call_id: String,
+        name: String,
+        ok: bool,
+        summary: String,
+    },
+    UsageUpdate {
+        session_id: i64,
+        tokens_in: i64,
+        tokens_out: i64,
+        context_used: i64,
+    },
+    SubagentCreated {
+        parent_session_id: Option<i64>,
+        child_session_id: i64,
+        title: String,
+    },
+    BatchProgress {
+        job_id: i64,
+        status: String,
+        done_chunks: usize,
+        total_chunks: usize,
+        failed_chunks: usize,
+        current_label: Option<String>,
+    },
+    Done {
+        session_id: i64,
+        run_id: i64,
+        final_text: String,
+    },
+    Error {
+        session_id: i64,
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("AI provider error: {0}")]
+    Ai(#[from] rpy_ai::AiError),
+    #[error("project DB error: {0}")]
+    Project(#[from] retr_project::ProjectError),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Other(String),
+}

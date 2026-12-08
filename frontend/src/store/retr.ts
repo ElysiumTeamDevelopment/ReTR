@@ -1,16 +1,27 @@
 import { create } from "zustand";
 import { api, IpcError } from "../api/ipc";
 import type {
+  AgentEvent,
+  ApiEndpoint,
+  ApiEndpointInfo,
+  BatchConfig,
+  BatchJobSummary,
   BibleSnapshot,
   BibleWritePolicy,
   CharacterCard,
+  ChatMessageRow,
+  ChatSessionRow,
   DetectedLanguages,
+  EntryAttachment,
   EntryFilter,
   EntryRow,
   GlossaryTermInput,
   JobFinishedPayload,
   JobProgressPayload,
   MergeScope,
+  QaAction,
+  QaSuppressionRuleInput,
+  QaSuppressionRuleRow,
   RecentProjectSummary,
   RejectTarget,
   RetrProjectState,
@@ -50,6 +61,18 @@ export interface ActivityItem {
   text: string;
   tools?: string[];
   timestamp: number;
+}
+
+export interface StreamToolState {
+  id: string;
+  name: string;
+  ok?: boolean;
+  summary?: string;
+}
+
+export interface SessionStreamState {
+  text: string;
+  tools: StreamToolState[];
 }
 
 function errMsg(e: unknown): string {
@@ -127,6 +150,20 @@ interface RetrState {
   preparePrompt: DetectedLanguages | null;
   activityFeed: ActivityItem[];
 
+  // Stage 3: Endpoints, Multi-Sessions, Streaming, QA Rules, Batch, Ctrl+K
+  endpoints: ApiEndpointInfo[];
+  activeEndpointId: string | null;
+  endpointModels: Record<string, string[]>;
+  selectedModel: string;
+  sessions: ChatSessionRow[];
+  activeSessionId: number | null;
+  messages: ChatMessageRow[];
+  streamingBySession: Record<number, SessionStreamState>;
+  qaRules: QaSuppressionRuleRow[];
+  batchJobs: BatchJobSummary[];
+  inlineEditEntryId: number | null;
+  inlineEditBusy: boolean;
+
   setUiMode: (mode: UiMode) => void;
   toggleUiMode: () => void;
   setHudOpen: (open: boolean) => void;
@@ -192,6 +229,46 @@ interface RetrState {
   runQuickCommand: (input: string) => Promise<void>;
   handleJobProgress: (payload: JobProgressPayload) => void;
   handleJobFinished: (payload: JobFinishedPayload) => void;
+
+  // Stage 3 actions
+  loadEndpoints: () => Promise<void>;
+  upsertEndpoint: (endpoint: ApiEndpoint, apiKey?: string | null) => Promise<boolean>;
+  deleteEndpoint: (id: string) => Promise<void>;
+  setActiveEndpoint: (id: string | null) => Promise<void>;
+  setEndpointKey: (id: string, key: string) => Promise<boolean>;
+  deleteEndpointKey: (id: string) => Promise<void>;
+  fetchEndpointModels: (id: string) => Promise<string[]>;
+  setSelectedModel: (model: string) => void;
+
+  loadSessions: () => Promise<void>;
+  createSession: (title?: string) => Promise<ChatSessionRow | null>;
+  selectSession: (sessionId: number) => Promise<void>;
+  deleteSession: (sessionId: number) => Promise<void>;
+
+  sendAgentPrompt: (prompt: string, attachments?: EntryAttachment[]) => Promise<void>;
+  cancelAgentTurn: (sessionId?: number | null) => Promise<void>;
+  buildBibleWithAgent: () => Promise<void>;
+
+  setInlineEditEntryId: (entryId: number | null) => void;
+  runInlineEdit: (entryIds: number[], instruction: string) => Promise<boolean>;
+
+  loadBatchJobs: () => Promise<void>;
+  startBatch: (config?: Partial<BatchConfig>) => Promise<boolean>;
+  pauseBatch: (jobId: number) => Promise<void>;
+  resumeBatch: (jobId: number) => Promise<void>;
+  cancelBatch: (jobId: number) => Promise<void>;
+
+  loadQaRules: () => Promise<void>;
+  resolveQaIssue: (
+    entryId: number,
+    qaCode: string,
+    action: QaAction,
+    reason: string,
+  ) => Promise<boolean>;
+  upsertQaRule: (rule: QaSuppressionRuleInput) => Promise<boolean>;
+  deleteQaRule: (ruleId: number) => Promise<boolean>;
+
+  handleAgentEvent: (event: AgentEvent) => void;
 }
 
 export const useRetrStore = create<RetrState>()((set, get) => ({
@@ -226,6 +303,19 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   preparePrompt: null,
   activityFeed: [],
 
+  endpoints: [],
+  activeEndpointId: null,
+  endpointModels: {},
+  selectedModel: "",
+  sessions: [],
+  activeSessionId: null,
+  messages: [],
+  streamingBySession: {},
+  qaRules: [],
+  batchJobs: [],
+  inlineEditEntryId: null,
+  inlineEditBusy: false,
+
   setUiMode: (mode) =>
     set({
       uiMode: mode,
@@ -252,7 +342,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   setWorkbenchTab: (tab) => {
     set({ workbenchTab: tab });
     if (tab === "bible" && get().project) void get().loadBible();
-    if (tab === "qa" && get().project) void get().loadQaEntries();
+    if (tab === "qa" && get().project) {
+      void get().loadQaEntries();
+      void get().loadQaRules();
+    }
   },
 
   setInspectorOpen: (open) => set({ inspectorOpen: open }),
@@ -319,6 +412,9 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         get().loadRecentProjects(),
         get().loadBible(),
         get().loadStagedPreview(),
+        get().loadSessions(),
+        get().loadQaRules(),
+        get().loadBatchJobs(),
         api.retrListScenes(null).then((scenes) => set({ scenes })),
       ]);
       await get().reloadEntries();
@@ -357,7 +453,13 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       set({ project: state });
       const scenes = await api.retrListScenes(null);
       set({ scenes });
-      await Promise.all([get().loadRecentProjects(), get().loadStagedPreview()]);
+      await Promise.all([
+        get().loadRecentProjects(),
+        get().loadStagedPreview(),
+        get().loadSessions(),
+        get().loadQaRules(),
+        get().loadBatchJobs(),
+      ]);
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
     }
@@ -924,15 +1026,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       return;
     }
 
-    set((s) => ({
-      activityFeed: [
-        ...s.activityFeed,
-        mkActivity(
-          "system",
-          "Интерактивные LLM-драйверы (API Endpoint / Antigravity / Claude Code / Codex / OpenCode / pi) подключаются на Этапе 3–4. Сейчас в этом поле доступны локальные команды: `/qa`, `/sync`, `/bible`, `/search <текст>`.",
-        ),
-      ],
-    }));
+    await get().sendAgentPrompt(trimmed);
   },
 
   handleJobProgress: (payload) => {
@@ -979,5 +1073,544 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
           }));
         }
       });
+  },
+
+  // ── Stage 3: API Endpoints, Multi-Sessions, Streaming Agent, Batch & QA Rules ──
+
+  loadEndpoints: async () => {
+    try {
+      const res = await api.retrEndpointsList();
+      const activeEp = res.endpoints.find((e) => e.id === res.active_endpoint_id) ?? res.endpoints[0];
+      set((s) => ({
+        endpoints: res.endpoints,
+        activeEndpointId: res.active_endpoint_id,
+        selectedModel: s.selectedModel || activeEp?.default_model || "",
+      }));
+    } catch {
+      // ignore on early boot / mocks
+    }
+  },
+
+  upsertEndpoint: async (endpoint, apiKey) => {
+    try {
+      const res = await api.retrEndpointUpsert(endpoint, apiKey ?? null);
+      set({
+        endpoints: res.endpoints,
+        activeEndpointId: res.active_endpoint_id,
+        selectedModel: endpoint.default_model,
+      });
+      useUiStore.getState().pushToast("info", `API Endpoint «${endpoint.name}» сохранён`);
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  deleteEndpoint: async (id) => {
+    try {
+      const res = await api.retrEndpointDelete(id);
+      set({ endpoints: res.endpoints, activeEndpointId: res.active_endpoint_id });
+      useUiStore.getState().pushToast("info", "API Endpoint удалён");
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  setActiveEndpoint: async (id) => {
+    try {
+      const res = await api.retrEndpointSetActive(id);
+      const ep = res.endpoints.find((e) => e.id === res.active_endpoint_id);
+      set({
+        endpoints: res.endpoints,
+        activeEndpointId: res.active_endpoint_id,
+        selectedModel: ep?.default_model ?? "",
+      });
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  setEndpointKey: async (id, key) => {
+    try {
+      const res = await api.retrEndpointKeySet(id, key);
+      set({ endpoints: res.endpoints, activeEndpointId: res.active_endpoint_id });
+      useUiStore.getState().pushToast("info", "API-ключ сохранён в связке ключей ОС");
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  deleteEndpointKey: async (id) => {
+    try {
+      const res = await api.retrEndpointKeyDelete(id);
+      set({ endpoints: res.endpoints, activeEndpointId: res.active_endpoint_id });
+      useUiStore.getState().pushToast("info", "API-ключ удалён");
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  fetchEndpointModels: async (id) => {
+    try {
+      const models = await api.retrEndpointListModels(id);
+      set((s) => ({
+        endpointModels: { ...s.endpointModels, [id]: models },
+      }));
+      useUiStore.getState().pushToast("info", `Загружено моделей: ${models.length}`);
+      return models;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return [];
+    }
+  },
+
+  setSelectedModel: (model) => set({ selectedModel: model }),
+
+  loadSessions: async () => {
+    if (!get().project) {
+      set({ sessions: [], activeSessionId: null, messages: [] });
+      return;
+    }
+    try {
+      let sessions = await api.retrListSessions();
+      if (sessions.length === 0) {
+        const created = await api.retrCreateSession("Основная сессия", {
+          driverKind: "builtin_api",
+          profileId: get().activeEndpointId,
+          model: get().selectedModel || null,
+        });
+        sessions = [created];
+      }
+      const curId = get().activeSessionId;
+      const validCur = sessions.some((s) => s.id === curId);
+      const nextActive = validCur ? curId : (sessions.find((s) => s.kind === "main")?.id ?? sessions[0]?.id ?? null);
+      set({ sessions, activeSessionId: nextActive });
+      if (nextActive !== null) {
+        const msgs = await api.retrListMessages(nextActive);
+        set({ messages: msgs });
+      }
+    } catch {
+      // ignore if project not open or mock omits retrListSessions
+    }
+  },
+
+  createSession: async (title) => {
+    if (!get().project) return null;
+    try {
+      const count = get().sessions.filter((s) => s.kind === "main").length + 1;
+      const row = await api.retrCreateSession(title?.trim() || `Сессия #${count}`, {
+        driverKind: "builtin_api",
+        profileId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+      set((s) => ({
+        sessions: [row, ...s.sessions],
+        activeSessionId: row.id,
+        messages: [],
+      }));
+      return row;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return null;
+    }
+  },
+
+  selectSession: async (sessionId) => {
+    set({ activeSessionId: sessionId });
+    try {
+      const msgs = await api.retrListMessages(sessionId);
+      set({ messages: msgs });
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  deleteSession: async (sessionId) => {
+    try {
+      await api.retrDeleteSession(sessionId);
+      const next = get().sessions.filter((s) => s.id !== sessionId && s.parent_session_id !== sessionId);
+      const active =
+        get().activeSessionId === sessionId
+          ? (next.find((s) => s.kind === "main")?.id ?? next[0]?.id ?? null)
+          : get().activeSessionId;
+      set({ sessions: next, activeSessionId: active });
+      if (active !== null) {
+        const msgs = await api.retrListMessages(active);
+        set({ messages: msgs });
+      } else {
+        set({ messages: [] });
+      }
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  sendAgentPrompt: async (prompt, attachments = []) => {
+    const trimmed = prompt.trim();
+    if (!trimmed || !get().project) return;
+    if (get().endpoints.length === 0) {
+      useUiStore
+        .getState()
+        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙), чтобы общаться с агентом.");
+      set({ settingsOpen: true });
+      return;
+    }
+    let sessionId = get().activeSessionId;
+    if (sessionId === null) {
+      const created = await get().createSession("Основная сессия");
+      sessionId = created?.id ?? null;
+    }
+    if (sessionId === null) return;
+
+    // Оптимистично добавляем user-сообщение и запускаем стриминг
+    const optimistic: ChatMessageRow = {
+      id: -Date.now(),
+      session_id: sessionId,
+      run_id: null,
+      role: "user",
+      content: trimmed,
+      tool_calls_json: null,
+      attachments_json: attachments.length > 0 ? JSON.stringify(attachments) : null,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    set((s) => ({
+      messages: [...s.messages, optimistic],
+      streamingBySession: {
+        ...s.streamingBySession,
+        [sessionId]: { text: "", tools: [] },
+      },
+    }));
+
+    try {
+      await api.retrAgentSend(sessionId, trimmed, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+        attachments,
+      });
+    } catch (e) {
+      set((s) => {
+        const next = { ...s.streamingBySession };
+        delete next[sessionId];
+        return { streamingBySession: next };
+      });
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  cancelAgentTurn: async (sessionId) => {
+    const sid = sessionId ?? get().activeSessionId;
+    if (sid === null) return;
+    try {
+      await api.retrAgentCancel(sid);
+      set((s) => {
+        const next = { ...s.streamingBySession };
+        delete next[sid];
+        return { streamingBySession: next };
+      });
+      await get().loadSessions();
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  buildBibleWithAgent: async () => {
+    if (!get().project) return;
+    if (get().endpoints.length === 0) {
+      useUiStore
+        .getState()
+        .pushToast("warning", "Сначала настройте API Endpoint в Настройках (⚙).");
+      set({ settingsOpen: true });
+      return;
+    }
+    const created = await get().createSession("Сборка Библии");
+    if (!created) return;
+    set((s) => ({
+      streamingBySession: {
+        ...s.streamingBySession,
+        [created.id]: { text: "", tools: [] },
+      },
+    }));
+    try {
+      await api.retrAgentBuildBible(created.id, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  setInlineEditEntryId: (entryId) => set({ inlineEditEntryId: entryId }),
+
+  runInlineEdit: async (entryIds, instruction) => {
+    if (entryIds.length === 0 || !instruction.trim()) return false;
+    if (get().endpoints.length === 0) {
+      useUiStore
+        .getState()
+        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙) для Ctrl+K.");
+      set({ settingsOpen: true });
+      return false;
+    }
+    set({ inlineEditBusy: true });
+    try {
+      const res = await api.retrAgentInlineEdit(entryIds, instruction.trim(), {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+      set((s) => ({
+        inlineEditBusy: false,
+        inlineEditEntryId: null,
+        project: s.project ? { ...s.project, overview: res.overview } : null,
+      }));
+      await Promise.all([get().reloadEntries(), get().refreshProjectState()]);
+      useUiStore
+        .getState()
+        .pushToast("info", `Ctrl+K: предложено правок ${res.report.outcomes.length}`);
+      return true;
+    } catch (e) {
+      set({ inlineEditBusy: false });
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  loadBatchJobs: async () => {
+    if (!get().project) {
+      set({ batchJobs: [] });
+      return;
+    }
+    try {
+      const jobs = await api.retrBatchList();
+      set({ batchJobs: jobs });
+    } catch {
+      // ignore in mocks
+    }
+  },
+
+  startBatch: async (config) => {
+    if (!get().project) return false;
+    if (get().endpoints.length === 0) {
+      useUiStore
+        .getState()
+        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙) для запуска батча.");
+      set({ settingsOpen: true });
+      return false;
+    }
+    const fullCfg: BatchConfig = {
+      file_ids: config?.file_ids ?? (get().selectedFileId ? [get().selectedFileId!] : []),
+      scene_labels: config?.scene_labels ?? [],
+      only_untranslated: config?.only_untranslated ?? true,
+      chunk_size: config?.chunk_size ?? 35,
+      max_qa_retries: config?.max_qa_retries ?? 2,
+    };
+    try {
+      const job = await api.retrBatchStart(fullCfg, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+        parentSessionId: get().activeSessionId,
+      });
+      set((s) => ({ batchJobs: [job, ...s.batchJobs] }));
+      useUiStore
+        .getState()
+        .pushToast("info", `Запущен батч #${job.id} (${job.total_chunks} чанков)`);
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  pauseBatch: async (jobId) => {
+    try {
+      const updated = await api.retrBatchPause(jobId);
+      set((s) => ({
+        batchJobs: s.batchJobs.map((j) => (j.id === jobId ? updated : j)),
+      }));
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  resumeBatch: async (jobId) => {
+    try {
+      const updated = await api.retrBatchResume(jobId, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+        parentSessionId: get().activeSessionId,
+      });
+      set((s) => ({
+        batchJobs: s.batchJobs.map((j) => (j.id === jobId ? updated : j)),
+      }));
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  cancelBatch: async (jobId) => {
+    try {
+      const updated = await api.retrBatchCancel(jobId);
+      set((s) => ({
+        batchJobs: s.batchJobs.map((j) => (j.id === jobId ? updated : j)),
+      }));
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  loadQaRules: async () => {
+    if (!get().project) {
+      set({ qaRules: [] });
+      return;
+    }
+    try {
+      const rules = await api.retrListQaRules();
+      set({ qaRules: rules });
+    } catch {
+      // ignore in mocks
+    }
+  },
+
+  resolveQaIssue: async (entryId, qaCode, action, reason) => {
+    try {
+      const res = await api.retrResolveQaIssue(entryId, qaCode, action, reason);
+      set((s) => ({
+        entries: s.entries.map((e) => (e.id === entryId ? res.entry : e)),
+        project: s.project ? { ...s.project, overview: res.overview } : null,
+      }));
+      await get().loadQaEntries();
+      useUiStore.getState().pushToast("info", `QA ${qaCode}: ${action}`);
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  upsertQaRule: async (rule) => {
+    try {
+      const res = await api.retrUpsertQaRule(rule);
+      set((s) => ({
+        qaRules: res.rules,
+        project: s.project
+          ? { ...s.project, overview: res.overview, checkpoints: res.checkpoints }
+          : null,
+      }));
+      await Promise.all([get().reloadEntries(), get().loadQaEntries()]);
+      useUiStore.getState().pushToast("info", `Правило QA «${rule.qa_code}» сохранено`);
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  deleteQaRule: async (ruleId) => {
+    try {
+      const res = await api.retrDeleteQaRule(ruleId);
+      set((s) => ({
+        qaRules: res.rules,
+        project: s.project
+          ? { ...s.project, overview: res.overview, checkpoints: res.checkpoints }
+          : null,
+      }));
+      await Promise.all([get().reloadEntries(), get().loadQaEntries()]);
+      useUiStore.getState().pushToast("info", "Правило QA удалено (можно откатить в чекпоинтах)");
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  handleAgentEvent: (ev) => {
+    switch (ev.type) {
+      case "text_delta":
+        set((s) => {
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          return {
+            streamingBySession: {
+              ...s.streamingBySession,
+              [ev.session_id]: { ...cur, text: cur.text + ev.delta },
+            },
+          };
+        });
+        break;
+      case "tool_call_start":
+        set((s) => {
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          return {
+            streamingBySession: {
+              ...s.streamingBySession,
+              [ev.session_id]: {
+                ...cur,
+                tools: [...cur.tools, { id: ev.call_id, name: ev.name }],
+              },
+            },
+          };
+        });
+        break;
+      case "tool_call_result":
+        set((s) => {
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [] };
+          return {
+            streamingBySession: {
+              ...s.streamingBySession,
+              [ev.session_id]: {
+                ...cur,
+                tools: cur.tools.map((t) =>
+                  t.id === ev.call_id ? { ...t, ok: ev.ok, summary: ev.summary } : t,
+                ),
+              },
+            },
+          };
+        });
+        break;
+      case "usage_update":
+        set((s) => ({
+          sessions: s.sessions.map((sess) =>
+            sess.id === ev.session_id
+              ? {
+                  ...sess,
+                  tokens_in: ev.tokens_in,
+                  tokens_out: ev.tokens_out,
+                  context_used: ev.context_used,
+                }
+              : sess,
+          ),
+        }));
+        break;
+      case "subagent_created":
+        void get().loadSessions();
+        break;
+      case "batch_progress":
+        void get().loadBatchJobs();
+        void get().refreshProjectState();
+        void get().reloadEntries();
+        break;
+      case "done":
+        set((s) => {
+          const next = { ...s.streamingBySession };
+          delete next[ev.session_id];
+          return { streamingBySession: next };
+        });
+        void get().loadSessions();
+        void get().refreshProjectState();
+        void get().reloadEntries();
+        void get().loadBible();
+        void get().loadQaRules();
+        break;
+      case "error":
+        set((s) => {
+          const next = { ...s.streamingBySession };
+          delete next[ev.session_id];
+          return { streamingBySession: next };
+        });
+        useUiStore.getState().pushToast("error", ev.message);
+        void get().loadSessions();
+        break;
+    }
   },
 }));

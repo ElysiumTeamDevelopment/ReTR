@@ -5,23 +5,57 @@ import { useSettingsStore } from "../../store/settings";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import { IconBook, IconCheck, IconFolder, IconHistory, IconSync } from "../common/Icons";
 
+interface ParsedToolCall {
+  id?: string;
+  name: string;
+  ok?: boolean;
+  summary?: string;
+}
+
+function parseTools(json: string | null): ParsedToolCall[] {
+  if (!json) return [];
+  try {
+    const arr = JSON.parse(json);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
 export function AgentView() {
   const project = useRetrStore((s) => s.project);
   const preparing = useRetrStore((s) => s.preparing);
   const preparePrompt = useRetrStore((s) => s.preparePrompt);
   const stagedPreview = useRetrStore((s) => s.stagedPreview);
-  const activityFeed = useRetrStore((s) => s.activityFeed);
+  const sessions = useRetrStore((s) => s.sessions);
+  const activeSessionId = useRetrStore((s) => s.activeSessionId);
+  const messages = useRetrStore((s) => s.messages);
+  const streamingBySession = useRetrStore((s) => s.streamingBySession);
+  const endpoints = useRetrStore((s) => s.endpoints);
+  const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
+  const selectedModel = useRetrStore((s) => s.selectedModel);
+  const batchJobs = useRetrStore((s) => s.batchJobs);
+
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
   const dismissPreparePrompt = useRetrStore((s) => s.dismissPreparePrompt);
   const prepareProject = useRetrStore((s) => s.prepareProject);
   const setUiMode = useRetrStore((s) => s.setUiMode);
   const setFilterPreset = useRetrStore((s) => s.setFilterPreset);
   const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
+  const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
+  const setActiveEndpoint = useRetrStore((s) => s.setActiveEndpoint);
+  const selectSession = useRetrStore((s) => s.selectSession);
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const rejectScope = useRetrStore((s) => s.rejectScope);
   const rollbackCheckpoint = useRetrStore((s) => s.rollbackCheckpoint);
   const exportTl = useRetrStore((s) => s.exportTl);
   const runQuickCommand = useRetrStore((s) => s.runQuickCommand);
+  const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
+  const buildBibleWithAgent = useRetrStore((s) => s.buildBibleWithAgent);
+  const startBatch = useRetrStore((s) => s.startBatch);
+  const pauseBatch = useRetrStore((s) => s.pauseBatch);
+  const resumeBatch = useRetrStore((s) => s.resumeBatch);
+  const cancelBatch = useRetrStore((s) => s.cancelBatch);
 
   const logoVariant = useSettingsStore((s) => s.settings?.logo_variant ?? DEFAULT_LOGO_VARIANT);
 
@@ -41,6 +75,19 @@ export function AgentView() {
   };
 
   const ov = project?.overview;
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const parentSession =
+    activeSession?.parent_session_id !== null && activeSession?.parent_session_id !== undefined
+      ? sessions.find((s) => s.id === activeSession.parent_session_id) ?? null
+      : null;
+  const liveStream =
+    activeSessionId !== null ? streamingBySession[activeSessionId] ?? null : null;
+  const isStreaming = Boolean(liveStream);
+  const activeBatch = batchJobs.find((j) =>
+    ["running", "paused", "rate_limited"].includes(j.status),
+  );
+  const activeEp = endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null;
+
   const prepPct =
     preparing && preparing.total > 0
       ? Math.min(100, Math.round((preparing.done / preparing.total) * 100))
@@ -48,6 +95,24 @@ export function AgentView() {
 
   return (
     <main className="agent-main">
+      {/* Subagent / batch worker transcript breadcrumb */}
+      {activeSession && activeSession.kind !== "main" && (
+        <div className="external-banner" style={{ background: "var(--tertiary-cont)", color: "var(--on-tertiary-cont)" }}>
+          <span>
+            Просмотр транскрипта субагента: <strong>{activeSession.title}</strong> ({activeSession.status})
+          </span>
+          {parentSession && (
+            <button
+              type="button"
+              className="m3-btn tonal sm"
+              onClick={() => void selectSession(parentSession.id)}
+            >
+              ← К сессии «{parentSession.title}»
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="agent-scroll">
         {/* Inline language confirmation when opening a brand new game folder */}
         {preparePrompt && (
@@ -117,7 +182,7 @@ export function AgentView() {
               <RetrLogo variant={logoVariant} size={34} />
               <div>
                 <h2>ReTR — ITE для Ren&apos;Py</h2>
-                <div className="hud-muted">tl-конвейер из AST · SQLite WAL · Review/Merge · QA</div>
+                <div className="hud-muted">tl-конвейер из AST · SQLite WAL · MCP Агент · BatchEngine</div>
               </div>
             </div>
             <p>
@@ -159,23 +224,32 @@ export function AgentView() {
                 <button
                   type="button"
                   className="m3-btn tonal sm"
+                  onClick={() => void buildBibleWithAgent()}
+                  title="Агент прочитает первые сцены и заполнит Библию (с чекпоинтом)"
+                >
+                  ✦ Собрать Библию
+                </button>
+                <button
+                  type="button"
+                  className="m3-btn tonal sm"
+                  onClick={() => void startBatch({ file_ids: [], only_untranslated: true })}
+                  title="Запустить возобновляемый батч-перевод непереведённых строк"
+                >
+                  ▶ Батч-перевод
+                </button>
+                <button
+                  type="button"
+                  className="m3-btn tonal sm"
                   onClick={() => setBibleDrawerOpen(true)}
                 >
                   <IconBook size={12} /> Библия
                 </button>
                 <button
                   type="button"
-                  className="m3-btn tonal sm"
+                  className="m3-btn ghost sm"
                   onClick={() => void exportTl(false)}
                 >
                   <IconSync size={12} /> Sync tl/
-                </button>
-                <button
-                  type="button"
-                  className="m3-btn ghost sm"
-                  onClick={() => void prepareProject(project.game_root, project.target_lang, false)}
-                >
-                  Обновить из .rpyc
                 </button>
               </div>
             </div>
@@ -210,7 +284,55 @@ export function AgentView() {
           </div>
         )}
 
-        {/* Interactive Staged Edits Card (appears whenever staged edits are pending!) */}
+        {/* Active BatchEngine Job Progress Card */}
+        {project && activeBatch && (
+          <div className="agent-card">
+            <div className="agent-card-head">
+              <div className="agent-card-title">
+                <span className="badge staged">Batch #{activeBatch.id}</span>
+                <span>
+                  Чанки: {activeBatch.done_chunks}/{activeBatch.total_chunks}
+                  {activeBatch.failed_chunks > 0 ? ` · ошибок ${activeBatch.failed_chunks}` : ""}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 5 }}>
+                {activeBatch.status === "running" ? (
+                  <button
+                    type="button"
+                    className="m3-btn tonal sm"
+                    onClick={() => void pauseBatch(activeBatch.id)}
+                  >
+                    Пауза
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="m3-btn success sm"
+                    onClick={() => void resumeBatch(activeBatch.id)}
+                  >
+                    Продолжить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  onClick={() => void cancelBatch(activeBatch.id)}
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+            <div className="mini-bar">
+              <span
+                style={{
+                  width: `${activeBatch.total_chunks > 0 ? Math.round((activeBatch.done_chunks / activeBatch.total_chunks) * 100) : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Interactive Staged Edits Card */}
         {project && ov && ov.pending_staged_count > 0 && (
           <div className="agent-card" data-testid="agent-staged-card">
             <div className="agent-card-head">
@@ -299,26 +421,47 @@ export function AgentView() {
           </div>
         )}
 
-        {/* Activity & Chat Feed */}
-        {activityFeed.map((msg) =>
-          msg.role === "user" ? (
+        {/* Persistent Session Messages + Streaming Live Output */}
+        {messages.map((msg) => {
+          const tools = parseTools(msg.tool_calls_json);
+          return msg.role === "user" ? (
             <div key={msg.id} className="msg-user">
-              {msg.text}
+              {msg.content}
             </div>
           ) : (
             <div key={msg.id} className="msg-agent">
-              {msg.tools && msg.tools.length > 0 && (
+              {tools.length > 0 && (
                 <div className="tool-strip">
-                  {msg.tools.map((t, i) => (
-                    <span key={i} className="tool-chip">
-                      <span className="ok-mark">✓</span> {t}
+                  {tools.map((t, i) => (
+                    <span key={t.id ?? i} className="tool-chip">
+                      <span className="ok-mark">{t.ok === false ? "✕" : "✓"}</span> {t.name}
+                      {t.summary ? ` · ${t.summary}` : ""}
                     </span>
                   ))}
                 </div>
               )}
-              <div className="agent-text">{msg.text}</div>
+              {msg.content && <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>}
             </div>
-          ),
+          );
+        })}
+
+        {liveStream && (
+          <div className="msg-agent" data-testid="agent-live-stream">
+            {liveStream.tools.length > 0 && (
+              <div className="tool-strip">
+                {liveStream.tools.map((t) => (
+                  <span key={t.id} className="tool-chip">
+                    <span className="ok-mark">{t.ok === undefined ? "…" : t.ok ? "✓" : "✕"}</span>{" "}
+                    {t.name}
+                    {t.summary ? ` · ${t.summary}` : ""}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>
+              {liveStream.text || "Агент работает…"}
+            </div>
+          </div>
         )}
       </div>
 
@@ -330,11 +473,11 @@ export function AgentView() {
             rows={1}
             placeholder={
               project
-                ? "Введите команду (/qa, /sync, /bible, /search <текст>) или запрос к агенту…"
+                ? "Попросите перевести сцену, собрать Библию, разобрать QA — или команды /qa, /sync, /bible…"
                 : "Откройте проект, чтобы начать работу с агентом…"
             }
             value={composerText}
-            disabled={!project}
+            disabled={!project || (activeSession !== null && activeSession.kind !== "main")}
             onChange={(e) => setComposerText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
@@ -345,19 +488,51 @@ export function AgentView() {
           />
           <div className="composer-bar">
             <div className="driver-pills">
-              <span className="drv-chip" title="Подключение встроенного API и внешних harness'ов запланировано на Этапы 3–4">
-                Local Commands · Этап 2
-              </span>
-              <span className="drv-chip">API / ACP / Claude / Codex / pi → Этап 3–4</span>
+              {endpoints.length > 0 ? (
+                <select
+                  className="m3-select"
+                  style={{ padding: "2px 6px", fontSize: 11 }}
+                  value={activeEndpointId ?? endpoints[0].id}
+                  onChange={(e) => void setActiveEndpoint(e.target.value)}
+                >
+                  {endpoints.map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.name} · {ep.default_model}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <button
+                  type="button"
+                  className="drv-chip"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  + Настроить API Endpoint
+                </button>
+              )}
+              {activeEp && selectedModel && (
+                <span className="drv-chip">{selectedModel}</span>
+              )}
             </div>
-            <button
-              type="button"
-              className="m3-btn primary sm"
-              disabled={!project || !composerText.trim()}
-              onClick={() => void handleSend()}
-            >
-              Отправить ↵
-            </button>
+
+            {isStreaming ? (
+              <button
+                type="button"
+                className="m3-btn danger sm"
+                onClick={() => void cancelAgentTurn(activeSessionId)}
+              >
+                Остановить
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="m3-btn primary sm"
+                disabled={!project || !composerText.trim()}
+                onClick={() => void handleSend()}
+              >
+                Отправить ↵
+              </button>
+            )}
           </div>
         </div>
       </div>

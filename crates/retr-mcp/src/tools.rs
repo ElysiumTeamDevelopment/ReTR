@@ -1,0 +1,192 @@
+//! JSON Schema определения 13 предметных MCP-инструментов ReTR (RETR_ARCH §6.1).
+
+use rpy_ai::ToolDefinition;
+use serde_json::json;
+
+/// Полный набор из 13 инструментов ReTR MCP Server.
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "project_overview".into(),
+            description: "Статистика проекта перевода: языки, число файлов, прогресс по статусам, staged_edits, QA-ошибки/предупреждения, размер Библии.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "list_scenes".into(),
+            description: "Список файлов и сцен (label) со счётчиками строк, непереведённых, staged и QA-проблем.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_id": { "type": "integer", "description": "ID файла (опционально)" },
+                    "only_untranslated": { "type": "boolean" },
+                    "only_qa_issues": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "read_scene".into(),
+            description: "Читает реплики файла/сцены вместе с AST-ремарками Ren'Py (scene/show/play), карточками участвующих персонажей и релевантными терминами глоссария. Фиксирует base_rev для безопасного stage_edits.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_id": { "type": "integer" },
+                    "scene_label": { "type": "string", "description": "Имя label сцены (опционально)" },
+                    "offset": { "type": "integer", "default": 0 },
+                    "limit": { "type": "integer", "default": 50 }
+                },
+                "required": ["file_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "search_entries".into(),
+            description: "Поиск по всему проекту (FTS5 или regex) для проверки консистентности терминов и манеры речи персонажей.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "field": { "type": "string", "enum": ["original", "current", "staged"], "default": "original" },
+                    "speaker": { "type": "string" },
+                    "regex": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "default": 40 }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "get_bible".into(),
+            description: "Чтение Библии перевода: правил стиля, карточек персонажей, глоссария и проектных правил подавления QA.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "section": { "type": "string", "enum": ["rules", "characters", "glossary", "qa_rules", "all"], "default": "all" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "update_bible_rules".into(),
+            description: "Обновляет Markdown-правила стиля Библии перевода (создаёт откатываемый чекпоинт).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "rules_md": { "type": "string" }
+                },
+                "required": ["rules_md"]
+            }),
+        },
+        ToolDefinition {
+            name: "upsert_character".into(),
+            description: "Создаёт или обновляет карточку персонажа в Библии (тег, имя, перевод, пол, стиль речи, обращения). Создаёт чекпоинт.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tag": { "type": "string" },
+                    "original_name": { "type": "string" },
+                    "translated_name": { "type": "string" },
+                    "gender": { "type": "string" },
+                    "speech_style": { "type": "string" },
+                    "addressing": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "notes": { "type": "string" }
+                },
+                "required": ["tag", "original_name", "translated_name"]
+            }),
+        },
+        ToolDefinition {
+            name: "upsert_glossary_term".into(),
+            description: "Добавляет или обновляет термин глоссария и пересчитывает QA по проекту. Создаёт чекпоинт.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "source_term": { "type": "string" },
+                    "target_term": { "type": "string" },
+                    "case_sensitive": { "type": "boolean", "default": false },
+                    "forbidden": { "type": "array", "items": { "type": "string" } },
+                    "notes": { "type": "string" }
+                },
+                "required": ["source_term", "target_term"]
+            }),
+        },
+        ToolDefinition {
+            name: "stage_edits".into(),
+            description: "Записывает предложенные переводы в буфер staged_edits с немедленной проверкой retr-qa и детектом stale-конфликтов. Никогда не правит файлы на диске напрямую.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "entry_id": { "type": "integer" },
+                                "proposed_text": { "type": "string" },
+                                "expected_rev": { "type": "integer" },
+                                "reason": { "type": "string" }
+                            },
+                            "required": ["entry_id", "proposed_text"]
+                        }
+                    }
+                },
+                "required": ["edits"]
+            }),
+        },
+        ToolDefinition {
+            name: "run_qa".into(),
+            description: "Возвращает QA-находки (с учётом проектных правил исключений и резолвов) по проекту, файлу или сцене.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_id": { "type": "integer" },
+                    "scene_label": { "type": "string" },
+                    "include_staged": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "resolve_qa_issue".into(),
+            description: "Точечно резолвит/игнорирует Warning-находку QA для текущей ревизии строки с обязательным reason. Критические Error-коды переводятся только в needs_human_review.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "integer" },
+                    "qa_code": { "type": "string" },
+                    "action": { "type": "string", "enum": ["ignore", "resolved", "needs_human_review"] },
+                    "reason": { "type": "string" }
+                },
+                "required": ["entry_id", "qa_code", "action", "reason"]
+            }),
+        },
+        ToolDefinition {
+            name: "upsert_qa_rule".into(),
+            description: "Добавляет/обновляет проектное правило подавления Warning-QA (с чекпоинтом для отката в 1 клик). Запрещено для Error-кодов.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "qa_code": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["project", "file", "scene", "speaker", "block_kind"] },
+                    "scope_value": { "type": "string" },
+                    "pattern_type": { "type": "string", "enum": ["exact_orig", "contains_orig", "regex_orig", "glossary_term", "length_ratio", "always"] },
+                    "pattern_value": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "enabled": { "type": "boolean", "default": true }
+                },
+                "required": ["qa_code", "scope", "pattern_type", "pattern_value", "reason"]
+            }),
+        },
+        ToolDefinition {
+            name: "start_batch_translate".into(),
+            description: "Запускает фоновый возобновляемый BatchEngine по выбранным файлам/сценам, чтобы не раздувать контекст чата на сотнях строк.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_ids": { "type": "array", "items": { "type": "integer" } },
+                    "scene_labels": { "type": "array", "items": { "type": "string" } },
+                    "only_untranslated": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+    ]
+}

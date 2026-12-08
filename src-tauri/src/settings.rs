@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rpy_ai::Reasoning;
+use rpy_ai::{ApiEndpoint, Reasoning};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -74,6 +74,10 @@ pub struct Settings {
     pub crash_reports: bool,
     /// Недавние проекты переводов для боковой панели Agent Focus.
     pub recent_projects: Vec<RecentProjectEntry>,
+    /// Единые профили API Endpoints (OpenAI-compat / Gemini / Anthropic / Local — RETR_ARCH §7.1).
+    pub api_endpoints: Vec<ApiEndpoint>,
+    /// ID активного API Endpoint для чата и батч-перевода.
+    pub active_endpoint_id: Option<String>,
     pub window: WindowSettings,
 }
 
@@ -103,6 +107,8 @@ impl Default for Settings {
             check_updates_on_start: true,
             crash_reports: false,
             recent_projects: Vec::new(),
+            api_endpoints: Vec::new(),
+            active_endpoint_id: None,
             window: WindowSettings::default(),
         }
     }

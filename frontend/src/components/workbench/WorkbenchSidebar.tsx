@@ -1,7 +1,7 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useRetrStore } from "../../store/retr";
 import { BibleEditor } from "../bible/BibleEditor";
-import { IconAlert, IconBook, IconFolder, IconHistory } from "../common/Icons";
+import { IconAlert, IconBook, IconFolder, IconHistory, IconTrash } from "../common/Icons";
 
 export function WorkbenchSidebar() {
   const project = useRetrStore((s) => s.project);
@@ -10,11 +10,18 @@ export function WorkbenchSidebar() {
   const selectedFileId = useRetrStore((s) => s.selectedFileId);
   const selectedSceneLabel = useRetrStore((s) => s.selectedSceneLabel);
   const qaEntries = useRetrStore((s) => s.qaEntries);
+  const qaRules = useRetrStore((s) => s.qaRules);
+
   const setWorkbenchTab = useRetrStore((s) => s.setWorkbenchTab);
   const selectFile = useRetrStore((s) => s.selectFile);
   const jumpToEntry = useRetrStore((s) => s.jumpToEntry);
   const rollbackCheckpoint = useRetrStore((s) => s.rollbackCheckpoint);
   const recomputeQa = useRetrStore((s) => s.recomputeQa);
+  const resolveQaIssue = useRetrStore((s) => s.resolveQaIssue);
+  const upsertQaRule = useRetrStore((s) => s.upsertQaRule);
+  const deleteQaRule = useRetrStore((s) => s.deleteQaRule);
+
+  const [showRules, setShowRules] = useState(false);
 
   const fileNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -178,39 +185,126 @@ export function WorkbenchSidebar() {
         {workbenchTab === "qa" && (
           <>
             <div className="wb-side-head">
-              <span className="sb-title">QA-проблемы ({qaEntries.length})</span>
-              <button
-                type="button"
-                className="m3-btn ghost sm"
-                onClick={() => void recomputeQa()}
-              >
-                Пересчитать
-              </button>
+              <span className="sb-title">QA ({qaEntries.length})</span>
+              <div style={{ display: "flex", gap: 3 }}>
+                <button
+                  type="button"
+                  className={`m3-btn ${showRules ? "primary" : "ghost"} sm`}
+                  onClick={() => setShowRules((v) => !v)}
+                >
+                  Правила ({qaRules.length})
+                </button>
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  onClick={() => void recomputeQa()}
+                >
+                  ↻
+                </button>
+              </div>
             </div>
             <div className="wb-side-body">
-              {qaEntries.length === 0 ? (
+              {showRules ? (
+                qaRules.length === 0 ? (
+                  <div className="hud-muted" style={{ padding: 8 }}>
+                    Правил исключений QA пока нет. Их может добавлять как человек (кнопка «+ Правило»
+                    на Warning), так и агент через MCP.
+                  </div>
+                ) : (
+                  qaRules.map((r) => (
+                    <div key={r.id} className="bible-card">
+                      <div className="hud-row">
+                        <span className="badge primary">{r.qa_code}</span>
+                        <span className="badge">{r.created_by}</span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="Удалить правило (откат доступен в чекпоинтах)"
+                          onClick={() => void deleteQaRule(r.id)}
+                        >
+                          <IconTrash size={11} />
+                        </button>
+                      </div>
+                      <div className="hud-mono">
+                        {r.scope}
+                        {r.scope_value ? `:${r.scope_value}` : ""} · {r.pattern_type}=
+                        {r.pattern_value}
+                      </div>
+                      <div className="hud-muted">{r.reason}</div>
+                    </div>
+                  ))
+                )
+              ) : qaEntries.length === 0 ? (
                 <div className="hud-muted" style={{ padding: 8 }}>
                   Ошибок и предупреждений QA не найдено.
                 </div>
               ) : (
-                qaEntries.map((row) => (
-                  <button
-                    key={row.id}
-                    type="button"
-                    className="qa-item"
-                    onClick={() => void jumpToEntry(row.file_id, row.id, "all")}
-                  >
-                    <div className="hud-row">
-                      <span className={`badge ${row.qa_status === "error" ? "err" : "warn"}`}>
-                        {row.qa_issues[0]?.code ?? row.qa_status}
-                      </span>
-                      <span className="hud-mono">{fileNameById.get(row.file_id) ?? `#${row.file_id}`}</span>
+                qaEntries.map((row) => {
+                  const first = row.qa_issues[0];
+                  return (
+                    <div key={row.id} className="qa-item">
+                      <div
+                        style={{ cursor: "pointer" }}
+                        onClick={() => void jumpToEntry(row.file_id, row.id, "all")}
+                      >
+                        <div className="hud-row">
+                          <span className={`badge ${row.qa_status === "error" ? "err" : "warn"}`}>
+                            {first?.code ?? row.qa_status}
+                          </span>
+                          <span className="hud-mono">
+                            {fileNameById.get(row.file_id) ?? `#${row.file_id}`}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text)", marginTop: 3 }}>
+                          {first?.message ?? row.current_text}
+                        </div>
+                      </div>
+
+                      {first && (
+                        <div style={{ display: "flex", gap: 4, marginTop: 3, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="mini-act ok"
+                            onClick={() =>
+                              void resolveQaIssue(row.id, first.code, "resolved", "Проверено вручную")
+                            }
+                          >
+                            ✓ Резолвить
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-act"
+                            onClick={() =>
+                              void resolveQaIssue(row.id, first.code, "ignore", "Игнор вручную")
+                            }
+                          >
+                            Игнор
+                          </button>
+                          {first.severity === "warning" && (
+                            <button
+                              type="button"
+                              className="mini-act"
+                              title="Создать проектное правило исключения для этого оригинала"
+                              onClick={() =>
+                                void upsertQaRule({
+                                  qa_code: first.code,
+                                  scope: "project",
+                                  scope_value: null,
+                                  pattern_type: "exact_orig",
+                                  pattern_value: row.original_text,
+                                  reason: "Добавлено из панели QA",
+                                  enabled: true,
+                                })
+                              }
+                            >
+                              + Правило
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--text)" }}>
-                      {row.qa_issues[0]?.message ?? row.current_text}
-                    </div>
-                  </button>
-                ))
+                  );
+                })
               )}
             </div>
           </>
@@ -224,7 +318,8 @@ export function WorkbenchSidebar() {
             <div className="wb-side-body">
               {(project?.checkpoints ?? []).length === 0 ? (
                 <div className="hud-muted" style={{ padding: 8 }}>
-                  История чекпоинтов пока пуста. Каждый Merge и каждая правка Библии создают точку отката.
+                  История чекпоинтов пока пуста. Каждый Merge и каждая правка Библии/QA-правил
+                  создают точку отката.
                 </div>
               ) : (
                 (project?.checkpoints ?? []).map((cp) => (
@@ -234,7 +329,7 @@ export function WorkbenchSidebar() {
                         {cp.label}
                       </span>
                       <span className="hud-muted">
-                        {cp.kind === "bible" ? "Библия" : "Реплики"} · {cp.items_count}
+                        {cp.kind === "bible" ? "Библия / QA" : "Реплики"} · {cp.items_count}
                       </span>
                     </div>
                     <button

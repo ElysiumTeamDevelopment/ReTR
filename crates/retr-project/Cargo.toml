@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 hex = { workspace = true }
+regex = { workspace = true }
 retr-qa = { workspace = true }
 rpy-core = { workspace = true }
 rusqlite = { workspace = true }

@@ -1,7 +1,7 @@
 /** Слушатели событий Rust → фронт. */
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DocMetaPayload, JobFinishedPayload, JobProgressPayload } from "./types";
+import type { AgentEvent, DocMetaPayload, JobFinishedPayload, JobProgressPayload } from "./types";
 
 export function onDocMeta(cb: (payload: DocMetaPayload) => void): Promise<UnlistenFn> {
   return listen<DocMetaPayload>("app://doc_meta", (event) => cb(event.payload));
@@ -17,4 +17,8 @@ export function onJobProgress(cb: (payload: JobProgressPayload) => void): Promis
 
 export function onJobFinished(cb: (payload: JobFinishedPayload) => void): Promise<UnlistenFn> {
   return listen<JobFinishedPayload>("job://finished", (event) => cb(event.payload));
+}
+
+export function onAgentEvent(cb: (payload: AgentEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentEvent>("agent://event", (event) => cb(event.payload));
 }
