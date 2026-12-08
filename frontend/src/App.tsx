@@ -26,6 +26,7 @@ export default function App() {
         if (settingsRef()?.check_updates_on_start) void checkForUpdatesOnStart();
       });
     void useRetrStore.getState().loadEndpoints();
+    void useRetrStore.getState().loadHarnesses();
     void useRetrStore.getState().loadRecentProjects();
     void useRetrStore.getState().refreshProjectState();
 

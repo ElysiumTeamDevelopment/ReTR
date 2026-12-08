@@ -617,13 +617,13 @@ ReTR проектируется так, чтобы **минимизироват�
 ---
 
 ### Этап 4 — Внешние Harness'ы (Чат + Батч), Ren'Py SDK и Fan/Mod Prep (~2 недели)
-- Добавить стартовую пятёрку внешних harness'ов в `crates/retr-agent` поверх уже готового `retr-mcp` с 4-слойной изоляцией (§6.2) и проверкой официальных протоколов (§7.4):
-  - `AcpDriver` (**Antigravity** `agy` + **OpenCode** `opencode acp` + любые ACP-совместимые);
-  - `ClaudeCodeDriver` (**Claude Code** `claude` stream-json + `--strict-mcp-config` + отключение fs/shell tools);
-  - `CodexDriver` (**Codex** `codex app-server` / `codex exec` + read-only sandbox + MCP);
-  - `PiRpcDriver` (**pi** `pi --mode rpc` + отключение встроенных fs/bash tools + MCP);
-  - **`HarnessBatchWorker`** поверх общей очереди `batch_chunks` (свежая сессия на чанк + пауза/возобновление при rate-limit подписки);
-  - автодетект установленных harness'ов в настройках.
+- **Стартовая пятёрка внешних CLI/ACP harness'ов в `crates/retr-agent` поверх `retr-mcp` с 4-слойной изоляцией (§6.2) и проверкой официальных протоколов (§7.4):** ✅
+  - `AcpDriver` (**Antigravity** `agy acp --stdio --sandbox` + **OpenCode** `opencode acp` + любые ACP-совместимые с перехватом `session/request_permission` и блокировкой `fs/*` / `terminal/*` в строгом режиме);
+  - `ClaudeCodeDriver` (**Claude Code** `claude -p --output-format stream-json --strict-mcp-config --tools ""` + `--effort` + `--resume`);
+  - `CodexDriver` (**OpenAI Codex** `codex exec --json --sandbox read-only` + inline MCP HTTP config + `model_reasoning_effort` + `resume`);
+  - `PiRpcDriver` (**pi** `pi -p --mode json --no-builtin-tools --no-context-files` + `.pi/mcp.json` + `--thinking` + `--session-id`);
+  - **`HarnessBatchWorker`** поверх общей очереди `batch_chunks` (переиспользование до 4 чанков на сессию + автоматическая пауза `rate_limited` и возобновление);
+  - автодетект установленных CLI в `PATH`, настройка пути/аргументов/строгой изоляции во вкладке «Внешние Harness'ы» и мгновенное переключение между API Endpoints и внешними Harness'ами в едином 3-колоночном селекторе.
 - Полноценная интеграция с **Ren'Py SDK / рантаймом игры** (§3.3): `▶ Run Game` на целевом языке, `Jump to Label`, `Hot Reload` при `Sync to tl/`, запуск штатного `renpy lint` с выводом в панель QA, Tier-2 генерация `tl`.
 - Реализовать вкладку **Fan/Mod Prep**: сканер непереводимого хардкода, безопасная обёртка в `_()` через `rpy-core` с бэкапом, генератор `zz_retr_bootstrap.rpy` (активация языка + кириллические шрифты).
 - **Улучшения агентского рантайма, кэша промптов и контекста:** ✅

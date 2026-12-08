@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
-    AgentEvent, AgentRunConfig, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment,
-    InlineEditRequest,
+    detect_harnesses, list_harness_models, merge_with_default_harnesses, AgentEvent,
+    AgentRunConfig, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment,
+    ExternalHarnessRunner, HarnessDetectedInfo, HarnessProfile, InlineEditRequest,
 };
 use retr_mcp::McpService;
 use retr_project::{
@@ -40,6 +41,12 @@ pub struct EndpointsListOk {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HarnessesListOk {
+    pub harnesses: Vec<HarnessDetectedInfo>,
+    pub active_harness_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QaRuleMutationResult {
     pub rule: Option<QaSuppressionRuleRow>,
     pub checkpoint_id: i64,
@@ -65,12 +72,41 @@ fn endpoint_key_name(id: &str) -> String {
     format!("endpoint:{id}")
 }
 
-fn active_db_path_and_lang(state: &AppState) -> Result<(PathBuf, String), AppError> {
+fn active_db_path_lang_and_tl(state: &AppState) -> Result<(PathBuf, String, PathBuf), AppError> {
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".to_string()))?;
-    Ok((proj.db_path.clone(), proj.target_lang.clone()))
+    Ok((
+        proj.db_path.clone(),
+        proj.target_lang.clone(),
+        proj.tl_dir.clone(),
+    ))
+}
+
+fn active_db_path_and_lang(state: &AppState) -> Result<(PathBuf, String), AppError> {
+    let (db, lang, _) = active_db_path_lang_and_tl(state)?;
+    Ok((db, lang))
+}
+
+fn resolve_harness_profile(
+    state: &AppState,
+    harness_id: Option<&str>,
+    endpoint_id: Option<&str>,
+) -> Option<HarnessProfile> {
+    let settings = lock(&state.settings).get().clone();
+    let explicit_harness = harness_id.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_ep = endpoint_id.map(str::trim).filter(|s| !s.is_empty());
+    let target_id = if let Some(hid) = explicit_harness {
+        Some(hid.to_string())
+    } else if explicit_ep.is_none() {
+        settings.active_harness_id.clone()
+    } else {
+        None
+    }?;
+    merge_with_default_harnesses(&settings.external_harnesses)
+        .into_iter()
+        .find(|p| p.id == target_id)
 }
 
 fn resolve_endpoint_and_key(
@@ -307,9 +343,93 @@ pub async fn retr_endpoint_set_active(
 ) -> Result<EndpointsListOk, AppError> {
     {
         let mut store = lock(&state.settings);
-        store.patch(serde_json::json!({ "active_endpoint_id": id }))?;
+        let patch = if id.is_some() {
+            serde_json::json!({ "active_endpoint_id": id, "active_harness_id": null })
+        } else {
+            serde_json::json!({ "active_endpoint_id": id })
+        };
+        store.patch(patch)?;
     }
     build_endpoints_list(&state)
+}
+
+// ── 1b. External CLI/ACP Harnesses (RETR_ARCH §7.2–7.4) ──────────────────────
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harnesses_detect(
+    state: State<'_, AppState>,
+) -> Result<HarnessesListOk, AppError> {
+    let (saved, active) = {
+        let s = lock(&state.settings).get().clone();
+        (s.external_harnesses, s.active_harness_id)
+    };
+    let harnesses = detect_harnesses(&saved).await;
+    Ok(HarnessesListOk {
+        harnesses,
+        active_harness_id: active,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_upsert(
+    state: State<'_, AppState>,
+    profile: HarnessProfile,
+) -> Result<HarnessesListOk, AppError> {
+    if profile.id.trim().is_empty() {
+        return Err(AppError::Validation("harness id cannot be empty".into()));
+    }
+    let (saved, active) = {
+        let mut store = lock(&state.settings);
+        let mut list = merge_with_default_harnesses(&store.get().external_harnesses);
+        if let Some(slot) = list.iter_mut().find(|p| p.id == profile.id) {
+            *slot = profile;
+        } else {
+            list.push(profile);
+        }
+        store.patch(serde_json::json!({ "external_harnesses": list }))?;
+        let s = store.get();
+        (s.external_harnesses.clone(), s.active_harness_id.clone())
+    };
+    let harnesses = detect_harnesses(&saved).await;
+    Ok(HarnessesListOk {
+        harnesses,
+        active_harness_id: active,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_set_active(
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> Result<HarnessesListOk, AppError> {
+    let (saved, active) = {
+        let mut store = lock(&state.settings);
+        store.patch(serde_json::json!({ "active_harness_id": id }))?;
+        let s = store.get();
+        (s.external_harnesses.clone(), s.active_harness_id.clone())
+    };
+    let harnesses = detect_harnesses(&saved).await;
+    Ok(HarnessesListOk {
+        harnesses,
+        active_harness_id: active,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_list_models(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<String>, AppError> {
+    let profile = {
+        let s = lock(&state.settings).get().clone();
+        merge_with_default_harnesses(&s.external_harnesses)
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| AppError::NotFound(format!("external harness `{id}` not found")))?
+    };
+    list_harness_models(&profile)
+        .await
+        .map_err(AppError::Internal)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -652,6 +772,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
     discard_staged: bool,
     resend: Option<bool>,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     reasoning: Option<Reasoning>,
 ) -> Result<MessageRewindResult, AppError> {
@@ -672,24 +793,42 @@ pub async fn retr_edit_chat_message<R: Runtime>(
     };
 
     if resend.unwrap_or(true) {
-        let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
-        if let Some(r) = reasoning {
-            ep.reasoning = r;
+        if let Some(profile) =
+            resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+        {
+            spawn_harness_chat_turn(
+                &app,
+                &state,
+                HarnessTurnArgs {
+                    session_id,
+                    prompt: new_content,
+                    profile,
+                    model_override: model,
+                    reasoning_override: reasoning,
+                    attachments: Vec::new(),
+                    reuse_user_message_id: Some(message_id),
+                },
+            )?;
+        } else {
+            let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+            if let Some(r) = reasoning {
+                ep.reasoning = r;
+            }
+            spawn_chat_turn(
+                &app,
+                &state,
+                ChatTurnArgs {
+                    session_id,
+                    prompt: new_content,
+                    endpoint: ep,
+                    api_key: key,
+                    model_override: model,
+                    attachments: Vec::new(),
+                    reuse_user_message_id: Some(message_id),
+                    context_limit: None,
+                },
+            )?;
         }
-        spawn_chat_turn(
-            &app,
-            &state,
-            ChatTurnArgs {
-                session_id,
-                prompt: new_content,
-                endpoint: ep,
-                api_key: key,
-                model_override: model,
-                attachments: Vec::new(),
-                reuse_user_message_id: Some(message_id),
-                context_limit: None,
-            },
-        )?;
     }
 
     Ok(res)
@@ -1004,6 +1143,116 @@ fn spawn_chat_turn<R: Runtime>(
     Ok(())
 }
 
+struct HarnessTurnArgs {
+    session_id: i64,
+    prompt: String,
+    profile: HarnessProfile,
+    model_override: Option<String>,
+    reasoning_override: Option<Reasoning>,
+    attachments: Vec<EntryAttachment>,
+    reuse_user_message_id: Option<i64>,
+}
+
+fn spawn_harness_chat_turn<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    args: HarnessTurnArgs,
+) -> Result<(), AppError> {
+    let HarnessTurnArgs {
+        session_id,
+        prompt,
+        profile,
+        model_override,
+        reasoning_override,
+        attachments,
+        reuse_user_message_id,
+    } = args;
+    let (db_path, _, tl_dir) = active_db_path_lang_and_tl(state)?;
+
+    let cancel = CancellationToken::new();
+    {
+        let mut cancels = lock(&state.chat_cancels);
+        if let Some(prev) = cancels.insert(session_id, cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
+    let app_emit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = app_emit.emit("agent://event", &ev);
+        }
+    });
+
+    // Подключаем `start_batch_translate` через HarnessBatchWorker!
+    let app_batch = app.clone();
+    let prof_batch = profile.clone();
+    let model_batch = model_override.clone();
+    let reason_batch = reasoning_override.unwrap_or(profile.reasoning);
+    let db_batch = db_path.clone();
+    let batch_trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
+        let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
+        let cfg = BatchConfig {
+            file_ids: req.file_ids,
+            scene_labels: req.scene_labels,
+            only_untranslated: req.only_untranslated,
+            ..Default::default()
+        };
+        let eff_model = model_batch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(prof_batch.default_model.as_str());
+        let job = BatchEngine::create_job(
+            &mut db,
+            prof_batch.driver_kind.as_str(),
+            Some(&prof_batch.id),
+            if eff_model.is_empty() {
+                None
+            } else {
+                Some(eff_model)
+            },
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        let st = app_batch.state::<AppState>();
+        spawn_harness_batch_job_runner(
+            &app_batch,
+            &st,
+            db_batch.clone(),
+            job.id,
+            Some(session_id),
+            prof_batch.clone(),
+            model_batch.clone(),
+            reason_batch,
+        );
+        serde_json::to_value(&job).map_err(|e| e.to_string())
+    });
+
+    let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(batch_trigger));
+    let app_done = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = ExternalHarnessRunner::run_chat_turn(
+            &db_path,
+            Some(&tl_dir),
+            mcp,
+            profile,
+            model_override,
+            reasoning_override,
+            session_id,
+            prompt,
+            attachments,
+            reuse_user_message_id,
+            tx,
+            cancel,
+        )
+        .await;
+        let st = app_done.state::<AppState>();
+        lock(&st.chat_cancels).remove(&session_id);
+    });
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_agent_send<R: Runtime>(
@@ -1012,6 +1261,7 @@ pub async fn retr_agent_send<R: Runtime>(
     session_id: i64,
     prompt: String,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     attachments: Option<Vec<EntryAttachment>>,
     context_limit: Option<i64>,
@@ -1019,6 +1269,23 @@ pub async fn retr_agent_send<R: Runtime>(
 ) -> Result<(), AppError> {
     if prompt.trim().is_empty() {
         return Err(AppError::Validation("empty prompt".into()));
+    }
+    if let Some(profile) =
+        resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+    {
+        return spawn_harness_chat_turn(
+            &app,
+            &state,
+            HarnessTurnArgs {
+                session_id,
+                prompt,
+                profile,
+                model_override: model,
+                reasoning_override: reasoning,
+                attachments: attachments.unwrap_or_default(),
+                reuse_user_message_id: None,
+            },
+        );
     }
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
@@ -1049,6 +1316,7 @@ pub async fn retr_agent_retry<R: Runtime>(
     state: State<'_, AppState>,
     session_id: i64,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     context_limit: Option<i64>,
     reasoning: Option<Reasoning>,
@@ -1066,6 +1334,23 @@ pub async fn retr_agent_retry<R: Runtime>(
                 AppError::NotFound("в этой сессии нет сообщения для повторной отправки".into())
             })?
     };
+    if let Some(profile) =
+        resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+    {
+        return spawn_harness_chat_turn(
+            &app,
+            &state,
+            HarnessTurnArgs {
+                session_id,
+                prompt: last_user.content,
+                profile,
+                model_override: model,
+                reasoning_override: reasoning,
+                attachments: Vec::new(),
+                reuse_user_message_id: Some(last_user.id),
+            },
+        );
+    }
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
         ep.reasoning = r;
@@ -1126,21 +1411,40 @@ pub async fn retr_agent_cancel(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_agent_build_bible<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     session_id: i64,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     reasoning: Option<Reasoning>,
 ) -> Result<(), AppError> {
     let (_, target_lang) = active_db_path_and_lang(&state)?;
+    let prompt = build_bible_prompt(&target_lang);
+    if let Some(profile) =
+        resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+    {
+        return spawn_harness_chat_turn(
+            &app,
+            &state,
+            HarnessTurnArgs {
+                session_id,
+                prompt,
+                profile,
+                model_override: model,
+                reasoning_override: reasoning,
+                attachments: Vec::new(),
+                reuse_user_message_id: None,
+            },
+        );
+    }
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
         ep.reasoning = r;
     }
-    let prompt = build_bible_prompt(&target_lang);
     spawn_chat_turn(
         &app,
         &state,
@@ -1245,6 +1549,51 @@ fn spawn_batch_job_runner<R: Runtime>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_harness_batch_job_runner<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    db_path: PathBuf,
+    job_id: i64,
+    parent_session_id: Option<i64>,
+    profile: HarnessProfile,
+    model_override: Option<String>,
+    reasoning: Reasoning,
+) {
+    let cancel = CancellationToken::new();
+    {
+        let mut cancels = lock(&state.batch_cancels);
+        if let Some(prev) = cancels.insert(job_id, cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
+    let app_emit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = app_emit.emit("agent://event", &ev);
+        }
+    });
+
+    let app_done = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = BatchEngine::run_job_with_harness(
+            &db_path,
+            job_id,
+            parent_session_id,
+            profile,
+            model_override,
+            reasoning,
+            tx,
+            cancel,
+        )
+        .await;
+        let st = app_done.state::<AppState>();
+        lock(&st.batch_cancels).remove(&job_id);
+    });
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_batch_list(state: State<'_, AppState>) -> Result<Vec<BatchJobSummary>, AppError> {
     let guard = lock(&state.retr);
@@ -1254,17 +1603,57 @@ pub async fn retr_batch_list(state: State<'_, AppState>) -> Result<Vec<BatchJobS
     Ok(proj.db.list_batch_jobs(20)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_batch_start<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     config: BatchConfig,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     parent_session_id: Option<i64>,
     reasoning: Option<Reasoning>,
 ) -> Result<BatchJobSummary, AppError> {
     let (db_path, _) = active_db_path_and_lang(&state)?;
+    if let Some(profile) =
+        resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+    {
+        let eff_model = model.as_deref().filter(|s| !s.trim().is_empty()).or(
+            if profile.default_model.is_empty() {
+                None
+            } else {
+                Some(profile.default_model.as_str())
+            },
+        );
+        let job = {
+            let mut guard = lock(&state.retr);
+            let proj = guard
+                .as_mut()
+                .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+            BatchEngine::create_job(
+                &mut proj.db,
+                profile.driver_kind.as_str(),
+                Some(&profile.id),
+                eff_model,
+                &config,
+            )
+            .map_err(|e| AppError::Validation(e.to_string()))?
+        };
+        let eff_reasoning = reasoning.unwrap_or(profile.reasoning);
+        spawn_harness_batch_job_runner(
+            &app,
+            &state,
+            db_path,
+            job.id,
+            parent_session_id,
+            profile,
+            model,
+            eff_reasoning,
+        );
+        return Ok(job);
+    }
+
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
         ep.reasoning = r;
@@ -1313,17 +1702,44 @@ pub async fn retr_batch_pause(
     Ok(proj.db.get_batch_job(job_id)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_batch_resume<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     job_id: i64,
     endpoint_id: Option<String>,
+    harness_id: Option<String>,
     model: Option<String>,
     parent_session_id: Option<i64>,
     reasoning: Option<Reasoning>,
 ) -> Result<BatchJobSummary, AppError> {
     let (db_path, _) = active_db_path_and_lang(&state)?;
+    if let Some(profile) =
+        resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
+    {
+        let job = {
+            let guard = lock(&state.retr);
+            let proj = guard
+                .as_ref()
+                .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+            proj.db.update_batch_job_status(job_id, "running")?;
+            proj.db.get_batch_job(job_id)?
+        };
+        let eff_reasoning = reasoning.unwrap_or(profile.reasoning);
+        spawn_harness_batch_job_runner(
+            &app,
+            &state,
+            db_path,
+            job_id,
+            parent_session_id,
+            profile,
+            model,
+            eff_reasoning,
+        );
+        return Ok(job);
+    }
+
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
         ep.reasoning = r;

@@ -39,6 +39,14 @@ pub struct McpHttpServer;
 impl McpHttpServer {
     /// Запускает локальный MCP HTTP сервер на `127.0.0.1:0` с одноразовым Bearer-токеном.
     pub async fn start(service: Arc<McpService>) -> Result<McpHttpHandle, std::io::Error> {
+        Self::start_with_run_id(service, None).await
+    }
+
+    /// Запускает локальный MCP HTTP сервер с привязкой вызовов инструментов к конкретному `run_id`.
+    pub async fn start_with_run_id(
+        service: Arc<McpService>,
+        run_id: Option<i64>,
+    ) -> Result<McpHttpHandle, std::io::Error> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let token = generate_session_token();
@@ -54,7 +62,7 @@ impl McpHttpServer {
                         let svc = service.clone();
                         let tok = token_clone.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, svc, &tok).await;
+                            let _ = handle_connection(stream, svc, &tok, run_id).await;
                         });
                     }
                 }
@@ -83,6 +91,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     service: Arc<McpService>,
     expected_token: &str,
+    run_id: Option<i64>,
 ) -> std::io::Result<()> {
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
@@ -99,18 +108,22 @@ async fn handle_connection(
             break;
         }
         if raw.len() > 64 * 1024 {
-            write_http(&mut stream, 431, r#"{"error":"headers too large"}"#).await?;
+            write_http(&mut stream, 431, r#"{"error":"headers too large"}"#, None).await?;
             return Ok(());
         }
     }
 
     let head_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut method = "POST".to_string();
     let mut content_length = 0usize;
     let mut auth_header: Option<String> = None;
-    let mut session_id = "mcp-http".to_string();
+    let mut session_id = "retr-mcp-session".to_string();
 
     for (idx, line) in head_str.lines().enumerate() {
         if idx == 0 {
+            if let Some(m) = line.split_whitespace().next() {
+                method = m.to_ascii_uppercase();
+            }
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -126,14 +139,28 @@ async fn handle_connection(
         }
     }
 
+    if method == "OPTIONS" {
+        write_http(&mut stream, 204, "", None).await?;
+        return Ok(());
+    }
+
     let expected_auth = format!("Bearer {expected_token}");
     if auth_header.as_deref() != Some(expected_auth.as_str()) {
-        write_http(&mut stream, 401, r#"{"error":"unauthorized"}"#).await?;
+        write_http(&mut stream, 401, r#"{"error":"unauthorized"}"#, None).await?;
+        return Ok(());
+    }
+
+    if method == "GET" {
+        write_http(&mut stream, 405, "", Some(&session_id)).await?;
+        return Ok(());
+    }
+    if method == "DELETE" {
+        write_http(&mut stream, 200, "{}", Some(&session_id)).await?;
         return Ok(());
     }
 
     if content_length > 8 * 1024 * 1024 {
-        write_http(&mut stream, 413, r#"{"error":"payload too large"}"#).await?;
+        write_http(&mut stream, 413, r#"{"error":"payload too large"}"#, None).await?;
         return Ok(());
     }
 
@@ -153,12 +180,18 @@ async fn handle_connection(
             "id": Value::Null,
             "error": { "code": -32700, "message": "Parse error" }
         });
-        write_http(&mut stream, 400, &err.to_string()).await?;
+        write_http(&mut stream, 400, &err.to_string(), None).await?;
         return Ok(());
     };
 
-    let response = dispatch_jsonrpc(&service, &session_id, &req);
-    write_http(&mut stream, 200, &response.to_string()).await?;
+    // JSON-RPC 2.0 уведомления без `id` (напр. `notifications/initialized`) возвращают 202 Accepted.
+    if req.get("id").is_none() {
+        write_http(&mut stream, 202, "", Some(&session_id)).await?;
+        return Ok(());
+    }
+
+    let response = dispatch_jsonrpc_with_run(&service, &session_id, run_id, &req);
+    write_http(&mut stream, 200, &response.to_string(), Some(&session_id)).await?;
     Ok(())
 }
 
@@ -166,17 +199,28 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+async fn write_http(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    session_id: Option<&str>,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    let sid_hdr = session_id
+        .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+        .unwrap_or_default();
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes()).await
@@ -184,6 +228,15 @@ async fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
 
 /// Обработчик JSON-RPC 2.0 запросов MCP (`initialize`, `tools/list`, `tools/call`, `ping`).
 pub fn dispatch_jsonrpc(service: &McpService, session_key: &str, req: &Value) -> Value {
+    dispatch_jsonrpc_with_run(service, session_key, None, req)
+}
+
+pub fn dispatch_jsonrpc_with_run(
+    service: &McpService,
+    session_key: &str,
+    run_id: Option<i64>,
+    req: &Value,
+) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -226,7 +279,7 @@ pub fn dispatch_jsonrpc(service: &McpService, session_key: &str, req: &Value) ->
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match service.call_tool(session_key, None, tool_name, tool_args) {
+            match service.call_tool(session_key, run_id, tool_name, tool_args) {
                 Ok(val) => json!({
                     "jsonrpc": "2.0",
                     "id": id,

@@ -656,6 +656,41 @@ export interface EndpointsListOk {
   active_endpoint_id: string | null;
 }
 
+// --- Stage 4A: External CLI/ACP Harnesses ---
+
+export type DriverKind = "builtin_api" | "acp" | "claude_code" | "codex" | "pi_rpc";
+
+export interface HarnessProfile {
+  id: string;
+  name: string;
+  driver_kind: DriverKind;
+  binary_override?: string | null;
+  default_model: string;
+  reasoning: ReasoningMode;
+  extra_args: string[];
+  strict_isolation: boolean;
+}
+
+export interface HarnessDetectedInfo {
+  id: string;
+  name: string;
+  driver_kind: DriverKind;
+  installed: boolean;
+  binary_path: string | null;
+  version: string | null;
+  default_model: string;
+  reasoning: ReasoningMode;
+  extra_args: string[];
+  strict_isolation: boolean;
+  binary_override: string | null;
+  supports_model_listing: boolean;
+}
+
+export interface HarnessesListOk {
+  harnesses: HarnessDetectedInfo[];
+  active_harness_id: string | null;
+}
+
 export type QaAction = "ignore" | "resolved" | "needs_human_review";
 
 export interface QaResolutionRow {

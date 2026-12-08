@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ApiProtocol, ReasoningMode } from "../../api/types";
+import type { ApiProtocol, DriverKind, HarnessDetectedInfo, ReasoningMode } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { buildModelOptions, protocolShortLabel } from "../../utils/endpointModels";
 
@@ -23,6 +23,11 @@ const REASONING_OPTIONS: ReadonlyArray<{
   { value: "high", label: "Высокий", shortLabel: "Высок.", desc: "Глубокий анализ и правки" },
 ];
 
+const HARNESS_FALLBACK_MODELS: Record<string, readonly string[]> = {
+  claude_code: ["sonnet", "opus", "haiku"],
+  codex: ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "o3"],
+};
+
 export function reasoningShortLabel(mode: ReasoningMode): string {
   return REASONING_OPTIONS.find((o) => o.value === mode)?.shortLabel ?? "Авто";
 }
@@ -36,6 +41,28 @@ function protocolReasoningHint(protocol: ApiProtocol): string {
     case "open_ai_compat":
       return "OpenAI: reasoning_effort";
   }
+}
+
+function harnessReasoningHint(kind: DriverKind): string {
+  switch (kind) {
+    case "claude_code":
+      return "Claude CLI: --effort";
+    case "codex":
+      return "Codex: reasoning_effort";
+    case "pi_rpc":
+      return "pi CLI: --thinking";
+    case "acp":
+      return "ACP: CLI profile";
+    default:
+      return "CLI default";
+  }
+}
+
+function formatHarnessVersion(h: HarnessDetectedInfo): string {
+  if (!h.installed) return "нет";
+  if (!h.version) return "CLI";
+  const cleaned = h.version.replace(/^v/i, "").split(/\s+/)[0] ?? "";
+  return cleaned ? `v${cleaned}` : "CLI";
 }
 
 function fmtCtx(limit: number | undefined | null): string | null {
@@ -55,14 +82,24 @@ export function ModelPickerPopover({
   const endpointModelLimits = useRetrStore((s) => s.endpointModelLimits);
   const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
   const endpointModelsError = useRetrStore((s) => s.endpointModelsError);
+
+  const harnesses = useRetrStore((s) => s.harnesses);
+  const activeHarnessId = useRetrStore((s) => s.activeHarnessId);
+  const harnessModels = useRetrStore((s) => s.harnessModels);
+  const harnessModelsLoading = useRetrStore((s) => s.harnessModelsLoading);
+  const harnessModelsError = useRetrStore((s) => s.harnessModelsError);
+
   const selectedModel = useRetrStore((s) => s.selectedModel);
   const selectedReasoning = useRetrStore((s) => s.selectedReasoning);
 
   const setActiveEndpoint = useRetrStore((s) => s.setActiveEndpoint);
+  const setActiveHarness = useRetrStore((s) => s.setActiveHarness);
   const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
   const setEndpointDefaultModel = useRetrStore((s) => s.setEndpointDefaultModel);
+  const setHarnessDefaultModel = useRetrStore((s) => s.setHarnessDefaultModel);
   const setSelectedReasoning = useRetrStore((s) => s.setSelectedReasoning);
   const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
+  const fetchHarnessModels = useRetrStore((s) => s.fetchHarnessModels);
   const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
 
   const [open, setOpen] = useState(false);
@@ -72,14 +109,42 @@ export function ModelPickerPopover({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  const activeEp = useMemo(
-    () => endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null,
-    [endpoints, activeEndpointId],
+  const activeHarness = useMemo(
+    () => (activeHarnessId ? (harnesses.find((h) => h.id === activeHarnessId) ?? null) : null),
+    [harnesses, activeHarnessId],
   );
-  const currentModel = selectedModel || activeEp?.default_model || "";
-  const currentReasoning: ReasoningMode = selectedReasoning ?? activeEp?.reasoning ?? "auto";
+  const activeEp = useMemo(
+    () =>
+      activeHarness
+        ? null
+        : (endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null),
+    [activeHarness, endpoints, activeEndpointId],
+  );
+  const hasAnyHarnessInstalled = useMemo(() => harnesses.some((h) => h.installed), [harnesses]);
+
+  const currentModel = activeHarness
+    ? selectedModel || activeHarness.default_model || ""
+    : selectedModel || activeEp?.default_model || "";
+  const currentReasoning: ReasoningMode =
+    selectedReasoning ?? activeHarness?.reasoning ?? activeEp?.reasoning ?? "auto";
 
   const allModels = useMemo(() => {
+    if (activeHarness) {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      const push = (m: string | undefined) => {
+        const t = m?.trim();
+        if (t && !seen.has(t)) {
+          seen.add(t);
+          out.push(t);
+        }
+      };
+      for (const m of harnessModels[activeHarness.id] ?? []) push(m);
+      push(currentModel);
+      push(activeHarness.default_model);
+      for (const m of HARNESS_FALLBACK_MODELS[activeHarness.id] ?? []) push(m);
+      return out;
+    }
     if (!activeEp) return [];
     return buildModelOptions(
       activeEp.protocol,
@@ -87,7 +152,7 @@ export function ModelPickerPopover({
       currentModel,
       activeEp.default_model,
     );
-  }, [activeEp, endpointModels, currentModel]);
+  }, [activeHarness, activeEp, harnessModels, endpointModels, currentModel]);
 
   const filteredModels = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -101,8 +166,8 @@ export function ModelPickerPopover({
     const rect = btn.getBoundingClientRect();
     const vw = window.innerWidth || 1200;
     const vh = window.innerHeight || 800;
-    const panelW = Math.min(680, Math.max(320, vw - 24));
-    const panelH = Math.min(340, Math.max(240, vh - 48));
+    const panelW = Math.min(700, Math.max(320, vw - 24));
+    const panelH = Math.min(360, Math.max(240, vh - 48));
 
     let left = rect.left;
     if (left + panelW > vw - 12) {
@@ -164,14 +229,18 @@ export function ModelPickerPopover({
   }, [open, updatePosition]);
 
   const handleSelectModel = (model: string) => {
-    if (!activeEp) return;
     const trimmed = model.trim();
-    if (!trimmed) return;
+    if (activeHarness) {
+      setSelectedModel(trimmed);
+      void setHarnessDefaultModel(activeHarness.id, trimmed);
+      return;
+    }
+    if (!activeEp || !trimmed) return;
     setSelectedModel(trimmed);
     void setEndpointDefaultModel(activeEp.id, trimmed);
   };
 
-  if (endpoints.length === 0 || !activeEp) {
+  if (!activeHarness && !activeEp && !hasAnyHarnessInstalled) {
     return (
       <button
         type="button"
@@ -185,13 +254,32 @@ export function ModelPickerPopover({
     );
   }
 
-  const isLoading = Boolean(endpointModelsLoading[activeEp.id]);
-  const modelsErr = endpointModelsError[activeEp.id] ?? null;
-  const limitsMap = endpointModelLimits[activeEp.id] ?? {};
+  const isLoading = activeHarness
+    ? Boolean(harnessModelsLoading[activeHarness.id])
+    : activeEp
+      ? Boolean(endpointModelsLoading[activeEp.id])
+      : false;
+  const modelsErr = activeHarness
+    ? (harnessModelsError[activeHarness.id] ?? null)
+    : activeEp
+      ? (endpointModelsError[activeEp.id] ?? null)
+      : null;
+  const limitsMap = activeEp ? (endpointModelLimits[activeEp.id] ?? {}) : {};
   const trimmedSearch = search.trim();
   const hasExactMatch =
     trimmedSearch.length > 0 &&
     allModels.some((m) => m.toLowerCase() === trimmedSearch.toLowerCase());
+
+  const triggerSourceName = activeHarness
+    ? activeHarness.name
+    : activeEp
+      ? activeEp.name
+      : "Внешний CLI";
+  const triggerModelName = activeHarness
+    ? currentModel || "По умолчанию CLI"
+    : activeEp
+      ? currentModel || "Выбрать модель"
+      : "Выбрать harness";
 
   return (
     <>
@@ -201,17 +289,18 @@ export function ModelPickerPopover({
         className={`model-picker-trigger ${compact ? "compact" : ""} ${open ? "open" : ""}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label="Выбрать эндпоинт, модель и уровень размышлений"
-        title={`${activeEp.name} · ${currentModel} · Размышления: ${reasoningShortLabel(currentReasoning)}`}
+        aria-label="Выбрать источник, модель и уровень размышлений"
+        title={`${triggerSourceName} · ${triggerModelName} · Размышления: ${reasoningShortLabel(currentReasoning)}`}
         onClick={() => {
           setOpen((v) => !v);
           setSearch("");
         }}
         data-testid={`${testIdPrefix}-trigger`}
       >
-        {!compact && <span className="mp-trig-ep">{activeEp.name}</span>}
+        {activeHarness && <span className="mp-trig-badge">CLI</span>}
+        {!compact && <span className="mp-trig-ep">{triggerSourceName}</span>}
         {!compact && <span className="mp-trig-sep">·</span>}
-        <span className="mp-trig-model">{currentModel || "Выбрать модель"}</span>
+        <span className="mp-trig-model">{triggerModelName}</span>
         <span
           className={`mp-trig-reason ${currentReasoning !== "auto" ? "custom" : ""}`}
           data-testid={`${testIdPrefix}-reasoning-badge`}
@@ -229,22 +318,22 @@ export function ModelPickerPopover({
             ref={panelRef}
             className="model-picker-popover"
             role="dialog"
-            aria-label="Выбор эндпоинта, модели и уровня размышлений"
+            aria-label="Выбор эндпоинта, внешнего harness, модели и уровня размышлений"
             data-testid={`${testIdPrefix}-popover`}
             style={{
               top: coords?.top ?? 120,
               left: coords?.left ?? 24,
-              width: coords?.width ?? 640,
+              width: coords?.width ?? 680,
             }}
           >
-            {/* Left column: Endpoints */}
+            {/* Left column: API Endpoints + External Harnesses */}
             <div className="mp-col mp-col-endpoints">
               <div className="mp-col-head">
-                <span>Эндпоинты</span>
+                <span>Источники</span>
                 <button
                   type="button"
                   className="mp-icon-btn"
-                  title="Настроить API Endpoints"
+                  title="Настроить API Endpoints и внешние Harness'ы"
                   onClick={() => {
                     setOpen(false);
                     setSettingsOpen(true);
@@ -253,30 +342,73 @@ export function ModelPickerPopover({
                   ⚙
                 </button>
               </div>
-              <div className="mp-col-list" role="listbox" aria-label="Список эндпоинтов">
-                {endpoints.map((ep) => {
-                  const isActive = ep.id === activeEp.id;
-                  return (
-                    <button
-                      key={ep.id}
-                      type="button"
-                      role="option"
-                      aria-selected={isActive}
-                      className={`mp-item ${isActive ? "active" : ""}`}
-                      onClick={() => {
-                        setSearch("");
-                        void setActiveEndpoint(ep.id);
-                      }}
-                      data-testid={`mp-endpoint-${ep.id}`}
-                    >
-                      <span className="mp-item-main">
-                        <span className={`mp-dot ${isActive ? "on" : ""}`} />
-                        <span className="mp-item-title">{ep.name}</span>
-                      </span>
-                      <span className="mp-item-meta">{protocolShortLabel(ep.protocol)}</span>
-                    </button>
-                  );
-                })}
+              <div className="mp-col-list" role="listbox" aria-label="Источники моделей">
+                <div className="mp-group-title">API Endpoints</div>
+                {endpoints.length === 0 ? (
+                  <div className="mp-group-empty">Не настроены</div>
+                ) : (
+                  endpoints.map((ep) => {
+                    const isActive = !activeHarness && ep.id === activeEp?.id;
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        className={`mp-item ${isActive ? "active" : ""}`}
+                        onClick={() => {
+                          setSearch("");
+                          void setActiveEndpoint(ep.id);
+                        }}
+                        data-testid={`mp-endpoint-${ep.id}`}
+                      >
+                        <span className="mp-item-main">
+                          <span className={`mp-dot ${isActive ? "on" : ""}`} />
+                          <span className="mp-item-title">{ep.name}</span>
+                        </span>
+                        <span className="mp-item-meta">{protocolShortLabel(ep.protocol)}</span>
+                      </button>
+                    );
+                  })
+                )}
+
+                {harnesses.length > 0 && (
+                  <>
+                    <div className="mp-group-title" style={{ marginTop: 4 }}>
+                      Внешние Harness&apos;ы
+                    </div>
+                    {harnesses.map((h) => {
+                      const isActive = activeHarness?.id === h.id;
+                      const dotClass = isActive ? "on" : h.installed ? "installed" : "";
+                      return (
+                        <button
+                          key={h.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          className={`mp-item ${isActive ? "active" : ""}`}
+                          style={h.installed ? undefined : { opacity: 0.65 }}
+                          title={
+                            h.installed
+                              ? `${h.name} (${h.binary_path ?? "PATH"})${h.strict_isolation ? " · строгая изоляция" : ""}`
+                              : `${h.name}: CLI не найден в PATH`
+                          }
+                          onClick={() => {
+                            setSearch("");
+                            void setActiveHarness(h.id);
+                          }}
+                          data-testid={`mp-harness-${h.id}`}
+                        >
+                          <span className="mp-item-main">
+                            <span className={`mp-dot ${dotClass}`} />
+                            <span className="mp-item-title">{h.name}</span>
+                          </span>
+                          <span className="mp-item-meta">{formatHarnessVersion(h)}</span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
               </div>
               <button
                 type="button"
@@ -286,26 +418,41 @@ export function ModelPickerPopover({
                   setSettingsOpen(true);
                 }}
               >
-                + Добавить эндпоинт
+                + Настроить эндпоинты / CLI
               </button>
             </div>
 
-            {/* Center column: Models of selected endpoint */}
+            {/* Center column: Models of selected endpoint or harness */}
             <div className="mp-col mp-col-models">
               <div className="mp-col-head">
                 <span>
                   Модели <span className="mp-count">({filteredModels.length})</span>
                 </span>
-                <button
-                  type="button"
-                  className="mp-icon-btn"
-                  disabled={isLoading}
-                  title="Обновить список моделей с API"
-                  onClick={() => void fetchEndpointModels(activeEp.id)}
-                  data-testid="mp-refresh-models-btn"
-                >
-                  {isLoading ? "…" : "↻"}
-                </button>
+                {activeHarness ? (
+                  activeHarness.supports_model_listing && activeHarness.installed ? (
+                    <button
+                      type="button"
+                      className="mp-icon-btn"
+                      disabled={isLoading}
+                      title="Запросить список моделей у CLI"
+                      onClick={() => void fetchHarnessModels(activeHarness.id)}
+                      data-testid="mp-refresh-models-btn"
+                    >
+                      {isLoading ? "…" : "↻"}
+                    </button>
+                  ) : null
+                ) : activeEp ? (
+                  <button
+                    type="button"
+                    className="mp-icon-btn"
+                    disabled={isLoading}
+                    title="Обновить список моделей с API"
+                    onClick={() => void fetchEndpointModels(activeEp.id)}
+                    data-testid="mp-refresh-models-btn"
+                  >
+                    {isLoading ? "…" : "↻"}
+                  </button>
+                ) : null}
               </div>
               <div className="mp-search-wrap">
                 <input
@@ -323,12 +470,32 @@ export function ModelPickerPopover({
                   data-testid="mp-model-search"
                 />
               </div>
+              {activeHarness && !activeHarness.installed && (
+                <div className="mp-err-hint">
+                  CLI не найден в PATH — укажите путь в Настройках ⚙
+                </div>
+              )}
               {modelsErr && (
                 <div className="mp-err-hint" title={modelsErr}>
                   {modelsErr}
                 </div>
               )}
               <div className="mp-col-list" role="listbox" aria-label="Список моделей">
+                {activeHarness && !trimmedSearch && (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!currentModel}
+                    className={`mp-item ${!currentModel ? "active" : ""}`}
+                    onClick={() => handleSelectModel("")}
+                    data-testid="mp-model-cli-default"
+                  >
+                    <span className="mp-item-title">По умолчанию CLI</span>
+                    <span className="mp-item-right">
+                      {!currentModel && <span className="mp-check">✓</span>}
+                    </span>
+                  </button>
+                )}
                 {trimmedSearch && !hasExactMatch && (
                   <button
                     type="button"
@@ -361,8 +528,12 @@ export function ModelPickerPopover({
                     </button>
                   );
                 })}
-                {filteredModels.length === 0 && !trimmedSearch && (
-                  <div className="mp-empty">Нажмите ↻, чтобы загрузить модели с API</div>
+                {filteredModels.length === 0 && !trimmedSearch && !activeHarness && (
+                  <div className="mp-empty">
+                    {activeEp
+                      ? "Нажмите ↻, чтобы загрузить модели с API"
+                      : "Выберите источник слева"}
+                  </div>
                 )}
               </div>
             </div>
@@ -394,7 +565,13 @@ export function ModelPickerPopover({
                   );
                 })}
               </div>
-              <div className="mp-proto-hint">{protocolReasoningHint(activeEp.protocol)}</div>
+              <div className="mp-proto-hint">
+                {activeHarness
+                  ? harnessReasoningHint(activeHarness.driver_kind)
+                  : activeEp
+                    ? protocolReasoningHint(activeEp.protocol)
+                    : "Выберите источник"}
+              </div>
             </div>
           </div>,
           document.body,

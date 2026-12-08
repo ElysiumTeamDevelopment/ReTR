@@ -136,6 +136,36 @@ impl ProjectDb {
         Ok(n > 0)
     }
 
+    /// Обновляет метаданные драйвера и внешний `external_session_id` (для `--resume` / ACP `session/load`).
+    pub fn set_chat_session_driver_meta(
+        &self,
+        session_id: i64,
+        driver_kind: &str,
+        profile_id: Option<&str>,
+        model: Option<&str>,
+        external_session_id: Option<&str>,
+    ) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "UPDATE chat_sessions
+             SET driver_kind = ?1,
+                 profile_id = COALESCE(?2, profile_id),
+                 model = COALESCE(?3, model),
+                 external_session_id = COALESCE(?4, external_session_id),
+                 updated_at = ?5
+             WHERE id = ?6",
+            params![
+                driver_kind,
+                profile_id,
+                model,
+                external_session_id,
+                now,
+                session_id
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Обновляет статус и счётчики токенов/контекста сессии.
     pub fn update_chat_session_telemetry(
         &self,

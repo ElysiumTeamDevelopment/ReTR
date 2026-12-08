@@ -85,6 +85,10 @@ const apiMocks = vi.hoisted(() => ({
   retrEndpointSetActive: vi.fn(),
   retrEndpointListModels: vi.fn(),
   retrEndpointProbeModels: vi.fn(),
+  retrHarnessesDetect: vi.fn(),
+  retrHarnessUpsert: vi.fn(),
+  retrHarnessSetActive: vi.fn(),
+  retrHarnessListModels: vi.fn(),
   retrListSessions: vi.fn(),
   retrCreateSession: vi.fn(),
   retrRenameSession: vi.fn(),
@@ -92,6 +96,7 @@ const apiMocks = vi.hoisted(() => ({
   retrPreviewMessageRewind: vi.fn(),
   retrDeleteChatMessage: vi.fn(),
   retrEditChatMessage: vi.fn(),
+  retrAgentSend: vi.fn(),
   retrAgentRetry: vi.fn(),
   retrListQaRules: vi.fn(),
   retrBatchList: vi.fn(),
@@ -165,6 +170,20 @@ beforeEach(() => {
   });
   apiMocks.retrEndpointListModels.mockResolvedValue([]);
   apiMocks.retrEndpointProbeModels.mockResolvedValue([]);
+  apiMocks.retrHarnessesDetect.mockResolvedValue({
+    harnesses: [],
+    active_harness_id: null,
+  });
+  apiMocks.retrHarnessUpsert.mockResolvedValue({
+    harnesses: [],
+    active_harness_id: null,
+  });
+  apiMocks.retrHarnessSetActive.mockResolvedValue({
+    harnesses: [],
+    active_harness_id: null,
+  });
+  apiMocks.retrHarnessListModels.mockResolvedValue([]);
+  apiMocks.retrAgentSend.mockResolvedValue(undefined);
   apiMocks.retrListSessions.mockResolvedValue([
     {
       id: 1,
@@ -269,6 +288,12 @@ beforeEach(() => {
     endpointModels: {},
     endpointModelsLoading: {},
     endpointModelsError: {},
+    harnesses: [],
+    activeHarnessId: null,
+    harnessesLoading: false,
+    harnessModels: {},
+    harnessModelsLoading: {},
+    harnessModelsError: {},
     selectedModel: "",
     selectedReasoning: "auto",
     sessions: [],
@@ -570,5 +595,114 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
     expect(screen.getByTestId("slash-opt-compact")).toBeInTheDocument();
     expect(screen.getByTestId("slash-opt-qa")).toBeInTheDocument();
+  });
+
+  it("auto-detects external CLI harnesses in 3-column picker and SettingsDrawer, routes prompts via harnessId", async () => {
+    let harnesses = [
+      {
+        id: "claude_code",
+        name: "Claude Code",
+        driver_kind: "claude_code" as const,
+        installed: true,
+        binary_path: "C:/Users/dev/.local/bin/claude.exe",
+        version: "2.1.339",
+        default_model: "sonnet",
+        reasoning: "auto" as const,
+        extra_args: [],
+        strict_isolation: true,
+        binary_override: null,
+        supports_model_listing: false,
+      },
+      {
+        id: "opencode",
+        name: "OpenCode (ACP)",
+        driver_kind: "acp" as const,
+        installed: true,
+        binary_path: "C:/scoop/shims/opencode.exe",
+        version: "2.3.2",
+        default_model: "",
+        reasoning: "auto" as const,
+        extra_args: [],
+        strict_isolation: true,
+        binary_override: null,
+        supports_model_listing: true,
+      },
+    ];
+    let activeHarnessId: string | null = null;
+
+    apiMocks.retrHarnessesDetect.mockImplementation(async () => ({
+      harnesses,
+      active_harness_id: activeHarnessId,
+    }));
+    apiMocks.retrHarnessSetActive.mockImplementation(async (id: string | null) => {
+      activeHarnessId = id;
+      return { harnesses, active_harness_id: activeHarnessId };
+    });
+    apiMocks.retrHarnessUpsert.mockImplementation(async (profile) => {
+      harnesses = harnesses.map((h) =>
+        h.id === profile.id
+          ? {
+              ...h,
+              default_model: profile.default_model,
+              reasoning: profile.reasoning,
+              strict_isolation: profile.strict_isolation,
+              extra_args: profile.extra_args,
+              binary_override: profile.binary_override ?? null,
+            }
+          : h,
+      );
+      return { harnesses, active_harness_id: activeHarnessId };
+    });
+    apiMocks.retrHarnessListModels.mockResolvedValue(["anthropic/claude-sonnet-4-5", "openai/gpt-5"]);
+
+    render(<App />);
+
+    // Even with 0 API endpoints, installed external harnesses reveal the 3-column model picker trigger
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-trigger")).toBeInTheDocument(),
+    );
+
+    // Open picker and activate Claude Code harness
+    fireEvent.click(screen.getByTestId("agent-model-picker-trigger"));
+    expect(screen.getByTestId("mp-harness-claude_code")).toBeInTheDocument();
+    expect(screen.getByTestId("mp-harness-opencode")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("mp-harness-claude_code"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessSetActive).toHaveBeenCalledWith("claude_code"),
+    );
+
+    // Trigger now displays CLI badge + Claude Code + sonnet
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-trigger").textContent).toContain("Claude Code"),
+    );
+    expect(screen.getByTestId("agent-model-picker-trigger").textContent).toContain("CLI");
+
+    // Sending a prompt routes via harnessId (not endpointId)
+    const composer = screen.getByTestId("agent-composer-input");
+    fireEvent.change(composer, { target: { value: "Проверь сцену intro" } });
+    fireEvent.keyDown(composer, { key: "Enter", shiftKey: false });
+    await waitFor(() => expect(apiMocks.retrAgentSend).toHaveBeenCalled());
+    expect(apiMocks.retrAgentSend.mock.calls[0]?.[2]).toMatchObject({
+      endpointId: null,
+      harnessId: "claude_code",
+      model: "sonnet",
+    });
+
+    // Open Settings -> External Harnesses tab, toggle strict isolation and save
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+    await waitFor(() => expect(screen.getByTestId("harness-card-claude_code")).toBeInTheDocument());
+    expect(screen.getByTestId("harness-card-opencode")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("harness-edit-btn-claude_code"));
+    const strictCheckbox = screen.getByTestId("harness-strict-claude_code") as HTMLInputElement;
+    expect(strictCheckbox.checked).toBe(true);
+    fireEvent.click(strictCheckbox);
+    fireEvent.submit(screen.getByTestId("harness-form-claude_code"));
+
+    await waitFor(() => expect(apiMocks.retrHarnessUpsert).toHaveBeenCalled());
+    const savedProfile = apiMocks.retrHarnessUpsert.mock.calls.at(-1)?.[0];
+    expect(savedProfile?.strict_isolation).toBe(false);
   });
 });

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use retr_agent::HarnessProfile;
 use rpy_ai::{ApiEndpoint, Reasoning};
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,10 @@ pub struct Settings {
     pub api_endpoints: Vec<ApiEndpoint>,
     /// ID активного API Endpoint для чата и батч-перевода.
     pub active_endpoint_id: Option<String>,
+    /// Профили внешних CLI/ACP harness'ов (Antigravity, OpenCode, Claude Code, Codex, pi — RETR_ARCH §7.2).
+    pub external_harnesses: Vec<HarnessProfile>,
+    /// ID активного внешнего harness'а (если `Some`, чат и батч идут через него вместо API Endpoint).
+    pub active_harness_id: Option<String>,
     /// Слот быстрой/экономичной модели для `spawn_subagent(profile="fast")` и `start_batch_translate`.
     pub subagent_fast_slot: ModelSlot,
     /// Слот сильной модели для `spawn_subagent(profile="strong")`.
@@ -138,6 +143,8 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             api_endpoints: Vec::new(),
             active_endpoint_id: None,
+            external_harnesses: Vec::new(),
+            active_harness_id: None,
             subagent_fast_slot: ModelSlot::default(),
             subagent_strong_slot: ModelSlot::default(),
             subagent_allow_model_override: false,

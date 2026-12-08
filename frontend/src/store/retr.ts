@@ -17,6 +17,8 @@ import type {
   EntryFilter,
   EntryRow,
   GlossaryTermInput,
+  HarnessDetectedInfo,
+  HarnessProfile,
   JobFinishedPayload,
   JobProgressPayload,
   MergeScope,
@@ -167,6 +169,13 @@ interface RetrState {
   endpointModelLimits: Record<string, Record<string, number>>;
   endpointModelsLoading: Record<string, boolean>;
   endpointModelsError: Record<string, string | null>;
+  // Stage 4A: External CLI/ACP Harnesses
+  harnesses: HarnessDetectedInfo[];
+  activeHarnessId: string | null;
+  harnessesLoading: boolean;
+  harnessModels: Record<string, string[]>;
+  harnessModelsLoading: Record<string, boolean>;
+  harnessModelsError: Record<string, string | null>;
   selectedModel: string;
   selectedReasoning: ReasoningMode;
   compactingSessionId: number | null;
@@ -262,6 +271,13 @@ interface RetrState {
   }) => Promise<{ models: string[]; error: string | null }>;
   setEndpointDefaultModel: (id: string, model: string) => Promise<boolean>;
   setEndpointReasoning: (id: string, reasoning: ReasoningMode) => Promise<boolean>;
+  // Stage 4A actions: External CLI/ACP Harnesses
+  loadHarnesses: () => Promise<void>;
+  setActiveHarness: (id: string | null) => Promise<void>;
+  upsertHarness: (profile: HarnessProfile, opts?: { silent?: boolean }) => Promise<boolean>;
+  fetchHarnessModels: (id: string, opts?: { silent?: boolean }) => Promise<string[]>;
+  setHarnessDefaultModel: (id: string, model: string) => Promise<boolean>;
+  setHarnessReasoning: (id: string, reasoning: ReasoningMode) => Promise<boolean>;
   setSelectedModel: (model: string) => void;
   setSelectedReasoning: (reasoning: ReasoningMode) => Promise<void>;
 
@@ -354,6 +370,12 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   endpointModelLimits: {},
   endpointModelsLoading: {},
   endpointModelsError: {},
+  harnesses: [],
+  activeHarnessId: null,
+  harnessesLoading: false,
+  harnessModels: {},
+  harnessModelsLoading: {},
+  harnessModelsError: {},
   selectedModel: "",
   selectedReasoning: "auto",
   compactingSessionId: null,
@@ -1148,10 +1170,13 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       set((s) => ({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
-        selectedModel: s.selectedModel || activeEp?.default_model || "",
-        selectedReasoning: activeEp?.reasoning ?? s.selectedReasoning,
+        selectedModel: s.activeHarnessId ? s.selectedModel : s.selectedModel || activeEp?.default_model || "",
+        selectedReasoning: s.activeHarnessId
+          ? s.selectedReasoning
+          : (activeEp?.reasoning ?? s.selectedReasoning),
       }));
       if (
+        !get().activeHarnessId &&
         activeEp &&
         canAutoFetchModels(activeEp) &&
         !(get().endpointModels[activeEp.id]?.length) &&
@@ -1202,6 +1227,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       set({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
+        activeHarnessId: id ? null : get().activeHarnessId,
         selectedModel: ep?.default_model ?? "",
         selectedReasoning: ep?.reasoning ?? "auto",
       });
@@ -1387,10 +1413,180 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }
   },
 
+  // ── Stage 4A: External CLI/ACP Harnesses ─────────────────────────────────
+
+  loadHarnesses: async () => {
+    if (typeof api.retrHarnessesDetect !== "function") return;
+    set({ harnessesLoading: true });
+    try {
+      const res = await api.retrHarnessesDetect();
+      const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
+      set((s) => ({
+        harnesses: res.harnesses,
+        activeHarnessId: res.active_harness_id,
+        harnessesLoading: false,
+        selectedModel: activeH ? activeH.default_model : s.selectedModel,
+        selectedReasoning: activeH ? activeH.reasoning : s.selectedReasoning,
+      }));
+      if (
+        activeH &&
+        activeH.installed &&
+        activeH.supports_model_listing &&
+        !(get().harnessModels[activeH.id]?.length) &&
+        !get().harnessModelsLoading[activeH.id]
+      ) {
+        void get().fetchHarnessModels(activeH.id, { silent: true });
+      }
+    } catch {
+      set({ harnessesLoading: false });
+    }
+  },
+
+  setActiveHarness: async (id) => {
+    const prev = get().harnesses.find((h) => h.id === id) ?? null;
+    if (id !== null && prev) {
+      set({
+        activeHarnessId: id,
+        selectedModel: prev.default_model,
+        selectedReasoning: prev.reasoning,
+      });
+    } else if (id === null) {
+      const activeEp =
+        get().endpoints.find((e) => e.id === get().activeEndpointId) ?? get().endpoints[0] ?? null;
+      set({
+        activeHarnessId: null,
+        selectedModel: activeEp?.default_model ?? "",
+        selectedReasoning: activeEp?.reasoning ?? "auto",
+      });
+    }
+    try {
+      const res = await api.retrHarnessSetActive(id);
+      const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
+      set((s) => ({
+        harnesses: res.harnesses,
+        activeHarnessId: res.active_harness_id,
+        selectedModel: activeH ? activeH.default_model : s.selectedModel,
+        selectedReasoning: activeH ? activeH.reasoning : s.selectedReasoning,
+      }));
+      if (
+        activeH &&
+        activeH.installed &&
+        activeH.supports_model_listing &&
+        !(get().harnessModels[activeH.id]?.length) &&
+        !get().harnessModelsLoading[activeH.id]
+      ) {
+        void get().fetchHarnessModels(activeH.id, { silent: true });
+      }
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  upsertHarness: async (profile, opts) => {
+    try {
+      const res = await api.retrHarnessUpsert(profile);
+      set((s) => ({
+        harnesses: res.harnesses,
+        activeHarnessId: res.active_harness_id,
+        selectedModel:
+          s.activeHarnessId === profile.id ? profile.default_model : s.selectedModel,
+        selectedReasoning:
+          s.activeHarnessId === profile.id ? profile.reasoning : s.selectedReasoning,
+      }));
+      if (!opts?.silent) {
+        useUiStore.getState().pushToast("info", `Профиль «${profile.name}» сохранён`);
+      }
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  fetchHarnessModels: async (id, opts) => {
+    const silent = opts?.silent === true;
+    set((s) => ({
+      harnessModelsLoading: { ...s.harnessModelsLoading, [id]: true },
+      harnessModelsError: { ...s.harnessModelsError, [id]: null },
+    }));
+    try {
+      const models = await api.retrHarnessListModels(id);
+      set((s) => ({
+        harnessModels: { ...s.harnessModels, [id]: models },
+        harnessModelsLoading: { ...s.harnessModelsLoading, [id]: false },
+        harnessModelsError: { ...s.harnessModelsError, [id]: null },
+      }));
+      if (!silent) {
+        useUiStore.getState().pushToast("info", `Загружено моделей CLI: ${models.length}`);
+      }
+      return models;
+    } catch (e) {
+      const msg = errMsg(e);
+      set((s) => ({
+        harnessModelsLoading: { ...s.harnessModelsLoading, [id]: false },
+        harnessModelsError: { ...s.harnessModelsError, [id]: msg },
+      }));
+      if (!silent) {
+        useUiStore.getState().pushToast("error", msg);
+      }
+      return [];
+    }
+  },
+
+  setHarnessDefaultModel: async (id, model) => {
+    const trimmed = model.trim();
+    const h = get().harnesses.find((x) => x.id === id);
+    if (!h) return false;
+    set((s) => ({
+      selectedModel: s.activeHarnessId === id ? trimmed : s.selectedModel,
+      harnesses: s.harnesses.map((x) => (x.id === id ? { ...x, default_model: trimmed } : x)),
+    }));
+    return get().upsertHarness(
+      {
+        id: h.id,
+        name: h.name,
+        driver_kind: h.driver_kind,
+        binary_override: h.binary_override,
+        default_model: trimmed,
+        reasoning: h.reasoning,
+        extra_args: h.extra_args,
+        strict_isolation: h.strict_isolation,
+      },
+      { silent: true },
+    );
+  },
+
+  setHarnessReasoning: async (id, reasoning) => {
+    const h = get().harnesses.find((x) => x.id === id);
+    if (!h) return false;
+    set((s) => ({
+      selectedReasoning: s.activeHarnessId === id ? reasoning : s.selectedReasoning,
+      harnesses: s.harnesses.map((x) => (x.id === id ? { ...x, reasoning } : x)),
+    }));
+    return get().upsertHarness(
+      {
+        id: h.id,
+        name: h.name,
+        driver_kind: h.driver_kind,
+        binary_override: h.binary_override,
+        default_model: h.default_model,
+        reasoning,
+        extra_args: h.extra_args,
+        strict_isolation: h.strict_isolation,
+      },
+      { silent: true },
+    );
+  },
+
   setSelectedModel: (model) => set({ selectedModel: model }),
 
   setSelectedReasoning: async (reasoning) => {
     set({ selectedReasoning: reasoning });
+    const harnessId = get().activeHarnessId;
+    if (harnessId) {
+      await get().setHarnessReasoning(harnessId, reasoning);
+      return;
+    }
     const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
     if (activeId) {
       await get().setEndpointReasoning(activeId, reasoning);
@@ -1405,9 +1601,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     try {
       let sessions = await api.retrListSessions();
       if (sessions.length === 0) {
+        const activeH = get().harnesses.find((h) => h.id === get().activeHarnessId) ?? null;
         const created = await api.retrCreateSession("Основная сессия", {
-          driverKind: "builtin_api",
-          profileId: get().activeEndpointId,
+          driverKind: activeH ? activeH.driver_kind : "builtin_api",
+          profileId: activeH ? activeH.id : get().activeEndpointId,
           model: get().selectedModel || null,
         });
         sessions = [created];
@@ -1429,9 +1626,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     if (!get().project) return null;
     try {
       const count = get().sessions.filter((s) => s.kind === "main").length + 1;
+      const activeH = get().harnesses.find((h) => h.id === get().activeHarnessId) ?? null;
       const row = await api.retrCreateSession(title?.trim() || `Сессия #${count}`, {
-        driverKind: "builtin_api",
-        profileId: get().activeEndpointId,
+        driverKind: activeH ? activeH.driver_kind : "builtin_api",
+        profileId: activeH ? activeH.id : get().activeEndpointId,
         model: get().selectedModel || null,
       });
       set((s) => ({
@@ -1494,10 +1692,28 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   sendAgentPrompt: async (prompt, attachments = []) => {
     const trimmed = prompt.trim();
     if (!trimmed || !get().project) return;
-    if (get().endpoints.length === 0) {
+    const activeHarnessId = get().activeHarnessId;
+    const activeHarness = activeHarnessId
+      ? (get().harnesses.find((h) => h.id === activeHarnessId) ?? null)
+      : null;
+
+    if (!activeHarnessId && get().endpoints.length === 0) {
       useUiStore
         .getState()
-        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙), чтобы общаться с агентом.");
+        .pushToast(
+          "warning",
+          "Добавьте API Endpoint или выберите внешний CLI Harness в Настройках (⚙).",
+        );
+      set({ settingsOpen: true });
+      return;
+    }
+    if (activeHarness && !activeHarness.installed) {
+      useUiStore
+        .getState()
+        .pushToast(
+          "warning",
+          `CLI «${activeHarness.name}» не найден в PATH. Установите его или укажите путь в Настройках.`,
+        );
       set({ settingsOpen: true });
       return;
     }
@@ -1528,16 +1744,22 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       },
     }));
 
-    const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
-    const activeEp = get().endpoints.find((e) => e.id === activeId);
-    const chosenModel = get().selectedModel || activeEp?.default_model || "";
-    const resolvedLimit =
-      activeEp?.context_limit ??
-      (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null);
+    const activeId = activeHarnessId
+      ? null
+      : (get().activeEndpointId ?? get().endpoints[0]?.id ?? null);
+    const activeEp = activeId ? get().endpoints.find((e) => e.id === activeId) : null;
+    const chosenModel = activeHarnessId
+      ? (get().selectedModel || activeHarness?.default_model || "").trim()
+      : get().selectedModel || activeEp?.default_model || "";
+    const resolvedLimit = activeHarnessId
+      ? null
+      : (activeEp?.context_limit ??
+        (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null));
 
     try {
       await api.retrAgentSend(sessionId, trimmed, {
         endpointId: activeId,
+        harnessId: activeHarnessId,
         model: chosenModel || null,
         attachments,
         contextLimit: resolvedLimit,
@@ -1560,10 +1782,18 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   retryLastPrompt: async (sessionId) => {
     const sid = sessionId ?? get().activeSessionId;
     if (sid === null || !get().project) return;
-    if (get().endpoints.length === 0) {
+    const activeHarnessId = get().activeHarnessId;
+    const activeHarness = activeHarnessId
+      ? (get().harnesses.find((h) => h.id === activeHarnessId) ?? null)
+      : null;
+
+    if (!activeHarnessId && get().endpoints.length === 0) {
       useUiStore
         .getState()
-        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙), чтобы повторить отправку.");
+        .pushToast(
+          "warning",
+          "Добавьте API Endpoint или выберите внешний CLI Harness в Настройках (⚙).",
+        );
       set({ settingsOpen: true });
       return;
     }
@@ -1574,15 +1804,21 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         [sid]: { text: "", tools: [], blocks: [] },
       },
     }));
-    const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
-    const activeEp = get().endpoints.find((e) => e.id === activeId);
-    const chosenModel = get().selectedModel || activeEp?.default_model || "";
-    const resolvedLimit =
-      activeEp?.context_limit ??
-      (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null);
+    const activeId = activeHarnessId
+      ? null
+      : (get().activeEndpointId ?? get().endpoints[0]?.id ?? null);
+    const activeEp = activeId ? get().endpoints.find((e) => e.id === activeId) : null;
+    const chosenModel = activeHarnessId
+      ? (get().selectedModel || activeHarness?.default_model || "").trim()
+      : get().selectedModel || activeEp?.default_model || "";
+    const resolvedLimit = activeHarnessId
+      ? null
+      : (activeEp?.context_limit ??
+        (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null));
     try {
       await api.retrAgentRetry(sid, {
         endpointId: activeId,
+        harnessId: activeHarnessId,
         model: chosenModel || null,
         contextLimit: resolvedLimit,
         reasoning: get().selectedReasoning,
@@ -1669,11 +1905,13 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   editChatMessage: async (sessionId, messageId, newContent, discardStaged) => {
     const trimmed = newContent.trim();
     if (!trimmed) return false;
-    const canResend = get().endpoints.length > 0;
+    const activeHarnessId = get().activeHarnessId;
+    const canResend = Boolean(activeHarnessId) || get().endpoints.length > 0;
     try {
       const res = await api.retrEditChatMessage(sessionId, messageId, trimmed, discardStaged, {
         resend: canResend,
-        endpointId: get().activeEndpointId,
+        endpointId: activeHarnessId ? null : get().activeEndpointId,
+        harnessId: activeHarnessId,
         model: get().selectedModel || null,
         reasoning: get().selectedReasoning,
       });
@@ -1731,10 +1969,14 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   buildBibleWithAgent: async () => {
     if (!get().project) return;
-    if (get().endpoints.length === 0) {
+    const activeHarnessId = get().activeHarnessId;
+    if (!activeHarnessId && get().endpoints.length === 0) {
       useUiStore
         .getState()
-        .pushToast("warning", "Сначала настройте API Endpoint в Настройках (⚙).");
+        .pushToast(
+          "warning",
+          "Сначала настройте API Endpoint или выберите CLI Harness в Настройках (⚙).",
+        );
       set({ settingsOpen: true });
       return;
     }
@@ -1748,7 +1990,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }));
     try {
       await api.retrAgentBuildBible(created.id, {
-        endpointId: get().activeEndpointId,
+        endpointId: activeHarnessId ? null : get().activeEndpointId,
+        harnessId: activeHarnessId,
         model: get().selectedModel || null,
         reasoning: get().selectedReasoning,
       });
@@ -1807,10 +2050,14 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   startBatch: async (config) => {
     if (!get().project) return false;
-    if (get().endpoints.length === 0) {
+    const activeHarnessId = get().activeHarnessId;
+    if (!activeHarnessId && get().endpoints.length === 0) {
       useUiStore
         .getState()
-        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙) для запуска батча.");
+        .pushToast(
+          "warning",
+          "Добавьте API Endpoint или выберите CLI Harness в Настройках (⚙) для запуска батча.",
+        );
       set({ settingsOpen: true });
       return false;
     }
@@ -1823,7 +2070,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     };
     try {
       const job = await api.retrBatchStart(fullCfg, {
-        endpointId: get().activeEndpointId,
+        endpointId: activeHarnessId ? null : get().activeEndpointId,
+        harnessId: activeHarnessId,
         model: get().selectedModel || null,
         parentSessionId: get().activeSessionId,
         reasoning: get().selectedReasoning,
@@ -1852,8 +2100,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   resumeBatch: async (jobId) => {
     try {
+      const activeHarnessId = get().activeHarnessId;
       const updated = await api.retrBatchResume(jobId, {
-        endpointId: get().activeEndpointId,
+        endpointId: activeHarnessId ? null : get().activeEndpointId,
+        harnessId: activeHarnessId,
         model: get().selectedModel || null,
         parentSessionId: get().activeSessionId,
         reasoning: get().selectedReasoning,

@@ -27,6 +27,8 @@ import type {
   EntryRow,
   ExportTlResult,
   GlossaryTermInput,
+  HarnessProfile,
+  HarnessesListOk,
   InlineEditResult,
   InsertOk,
   LanguagesOk,
@@ -355,6 +357,14 @@ export const api = {
       endpoint_id: params.endpointId ?? null,
     }),
 
+  // --- Stage 4A: External CLI/ACP Harnesses ---
+  retrHarnessesDetect: () => call<HarnessesListOk>("retr_harnesses_detect"),
+  retrHarnessUpsert: (profile: HarnessProfile) =>
+    call<HarnessesListOk>("retr_harness_upsert", { profile }),
+  retrHarnessSetActive: (id: string | null) =>
+    call<HarnessesListOk>("retr_harness_set_active", { id }),
+  retrHarnessListModels: (id: string) => call<string[]>("retr_harness_list_models", { id }),
+
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
     call<QaResolveResult>("retr_resolve_qa_issue", {
       entry_id: entryId,
@@ -407,6 +417,7 @@ export const api = {
     opts?: {
       resend?: boolean;
       endpointId?: string | null;
+      harnessId?: string | null;
       model?: string | null;
       reasoning?: ReasoningMode | null;
     },
@@ -418,6 +429,7 @@ export const api = {
       discard_staged: discardStaged,
       resend: opts?.resend ?? true,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       reasoning: opts?.reasoning ?? null,
     }),
@@ -427,6 +439,7 @@ export const api = {
     prompt: string,
     opts?: {
       endpointId?: string | null;
+      harnessId?: string | null;
       model?: string | null;
       attachments?: EntryAttachment[];
       contextLimit?: number | null;
@@ -437,6 +450,7 @@ export const api = {
       session_id: sessionId,
       prompt,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       attachments: opts?.attachments ?? [],
       context_limit: opts?.contextLimit ?? null,
@@ -446,6 +460,7 @@ export const api = {
     sessionId: number,
     opts?: {
       endpointId?: string | null;
+      harnessId?: string | null;
       model?: string | null;
       contextLimit?: number | null;
       reasoning?: ReasoningMode | null;
@@ -454,6 +469,7 @@ export const api = {
     call<void>("retr_agent_retry", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       context_limit: opts?.contextLimit ?? null,
       reasoning: opts?.reasoning ?? null,
@@ -471,11 +487,17 @@ export const api = {
     call<boolean>("retr_agent_cancel", { session_id: sessionId }),
   retrAgentBuildBible: (
     sessionId: number,
-    opts?: { endpointId?: string | null; model?: string | null; reasoning?: ReasoningMode | null },
+    opts?: {
+      endpointId?: string | null;
+      harnessId?: string | null;
+      model?: string | null;
+      reasoning?: ReasoningMode | null;
+    },
   ) =>
     call<void>("retr_agent_build_bible", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       reasoning: opts?.reasoning ?? null,
     }),
@@ -497,6 +519,7 @@ export const api = {
     config: BatchConfig,
     opts?: {
       endpointId?: string | null;
+      harnessId?: string | null;
       model?: string | null;
       parentSessionId?: number | null;
       reasoning?: ReasoningMode | null;
@@ -505,6 +528,7 @@ export const api = {
     call<BatchJobSummary>("retr_batch_start", {
       config,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       parent_session_id: opts?.parentSessionId ?? null,
       reasoning: opts?.reasoning ?? null,
@@ -514,6 +538,7 @@ export const api = {
     jobId: number,
     opts?: {
       endpointId?: string | null;
+      harnessId?: string | null;
       model?: string | null;
       parentSessionId?: number | null;
       reasoning?: ReasoningMode | null;
@@ -522,6 +547,7 @@ export const api = {
     call<BatchJobSummary>("retr_batch_resume", {
       job_id: jobId,
       endpoint_id: opts?.endpointId ?? null,
+      harness_id: opts?.harnessId ?? null,
       model: opts?.model ?? null,
       parent_session_id: opts?.parentSessionId ?? null,
       reasoning: opts?.reasoning ?? null,

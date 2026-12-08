@@ -6,17 +6,21 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
+use retr_mcp::McpService;
 use retr_project::{
     BatchJobSummary, BibleSnapshot, EntryFilter, EntryRow, ProjectDb, ReviewStatus, StageEditInput,
     TmMatch,
 };
 use retr_qa::QaStatus;
-use rpy_ai::{AiError, ApiEndpoint, EndpointClient, LlmMessage};
+use rpy_ai::{AiError, ApiEndpoint, EndpointClient, LlmMessage, Reasoning};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::harness::runner::classify_harness_error_code;
+use crate::harness::{ExternalHarnessRunner, HarnessProfile};
 use crate::prompts::{build_batch_chunk_prompt, extract_json_array};
 use crate::{AgentError, AgentEvent};
 
@@ -453,6 +457,386 @@ impl BatchEngine {
             "rate_limited"
         } else if cancelled {
             "paused"
+        } else {
+            "completed"
+        };
+
+        let final_summary = {
+            let db = ProjectDb::open(db_path)?;
+            db.update_batch_job_status(job_id, final_status)?;
+            db.finish_agent_run(run_id, final_status, total_in, total_out)?;
+            db.get_batch_job(job_id)?
+        };
+
+        let _ = events_tx
+            .send(AgentEvent::BatchProgress {
+                job_id,
+                status: final_summary.status.clone(),
+                done_chunks: final_summary.done_chunks,
+                total_chunks: final_summary.total_chunks,
+                failed_chunks: final_summary.failed_chunks,
+                current_label: None,
+            })
+            .await;
+
+        Ok(final_summary)
+    }
+
+    /// `HarnessBatchWorker` (RETR_ARCH §7.3): возобновляемый батч-перевод через внешний CLI/ACP harness
+    /// с переиспользованием сессии на `chunks_per_session` чанков (prompt cache) и авто-паузой при rate-limit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_job_with_harness(
+        db_path: &Path,
+        job_id: i64,
+        parent_session_id: Option<i64>,
+        profile: HarnessProfile,
+        model_override: Option<String>,
+        reasoning: Reasoning,
+        events_tx: mpsc::Sender<AgentEvent>,
+        cancel: CancellationToken,
+    ) -> Result<BatchJobSummary, AgentError> {
+        const CHUNKS_PER_SESSION: usize = 4;
+
+        let model_name = model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(profile.default_model.trim())
+            .to_string();
+
+        let (cfg, target_lang, chunks) = {
+            let db = ProjectDb::open(db_path)?;
+            let job = db.get_batch_job(job_id)?;
+            db.update_batch_job_status(job_id, "running")?;
+            let cfg: BatchConfig = serde_json::from_str(&job.config_json).unwrap_or_default();
+            let lang = db
+                .get_meta("target_lang")?
+                .unwrap_or_else(|| "russian".to_string());
+            let chunks = db.list_batch_chunks(job_id)?;
+            (cfg, lang, chunks)
+        };
+
+        let total_chunks = chunks.len();
+        let display_model = if model_name.is_empty() {
+            profile.name.clone()
+        } else {
+            format!("{}:{}", profile.id, model_name)
+        };
+        let run_id = {
+            let db = ProjectDb::open(db_path)?;
+            db.start_agent_run(
+                profile.driver_kind.as_str(),
+                Some(&display_model),
+                Some(&format!("Batch #{job_id} ({total_chunks} chunks)")),
+            )?
+        };
+
+        let mcp = Arc::new(McpService::from_db_path(db_path.to_path_buf()));
+        let mut total_in = 0i64;
+        let mut total_out = 0i64;
+        let mut rate_limited = false;
+        let mut cancelled = false;
+        let mut active_ext_sid: Option<String> = None;
+        let mut ext_sid_chunks: usize = 0;
+        let mut last_scene: Option<String> = None;
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if chunk.status == "done" {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+
+            if last_scene != chunk.scene_label || ext_sid_chunks >= CHUNKS_PER_SESSION {
+                active_ext_sid = None;
+                ext_sid_chunks = 0;
+                last_scene = chunk.scene_label.clone();
+            }
+
+            let chunk_label = format!(
+                "Чанк {}/{} · {}",
+                idx + 1,
+                total_chunks,
+                chunk.scene_label.as_deref().unwrap_or("global")
+            );
+
+            let (child_session_id, entries, filtered_bible, prev_window, tm_hints) = {
+                let db = ProjectDb::open(db_path)?;
+                db.update_batch_chunk(chunk.id, "running", chunk.attempts + 1, None)?;
+                let child = db.create_chat_session(
+                    &chunk_label,
+                    "batch_worker",
+                    parent_session_id,
+                    Some(job_id),
+                    Some(chunk.id),
+                    Some(profile.driver_kind.as_str()),
+                    Some(&profile.id),
+                    Some(&display_model),
+                )?;
+                db.update_chat_session_telemetry(child.id, "running", 0, 0, None, Some(200_000))?;
+
+                let mut rows = Vec::with_capacity(chunk.entry_ids.len());
+                for &eid in &chunk.entry_ids {
+                    if let Ok(r) = db.get_entry(eid) {
+                        rows.push(r);
+                    }
+                }
+                let bible = filter_bible_for_entries(&db.get_bible()?, &rows);
+                let prev = load_sliding_window(&db, chunk.file_id, rows.first(), 8)?;
+                let mut tms: Vec<(i64, TmMatch)> = Vec::new();
+                for r in &rows {
+                    if let Ok(Some(tm)) = db.find_tm_exact(&r.original_text) {
+                        tms.push((r.id, tm));
+                    }
+                }
+                (child.id, rows, bible, prev, tms)
+            };
+
+            let _ = events_tx
+                .send(AgentEvent::SubagentCreated {
+                    parent_session_id,
+                    child_session_id,
+                    title: chunk_label.clone(),
+                })
+                .await;
+
+            let mut active_entries = entries.clone();
+            let mut qa_feedback: Vec<(i64, String, String)> = Vec::new();
+            let mut chunk_ok = false;
+            let mut last_err_msg: Option<String> = None;
+
+            for attempt in 0..=cfg.max_qa_retries {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let prompt = build_batch_chunk_prompt(
+                    &target_lang,
+                    &active_entries,
+                    &prev_window,
+                    &filtered_bible,
+                    &tm_hints,
+                    &qa_feedback,
+                );
+                {
+                    let db = ProjectDb::open(db_path)?;
+                    db.append_chat_message(
+                        child_session_id,
+                        Some(run_id),
+                        "user",
+                        &prompt,
+                        None,
+                        None,
+                    )?;
+                }
+
+                let out = match ExternalHarnessRunner::run_single_prompt(
+                    db_path,
+                    mcp.clone(),
+                    &profile,
+                    if model_name.is_empty() {
+                        None
+                    } else {
+                        Some(model_name.as_str())
+                    },
+                    reasoning,
+                    child_session_id,
+                    Some(run_id),
+                    active_ext_sid.as_deref(),
+                    &prompt,
+                    &events_tx,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(AgentError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if classify_harness_error_code(&msg) == "E_RATE_LIMIT" {
+                            rate_limited = true;
+                        }
+                        last_err_msg = Some(msg);
+                        break;
+                    }
+                };
+
+                if out.external_session_id.is_some() {
+                    active_ext_sid = out.external_session_id.clone();
+                }
+                ext_sid_chunks += 1;
+                total_in += out.tokens_in;
+                total_out += out.tokens_out;
+
+                {
+                    let db = ProjectDb::open(db_path)?;
+                    db.append_chat_message(
+                        child_session_id,
+                        Some(run_id),
+                        "assistant",
+                        &out.final_text,
+                        None,
+                        None,
+                    )?;
+                    db.update_chat_session_telemetry(
+                        child_session_id,
+                        "running",
+                        out.tokens_in,
+                        out.tokens_out,
+                        if out.tokens_in > 0 {
+                            Some(out.tokens_in + out.tokens_out)
+                        } else {
+                            None
+                        },
+                        None,
+                    )?;
+                }
+
+                if let Ok(parsed) = extract_json_array(&out.final_text) {
+                    let rev_map: HashMap<i64, i64> =
+                        active_entries.iter().map(|e| (e.id, e.rev)).collect();
+                    let mut edits = Vec::new();
+                    for item in parsed {
+                        let Some(eid) = item.get("id").and_then(|v| v.as_i64()) else {
+                            continue;
+                        };
+                        let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if let Some(&rev) = rev_map.get(&eid) {
+                            edits.push(StageEditInput {
+                                entry_id: eid,
+                                proposed_text: text.to_string(),
+                                expected_rev: Some(rev),
+                                reason: Some(format!("batch #{job_id} ({})", profile.id)),
+                            });
+                        }
+                    }
+
+                    let staged_report = {
+                        let mut db = ProjectDb::open(db_path)?;
+                        db.stage_edits(Some(run_id), &edits)?
+                    };
+
+                    let mut bad_ids = BTreeSet::new();
+                    qa_feedback.clear();
+                    for outcome in &staged_report.outcomes {
+                        if outcome.qa_status == QaStatus::Error {
+                            bad_ids.insert(outcome.entry_id);
+                            let bad_text = edits
+                                .iter()
+                                .find(|e| e.entry_id == outcome.entry_id)
+                                .map(|e| e.proposed_text.clone())
+                                .unwrap_or_default();
+                            let msgs: Vec<String> = outcome
+                                .qa_issues
+                                .iter()
+                                .map(|i| format!("{}: {}", i.code.as_str(), i.message))
+                                .collect();
+                            qa_feedback.push((outcome.entry_id, bad_text, msgs.join("; ")));
+                        }
+                    }
+
+                    if bad_ids.is_empty() {
+                        chunk_ok = true;
+                        break;
+                    }
+
+                    if attempt < cfg.max_qa_retries {
+                        let db = ProjectDb::open(db_path)?;
+                        db.update_batch_chunk(
+                            chunk.id,
+                            "qa_retry",
+                            chunk.attempts + 1 + i64::from(attempt),
+                            Some(&format!("QA errors: {}", bad_ids.len())),
+                        )?;
+                        active_entries.retain(|e| bad_ids.contains(&e.id));
+                    } else {
+                        chunk_ok = true;
+                    }
+                } else {
+                    let staged_via_mcp = {
+                        let db = ProjectDb::open(db_path)?;
+                        active_entries.iter().any(|e| {
+                            db.get_entry(e.id)
+                                .map(|r| r.pending_staged.iter().any(|s| s.run_id == Some(run_id)))
+                                .unwrap_or(false)
+                        })
+                    };
+                    if staged_via_mcp {
+                        chunk_ok = true;
+                        break;
+                    }
+                    last_err_msg = Some(
+                        "harness response did not return JSON array or call stage_edits".into(),
+                    );
+                }
+            }
+
+            let summary = {
+                let db = ProjectDb::open(db_path)?;
+                if cancelled || rate_limited {
+                    db.update_batch_chunk(
+                        chunk.id,
+                        "pending",
+                        chunk.attempts + 1,
+                        last_err_msg.as_deref(),
+                    )?;
+                    db.update_chat_session_telemetry(
+                        child_session_id,
+                        "cancelled",
+                        0,
+                        0,
+                        None,
+                        None,
+                    )?;
+                } else if chunk_ok {
+                    db.update_batch_chunk(chunk.id, "done", chunk.attempts + 1, None)?;
+                    db.update_chat_session_telemetry(
+                        child_session_id,
+                        "completed",
+                        0,
+                        0,
+                        None,
+                        None,
+                    )?;
+                } else {
+                    db.update_batch_chunk(
+                        chunk.id,
+                        "failed",
+                        chunk.attempts + 1,
+                        last_err_msg.as_deref(),
+                    )?;
+                    db.update_chat_session_telemetry(child_session_id, "failed", 0, 0, None, None)?;
+                }
+                db.get_batch_job(job_id)?
+            };
+
+            let _ = events_tx
+                .send(AgentEvent::BatchProgress {
+                    job_id,
+                    status: summary.status.clone(),
+                    done_chunks: summary.done_chunks,
+                    total_chunks: summary.total_chunks,
+                    failed_chunks: summary.failed_chunks,
+                    current_label: Some(chunk_label),
+                })
+                .await;
+
+            if cancelled || rate_limited {
+                break;
+            }
+        }
+
+        let final_status = if cancelled {
+            "paused"
+        } else if rate_limited {
+            "rate_limited"
         } else {
             "completed"
         };

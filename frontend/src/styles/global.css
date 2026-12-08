@@ -3109,6 +3109,40 @@ button:disabled {
   background: var(--primary);
 }
 
+.mp-dot.installed {
+  background: var(--success);
+}
+
+.mp-group-title {
+  padding: 6px 8px 3px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+
+.mp-group-title + .mp-item {
+  margin-top: 1px;
+}
+
+.mp-group-empty {
+  padding: 4px 8px 6px 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.mp-trig-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: var(--r-badge);
+  background: color-mix(in srgb, var(--tertiary) 18%, transparent);
+  color: var(--tertiary);
+  flex-shrink: 0;
+}
+
 .mp-item-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3430,4 +3464,45 @@ button:disabled {
   display: grid;
   grid-template-columns: 1fr 1.2fr 0.9fr;
   gap: 6px;
+}
+
+/* External CLI/ACP Harnesses (SettingsDrawer) */
+
+.harness-card {
+  border: 1px solid var(--outline-soft);
+  border-radius: var(--r-card);
+  background: var(--s-low);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.harness-card.active {
+  border-color: color-mix(in srgb, var(--primary) 55%, transparent);
+}
+
+.harness-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-var);
+}
+
+.harness-config-form {
+  border-top: 1px solid var(--outline-soft);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.harness-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-var);
 }

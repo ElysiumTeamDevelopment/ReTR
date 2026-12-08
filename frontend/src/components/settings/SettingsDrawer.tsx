@@ -5,6 +5,8 @@ import type {
   ApiEndpoint,
   ApiEndpointInfo,
   ApiProtocol,
+  DriverKind,
+  HarnessDetectedInfo,
   ModelSlot,
   ReasoningMode,
 } from "../../api/types";
@@ -27,8 +29,23 @@ const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string; desc: strin
   { id: "agent", label: "Агент и контекст", desc: "Шаги, кэш, автосжатие" },
   { id: "appearance", label: "Оформление", desc: "Тема, масштаб, логотип" },
   { id: "project", label: "Проект и Ren'Py", desc: "Папка tl, экспорт, о ReTR" },
-  { id: "harnesses", label: "Внешние Harness'ы", desc: "Этап 4 · CLI / ACP" },
+  { id: "harnesses", label: "Внешние Harness'ы", desc: "CLI / ACP · MCP" },
 ];
+
+function driverKindLabel(kind: DriverKind): string {
+  switch (kind) {
+    case "acp":
+      return "ACP";
+    case "claude_code":
+      return "Claude CLI";
+    case "codex":
+      return "Codex CLI";
+    case "pi_rpc":
+      return "pi CLI";
+    default:
+      return "API";
+  }
+}
 
 const THEME_OPTIONS: ReadonlyArray<{ id: Theme; label: string; swatch: string }> = [
   { id: "graphite", label: "Graphite", swatch: "#141417" },
@@ -60,6 +77,18 @@ export function SettingsDrawer() {
   const probeEndpointModels = useRetrStore((s) => s.probeEndpointModels);
   const setEndpointDefaultModel = useRetrStore((s) => s.setEndpointDefaultModel);
 
+  const harnesses = useRetrStore((s) => s.harnesses);
+  const activeHarnessId = useRetrStore((s) => s.activeHarnessId);
+  const harnessesLoading = useRetrStore((s) => s.harnessesLoading);
+  const harnessModels = useRetrStore((s) => s.harnessModels);
+  const harnessModelsLoading = useRetrStore((s) => s.harnessModelsLoading);
+  const harnessModelsError = useRetrStore((s) => s.harnessModelsError);
+  const loadHarnesses = useRetrStore((s) => s.loadHarnesses);
+  const setActiveHarness = useRetrStore((s) => s.setActiveHarness);
+  const upsertHarness = useRetrStore((s) => s.upsertHarness);
+  const fetchHarnessModels = useRetrStore((s) => s.fetchHarnessModels);
+  const setHarnessDefaultModel = useRetrStore((s) => s.setHarnessDefaultModel);
+
   const settings = useSettingsStore((s) => s.settings);
   const setPatch = useSettingsStore((s) => s.setPatch);
 
@@ -90,6 +119,15 @@ export function SettingsDrawer() {
   const [expandedModelsEpId, setExpandedModelsEpId] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
 
+  // External harness inline editor & models panel
+  const [editingHarnessId, setEditingHarnessId] = useState<string | null>(null);
+  const [hBinaryDraft, setHBinaryDraft] = useState("");
+  const [hModelDraft, setHModelDraft] = useState("");
+  const [hExtraArgsDraft, setHExtraArgsDraft] = useState("");
+  const [hStrictDraft, setHStrictDraft] = useState(true);
+  const [expandedModelsHarnessId, setExpandedModelsHarnessId] = useState<string | null>(null);
+  const [harnessModelSearch, setHarnessModelSearch] = useState("");
+
   useEffect(() => {
     if (!open) return;
     if (settings) {
@@ -98,13 +136,14 @@ export function SettingsDrawer() {
       setCompactPctDraft(settings.auto_compact_threshold_pct ?? 80);
     }
     void loadEndpoints();
+    void loadHarnesses();
     void api.appAbout().then(setAbout).catch(() => {});
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, settings, setOpen, loadEndpoints]);
+  }, [open, settings, setOpen, loadEndpoints, loadHarnesses]);
 
   if (!open || !settings) return null;
 
@@ -214,6 +253,49 @@ export function SettingsDrawer() {
     }
     setExpandedModelsEpId(ep.id);
     await fetchEndpointModels(ep.id);
+  };
+
+  const openEditHarness = (h: HarnessDetectedInfo) => {
+    if (editingHarnessId === h.id) {
+      setEditingHarnessId(null);
+      return;
+    }
+    setEditingHarnessId(h.id);
+    setHBinaryDraft(h.binary_override ?? "");
+    setHModelDraft(h.default_model ?? "");
+    setHExtraArgsDraft(h.extra_args.join(" "));
+    setHStrictDraft(h.strict_isolation);
+  };
+
+  const handleSaveHarness = async (h: HarnessDetectedInfo, e: React.FormEvent) => {
+    e.preventDefault();
+    const extraArgs = hExtraArgsDraft
+      .trim()
+      .split(/\s+/)
+      .filter((s) => s.length > 0);
+    const ok = await upsertHarness({
+      id: h.id,
+      name: h.name,
+      driver_kind: h.driver_kind,
+      binary_override: hBinaryDraft.trim() || null,
+      default_model: hModelDraft.trim(),
+      reasoning: h.reasoning,
+      extra_args: extraArgs,
+      strict_isolation: hStrictDraft,
+    });
+    if (ok) {
+      setEditingHarnessId(null);
+    }
+  };
+
+  const handleHarnessModelsClick = async (h: HarnessDetectedInfo) => {
+    setHarnessModelSearch("");
+    if (expandedModelsHarnessId === h.id && (harnessModels[h.id]?.length ?? 0) > 0) {
+      setExpandedModelsHarnessId(null);
+      return;
+    }
+    setExpandedModelsHarnessId(h.id);
+    await fetchHarnessModels(h.id);
   };
 
   const formModelOptions = buildModelOptions(epProtocol, probeModels, epModel);
@@ -973,21 +1055,260 @@ export function SettingsDrawer() {
 
             {tab === "harnesses" && (
               <section className="set-section">
-                <div className="set-section-title">Внешние CLI/ACP Harness&apos;ы (Этап 4)</div>
+                <div className="hud-row">
+                  <span className="set-section-title">Внешние CLI/ACP Harness&apos;ы</span>
+                  <button
+                    type="button"
+                    className="m3-btn tonal sm"
+                    disabled={harnessesLoading}
+                    onClick={() => void loadHarnesses()}
+                    data-testid="harnesses-redetect-btn"
+                  >
+                    {harnessesLoading ? "Поиск…" : "↻ Обновить детекцию"}
+                  </button>
+                </div>
+
                 <div className="bible-card">
                   <strong>Изолированное подключение через ReTR MCP</strong>
-                  <div className="hud-muted" style={{ lineHeight: 1.55 }}>
-                    На Этапе 4 здесь появится автодетект и настройка стартовой пятёрки внешних
-                    агентов поверх уже готового <code>retr-mcp</code>:
-                  </div>
-                  <div className="chip-row" style={{ marginTop: 6 }}>
-                    <span className="badge">Antigravity (agy)</span>
-                    <span className="badge">OpenCode (ACP)</span>
-                    <span className="badge">Claude Code</span>
-                    <span className="badge">Codex</span>
-                    <span className="badge">pi (RPC)</span>
+                  <div className="hud-muted" style={{ lineHeight: 1.5 }}>
+                    ReTR запускает официальные локальные CLI-бинарники с их собственной
+                    авторизацией и подключает к ним локальный MCP-сервер (Streamable HTTP с
+                    одноразовым Bearer-токеном). В строгом режиме встроенные файловые/shell-инструменты
+                    CLI отключены, рабочий каталог изолирован в <code>.retr/sandbox/</code>, а все
+                    правки проходят только через <code>stage_edits</code> и QA-проверки.
                   </div>
                 </div>
+
+                {harnesses.length === 0 ? (
+                  <div className="hud-muted">
+                    {harnessesLoading
+                      ? "Сканирую PATH на наличие agy, opencode, claude, codex и pi…"
+                      : "Список harness'ов пуст. Нажмите «Обновить детекцию»."}
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {harnesses.map((h) => {
+                      const isActive = activeHarnessId === h.id;
+                      const isEditing = editingHarnessId === h.id;
+                      const panelOpen = expandedModelsHarnessId === h.id;
+                      const loaded = harnessModels[h.id] ?? [];
+                      const isLoadingModels = Boolean(harnessModelsLoading[h.id]);
+                      const loadErr = harnessModelsError[h.id] ?? null;
+                      const filteredModels = loaded.filter((m) =>
+                        !harnessModelSearch.trim()
+                          ? true
+                          : m.toLowerCase().includes(harnessModelSearch.trim().toLowerCase()),
+                      );
+
+                      return (
+                        <div
+                          key={h.id}
+                          className={`harness-card ${isActive ? "active" : ""}`}
+                          data-testid={`harness-card-${h.id}`}
+                        >
+                          <div className="hud-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className={`badge ${isActive ? "ok" : ""}`}
+                                onClick={() => void setActiveHarness(isActive ? null : h.id)}
+                                data-testid={`harness-activate-${h.id}`}
+                              >
+                                {isActive ? "✓ Активен" : "Выбрать"}
+                              </button>
+                              <strong>{h.name}</strong>
+                              <span className="badge">{driverKindLabel(h.driver_kind)}</span>
+                              <span className={`badge ${h.installed ? "ok" : "warn"}`}>
+                                {h.installed
+                                  ? h.version
+                                    ? `Установлен (${h.version})`
+                                    : "Установлен"
+                                  : "Не найден"}
+                              </span>
+                            </div>
+                            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                              {h.installed && h.supports_model_listing && (
+                                <button
+                                  type="button"
+                                  className={`m3-btn ${panelOpen ? "tonal" : "ghost"} sm`}
+                                  disabled={isLoadingModels}
+                                  onClick={() => void handleHarnessModelsClick(h)}
+                                  data-testid={`harness-models-btn-${h.id}`}
+                                >
+                                  {isLoadingModels
+                                    ? "Загрузка…"
+                                    : loaded.length > 0
+                                      ? `Модели (${loaded.length})`
+                                      : "↻ Модели"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className={`m3-btn ${isEditing ? "tonal" : "ghost"} sm`}
+                                onClick={() => openEditHarness(h)}
+                                data-testid={`harness-edit-btn-${h.id}`}
+                              >
+                                {isEditing ? "Скрыть" : "Настроить"}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="harness-path-row">
+                            <span
+                              className="hud-mono"
+                              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                              title={h.binary_path ?? "Не найден в PATH"}
+                            >
+                              {h.binary_path ?? "Не найден в PATH — установите CLI или укажите путь вручную"}
+                            </span>
+                            <div style={{ display: "inline-flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+                              <span className="hud-mono">
+                                {h.default_model ? h.default_model : "модель: по умолчанию"}
+                              </span>
+                              <span
+                                className={`badge ${h.strict_isolation ? "ok" : "warn"}`}
+                                title={
+                                  h.strict_isolation
+                                    ? "Строгая 4-слойная изоляция включена"
+                                    : "Строгая изоляция ослаблена (экспериментальный режим)"
+                                }
+                              >
+                                {h.strict_isolation ? "Изоляция: Строгая" : "Изоляция: Свободная"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {loadErr && (
+                            <div className="ep-status-err" data-testid={`harness-models-err-${h.id}`}>
+                              {loadErr}
+                            </div>
+                          )}
+
+                          {panelOpen && (
+                            <div
+                              className="ep-models-panel"
+                              data-testid={`harness-models-panel-${h.id}`}
+                            >
+                              <div className="ep-model-row">
+                                <input
+                                  className="m3-input"
+                                  style={{ flex: 1, minWidth: 0 }}
+                                  placeholder="Поиск модели CLI…"
+                                  value={harnessModelSearch}
+                                  onChange={(e) => setHarnessModelSearch(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="m3-btn ghost sm"
+                                  disabled={isLoadingModels}
+                                  onClick={() => void fetchHarnessModels(h.id)}
+                                  title="Повторить запрос списка моделей"
+                                >
+                                  ↻
+                                </button>
+                              </div>
+                              {isLoadingModels ? (
+                                <div className="hud-muted">Запрашиваю список моделей у CLI…</div>
+                              ) : filteredModels.length === 0 ? (
+                                <div className="hud-muted">
+                                  {loaded.length === 0
+                                    ? "CLI не вернул список моделей (возможно, требуется авторизация в CLI)."
+                                    : "Ничего не найдено по фильтру."}
+                                </div>
+                              ) : (
+                                <div className="ep-models-list">
+                                  {filteredModels.slice(0, 80).map((m) => {
+                                    const selected = m === h.default_model;
+                                    return (
+                                      <button
+                                        key={m}
+                                        type="button"
+                                        className={`ep-model-item ${selected ? "active" : ""}`}
+                                        onClick={() => {
+                                          void setHarnessDefaultModel(h.id, m);
+                                          setExpandedModelsHarnessId(null);
+                                        }}
+                                      >
+                                        <span className="hud-mono">{m}</span>
+                                        {selected && <span className="badge ok">✓</span>}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {isEditing && (
+                            <form
+                              className="harness-config-form"
+                              onSubmit={(e) => void handleSaveHarness(h, e)}
+                              data-testid={`harness-form-${h.id}`}
+                            >
+                              <div className="form-grid-2">
+                                <label className="harness-field">
+                                  <span>Путь к бинарнику (необязательно)</span>
+                                  <input
+                                    className="m3-input"
+                                    placeholder="Авто из PATH"
+                                    value={hBinaryDraft}
+                                    onChange={(e) => setHBinaryDraft(e.target.value)}
+                                  />
+                                </label>
+                                <label className="harness-field">
+                                  <span>Модель по умолчанию</span>
+                                  <input
+                                    className="m3-input"
+                                    placeholder="Пусто = по умолчанию CLI"
+                                    value={hModelDraft}
+                                    onChange={(e) => setHModelDraft(e.target.value)}
+                                  />
+                                </label>
+                              </div>
+                              <label className="harness-field">
+                                <span>Дополнительные аргументы CLI (через пробел)</span>
+                                <input
+                                  className="m3-input"
+                                  placeholder="Например: --max-turns 25"
+                                  value={hExtraArgsDraft}
+                                  onChange={(e) => setHExtraArgsDraft(e.target.value)}
+                                />
+                              </label>
+                              <label className="set-row">
+                                <div>
+                                  <div>Строгая 4-слойная изоляция (рекомендуется)</div>
+                                  <div className="hud-muted">
+                                    Отключает встроенные файловые/shell-инструменты CLI, запускает в
+                                    изолированном <code>.retr/sandbox/</code> и проверяет целостность{" "}
+                                    <code>game/tl/</code> после хода.
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={hStrictDraft}
+                                  onChange={(e) => setHStrictDraft(e.target.checked)}
+                                  data-testid={`harness-strict-${h.id}`}
+                                />
+                              </label>
+                              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                                <button
+                                  type="button"
+                                  className="m3-btn ghost sm"
+                                  onClick={() => setEditingHarnessId(null)}
+                                >
+                                  Отмена
+                                </button>
+                                <button type="submit" className="m3-btn primary sm">
+                                  Сохранить профиль
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             )}
           </div>
