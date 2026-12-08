@@ -279,6 +279,35 @@ CREATE TABLE tm_entries (
     hits            INTEGER NOT NULL DEFAULT 1,
     updated_at      INTEGER NOT NULL
 );
+
+-- Точечный резолв / игнорирование QA-находки для конкретной строки (привязано к rev!)
+CREATE TABLE qa_resolutions (
+    id              INTEGER PRIMARY KEY,
+    entry_id        INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    qa_code         TEXT NOT NULL,          -- напр. 'QA_UNTRANSLATED', 'QA_LENGTH_OVERFLOW'
+    action          TEXT NOT NULL,          -- 'ignore' | 'resolved' | 'needs_human_review'
+    entry_rev       INTEGER NOT NULL,       -- при изменении текста (rev++) резолв автоматически устаревает
+    reason          TEXT NOT NULL,          -- обязательное пояснение человека или агента
+    created_by      TEXT NOT NULL,          -- 'human' | 'agent'
+    run_id          INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL,
+    UNIQUE(entry_id, qa_code)
+);
+
+-- Проектные правила подавления QA (версионируются через checkpoints + bible_revisions, section='qa_rule')
+CREATE TABLE qa_suppression_rules (
+    id              INTEGER PRIMARY KEY,
+    qa_code         TEXT NOT NULL,          -- код правила QA (или '*' только для warning)
+    scope           TEXT NOT NULL,          -- 'project' | 'file' | 'scene' | 'speaker' | 'block_kind'
+    scope_value     TEXT,                   -- имя файла / label / тег персонажа / block_kind
+    pattern_type    TEXT NOT NULL,          -- 'exact_orig' | 'contains_orig' | 'regex_orig' | 'glossary_term' | 'length_ratio'
+    pattern_value   TEXT NOT NULL,          -- строка/regex/термин или порог (напр. "3.0")
+    reason          TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    created_by      TEXT NOT NULL,          -- 'human' | 'agent'
+    run_id          INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL
+);
 ```
 
 ### 4.1. Механика Review, Конфликтов, Качества и Merge
@@ -317,13 +346,28 @@ CREATE TABLE tm_entries (
 | `QA_GLOSSARY_MISS` | Warning | В оригинале есть термин из `glossary`, но в переводе нет `target_term` (или найден вариант из `forbidden_json`). |
 | `QA_LENGTH_OVERFLOW` | Warning | Для `block_kind = 'string'` (кнопки/UI) длина перевода > 2.2× оригинала. |
 
+### 5.1. Резолв, игнорирование и правила подавления QA (Человек + Агент)
+Чтобы ложные срабатывания (например, оставленное латиницей имя/междометие `OK`, намеренная игра слов или длинная кнопка в конкретном экране) не засоряли панель QA, поддерживаются три уровня управления — доступные **и человеку в UI, и агенту через `retr-mcp`**:
+
+1. **Точечный резолв / игнорирование (`qa_resolutions`):**
+   - Для пары `(entry_id, qa_code)` можно выставить `resolved` / `ignore` с обязательным пояснением `reason`.
+   - Привязывается к текущему `entries.rev`: если строка позже будет отредактирована (`rev` вырастет), QA автоматически перепроверит её заново, чтобы скрытая проблема не «залипла» на сломанном тексте.
+2. **Проектные правила исключений (`qa_suppression_rules`):**
+   - Структурированные правила «при каких условиях этот `qa_code` не должен срабатывать»: по области (`project` / `file` / `scene` / `speaker` / `block_kind`) и паттерну (`exact_orig`, `contains_orig`, `regex_orig`, `glossary_term`, кастомный `length_ratio`).
+   - Примеры: не считать `QA_UNTRANSLATED` для `Doki Doki` / `OK` по проекту; разрешить `length_ratio = 3.0` для `screen:history`; отключить `QA_GLOSSARY_MISS` для термина в конкретной сцене.
+   - Версионируются в общей ленте `checkpoints` (`bible_revisions`, `section = 'qa_rule'`) — любое правило, добавленное агентом, откатывается в 1 клик.
+3. **Инвариант безопасности для агентов (anti-cheating guardrail):**
+   - **`Warning`-находки** (`QA_UNTRANSLATED`, `QA_GLOSSARY_MISS`, `QA_LENGTH_OVERFLOW`, `QA_LLM_ARTIFACT`) агент может точечно резолвить/игнорировать или закрывать проектным `qa_suppression_rule` с обязательным `reason` (через чекпоинт, с учётом `bible_write_policy`).
+   - **Критические `Error`-находки** (`QA_VAR_MISMATCH`, `QA_TAG_MISMATCH`, `QA_ESCAPE_BROKEN`, `QA_EMPTY`), способные уронить движок Ren'Py, **человек** может проигнорировать принудительно, а **агент не имеет права молча подавлять** — агент обязан исправить перевод либо пометить находку как `needs_human_review` с объяснением (статус `error` сохраняется до подтверждения человеком).
+4. **UI в Workbench:** в панели QA и на бейджах строк — действия `✓ Резолвить`, `Игнорировать`, `+ Правило исключения`, фильтр *«Показать скрытые»* и редактор списка правил QA.
+
 ---
 
 ## 6. ReTR MCP Server (`crates/retr-mcp`)
 
 Обеспечивает единый предметный API и для встроенного агента (in-process вызовы), и для внешних harness'ов (локальный MCP-сервер).
 
-### 6.1. Инструменты (11 tools — компактная и полная поверхность)
+### 6.1. Инструменты (13 tools — компактная и полная поверхность)
 
 | Инструмент | Аргументы | Назначение |
 |---|---|---|
@@ -336,7 +380,9 @@ CREATE TABLE tm_entries (
 | `upsert_character` | `tag`, `original_name`, `translated_name`, `gender?`, `speech_style?`, `addressing?`, `notes?` | Создание/обновление карточки персонажа (например, на шаге авто-анализа игры). |
 | `upsert_glossary_term` | `source_term`, `target_term`, `case_sensitive?`, `forbidden?`, `notes?` | Добавление/обновление термина в глоссарии. |
 | `stage_edits` | `edits: [{ entry_id, proposed_text, expected_rev?, reason? }]` | Запись предложенных правок в `staged_edits` с фиксацией `base_rev` из `last_read_rev` сессии (или `expected_rev`), заменой предыдущей попытки того же `run_id` и немедленным ответом `retr-qa` + статусом конфликтов. |
-| `run_qa` | `file_id?`, `scene_label?`, `include_staged?: bool` | Запуск QA-проверки по проекту/файлу/сцене. |
+| `run_qa` | `file_id?`, `scene_label?`, `include_staged?: bool` | Запуск QA-проверки по проекту/файлу/сцене (с учётом `qa_resolutions` и `qa_suppression_rules`). |
+| `resolve_qa_issue` | `entry_id`, `qa_code`, `action: ignore\|resolved\|needs_human_review`, `reason` | Точечный резолв/игнор QA-находки для текущей ревизии строки (`Warning` — применяется, `Error` — переводится только в `needs_human_review`, §5.1). |
+| `upsert_qa_rule` | `qa_code`, `scope`, `scope_value?`, `pattern_type`, `pattern_value`, `reason`, `enabled?` | Добавление/обновление проектного правила подавления `Warning`-QA (с записью чекпоинта для отката в 1 клик, §5.1). |
 | `start_batch_translate` | `scope: { file_ids?, scene_labels? }`, `only_untranslated?: bool`, `driver?`, `profile_id?` | Запускает фоновый возобновляемый `BatchEngine` (через `API Endpoint` или внешний harness), чтобы интерактивный чат-агент не раздувал собственный контекст на тысячах строк. |
 
 ### 6.2. Транспорт и реальная изоляция внешних harness'ов
@@ -522,9 +568,10 @@ ReTR проектируется так, чтобы **минимизироват�
 
 ### Этап 3 — Единый `API Endpoint`, `ReTR MCP Server`, встроенный Агент и `BatchEngine` (~2 недели)
 - Рефакторинг `rpy-ai` в единый **`API Endpoint`** (профили OpenAI-compat, Gemini, Anthropic, Local + SSE-стриминг + tool calling + экран настроек эндпоинтов).
-- Создать `crates/retr-mcp` (11 инструментов §6 + локальный Streamable HTTP + stdio-мост).
+- Расширить `retr-qa` и `retr-project`: таблицы `qa_resolutions` и `qa_suppression_rules` (§5.1 — резолв/игнор с привязкой к `rev`, проектные правила исключений с чекпоинтами и защитой критичных `Error` от молчаливого скрытия агентом) + UI-действия в панели QA.
+- Создать `crates/retr-mcp` (13 инструментов §6 + локальный Streamable HTTP + stdio-мост).
 - Создать `crates/retr-agent`: `BuiltinApiDriver` + `BatchEngine` (чанки по сценам, авто-QA ретраи, пауза/возобновление, чекпоинты).
-- Правая панель UI: стриминговый чат с карточками вызовов инструментов, кнопка авто-сбора Библии, управление батчем, **inline `Ctrl+K`**.
+- Правая панель UI и Agent Focus: стриминговый чат с карточками вызовов инструментов, кнопка авто-сбора Библии, управление батчем, **inline `Ctrl+K`**.
 
 **Критерий приёмки:** в ReTR можно подключить любой OpenAI-compat/Gemini/Anthropic/локальный endpoint, попросить агента в чате проанализировать игру в Библию, перевести сцену или запустить батч по файлу — правки появляются как inline diff с QA-статусом и мерджатся одной кнопкой.
 
