@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
 import { useRetrStore } from "../../store/retr";
 import { IconClose, IconPlus } from "../common/Icons";
@@ -14,7 +15,26 @@ export function ProjectsSidebar() {
   const removeRecentProject = useRetrStore((s) => s.removeRecentProject);
   const createSession = useRetrStore((s) => s.createSession);
   const selectSession = useRetrStore((s) => s.selectSession);
+  const renameSession = useRetrStore((s) => s.renameSession);
   const deleteSession = useRetrStore((s) => s.deleteSession);
+
+  const [renamingSessionId, setRenamingSessionId] = useState<number | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const startRename = (id: number, currentTitle: string) => {
+    setRenamingSessionId(id);
+    setRenameDraft(currentTitle);
+  };
+
+  const commitRename = async () => {
+    if (renamingSessionId === null) return;
+    const id = renamingSessionId;
+    const next = renameDraft.trim();
+    setRenamingSessionId(null);
+    if (next) {
+      await renameSession(id, next);
+    }
+  };
 
   const handleAdd = async () => {
     const folder = await pickProjectFolder();
@@ -143,35 +163,79 @@ export function ProjectsSidebar() {
                               background: isSel ? "var(--primary-cont)" : undefined,
                               color: isSel ? "var(--on-primary-cont)" : undefined,
                             }}
-                            onClick={() => void selectSession(sess.id)}
+                            onClick={() => {
+                              if (renamingSessionId !== sess.id) void selectSession(sess.id);
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              startRename(sess.id, sess.title);
+                            }}
                             role="button"
                             tabIndex={0}
                           >
-                            <span
-                              style={{
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {sess.title}
-                            </span>
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                              {isRunning && <span className="status-dot busy" />}
-                              {mainSessions.length > 1 && (
-                                <button
-                                  type="button"
-                                  className="ctx-chip-x"
-                                  title="Удалить сессию"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void deleteSession(sess.id);
+                            {renamingSessionId === sess.id ? (
+                              <input
+                                className="m3-input"
+                                style={{ flex: 1, minWidth: 0, padding: "1px 5px", fontSize: 11 }}
+                                value={renameDraft}
+                                autoFocus
+                                data-testid={`rename-session-input-${sess.id}`}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onBlur={() => void commitRename()}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void commitRename();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setRenamingSessionId(null);
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
                                   }}
+                                  title="Двойной клик для переименования"
                                 >
-                                  ×
-                                </button>
-                              )}
-                            </span>
+                                  {sess.title}
+                                </span>
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                  {isRunning && <span className="status-dot busy" />}
+                                  <button
+                                    type="button"
+                                    className="ctx-chip-x"
+                                    title="Переименовать сессию"
+                                    aria-label={`Переименовать сессию ${sess.title}`}
+                                    data-testid={`rename-session-btn-${sess.id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      startRename(sess.id, sess.title);
+                                    }}
+                                  >
+                                    ✎
+                                  </button>
+                                  {mainSessions.length > 1 && (
+                                    <button
+                                      type="button"
+                                      className="ctx-chip-x"
+                                      title="Удалить сессию"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void deleteSession(sess.id);
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  )}
+                                </span>
+                              </>
+                            )}
                           </div>
 
                           {/* Nested child subagents / batch chunk workers */}

@@ -43,13 +43,88 @@ impl BuiltinApiDriver {
         events_tx: mpsc::Sender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<String, AgentError> {
+        Self::run_chat_turn_inner(
+            db_path,
+            mcp,
+            endpoint,
+            api_key,
+            model_override,
+            session_id,
+            user_prompt,
+            attachments,
+            None,
+            events_tx,
+            cancel,
+        )
+        .await
+    }
+
+    /// Повторяет (или перезапускает после редактирования) ход агента по существующему
+    /// `user`-сообщению без дублирования его в `chat_messages`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_chat_turn_for_existing_message(
+        db_path: &Path,
+        mcp: Arc<McpService>,
+        endpoint: ApiEndpoint,
+        api_key: Option<String>,
+        model_override: Option<String>,
+        session_id: i64,
+        existing_user_message_id: i64,
+        events_tx: mpsc::Sender<AgentEvent>,
+        cancel: CancellationToken,
+    ) -> Result<String, AgentError> {
+        let (prompt, attachments) = {
+            let db = ProjectDb::open(db_path)?;
+            let msg = db.get_chat_message(existing_user_message_id)?;
+            if msg.session_id != session_id || msg.role != "user" {
+                return Err(AgentError::Other(
+                    "невозможно повторить: указанное сообщение не принадлежит пользователю в этой сессии".into(),
+                ));
+            }
+            let atts: Vec<EntryAttachment> = msg
+                .attachments_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            (msg.content, atts)
+        };
+        Self::run_chat_turn_inner(
+            db_path,
+            mcp,
+            endpoint,
+            api_key,
+            model_override,
+            session_id,
+            prompt,
+            attachments,
+            Some(existing_user_message_id),
+            events_tx,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_chat_turn_inner(
+        db_path: &Path,
+        mcp: Arc<McpService>,
+        endpoint: ApiEndpoint,
+        api_key: Option<String>,
+        model_override: Option<String>,
+        session_id: i64,
+        user_prompt: String,
+        attachments: Vec<EntryAttachment>,
+        reuse_user_message_id: Option<i64>,
+        events_tx: mpsc::Sender<AgentEvent>,
+        cancel: CancellationToken,
+    ) -> Result<String, AgentError> {
         let model_name = model_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&endpoint.default_model)
             .to_string();
 
-        // 1. Фиксируем user-сообщение и старт `agent_run` в SQLite.
+        // 1. Фиксируем user-сообщение (или переиспользуем существующее при retry/edit) и старт `agent_run` в SQLite.
         let (run_id, mut llm_messages) = {
             let db = ProjectDb::open(db_path)?;
             let run_id = db.start_agent_run(
@@ -57,19 +132,23 @@ impl BuiltinApiDriver {
                 Some(&model_name),
                 Some(&truncate_chars(&user_prompt, 80)),
             )?;
-            let attach_json = if attachments.is_empty() {
-                None
+            if let Some(msg_id) = reuse_user_message_id {
+                db.update_chat_message_run_id(msg_id, run_id)?;
             } else {
-                Some(serde_json::to_string(&attachments).unwrap_or_default())
-            };
-            db.append_chat_message(
-                session_id,
-                Some(run_id),
-                "user",
-                &user_prompt,
-                None,
-                attach_json.as_deref(),
-            )?;
+                let attach_json = if attachments.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&attachments).unwrap_or_default())
+                };
+                db.append_chat_message(
+                    session_id,
+                    Some(run_id),
+                    "user",
+                    &user_prompt,
+                    None,
+                    attach_json.as_deref(),
+                )?;
+            }
             db.update_chat_session_telemetry(session_id, "running", 0, 0, None, Some(200_000))?;
 
             let mut msgs = vec![LlmMessage::System {

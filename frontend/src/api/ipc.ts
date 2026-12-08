@@ -33,6 +33,8 @@ import type {
   MarkerOk,
   MergeActionResult,
   MergeScope,
+  MessageRewindPreview,
+  MessageRewindResult,
   ModeHint,
   ModelsOk,
   NextItemOk,
@@ -370,6 +372,34 @@ export const api = {
     call<boolean>("retr_delete_session", { session_id: sessionId }),
   retrListMessages: (sessionId: number) =>
     call<ChatMessageRow[]>("retr_list_messages", { session_id: sessionId }),
+  retrPreviewMessageRewind: (sessionId: number, messageId: number, mode: "edit" | "delete") =>
+    call<MessageRewindPreview>("retr_preview_message_rewind", {
+      session_id: sessionId,
+      message_id: messageId,
+      mode,
+    }),
+  retrDeleteChatMessage: (sessionId: number, messageId: number, discardStaged: boolean) =>
+    call<MessageRewindResult>("retr_delete_chat_message", {
+      session_id: sessionId,
+      message_id: messageId,
+      discard_staged: discardStaged,
+    }),
+  retrEditChatMessage: (
+    sessionId: number,
+    messageId: number,
+    newContent: string,
+    discardStaged: boolean,
+    opts?: { resend?: boolean; endpointId?: string | null; model?: string | null },
+  ) =>
+    call<MessageRewindResult>("retr_edit_chat_message", {
+      session_id: sessionId,
+      message_id: messageId,
+      new_content: newContent,
+      discard_staged: discardStaged,
+      resend: opts?.resend ?? true,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
+    }),
 
   retrAgentSend: (
     sessionId: number,
@@ -386,6 +416,15 @@ export const api = {
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
       attachments: opts?.attachments ?? [],
+    }),
+  retrAgentRetry: (
+    sessionId: number,
+    opts?: { endpointId?: string | null; model?: string | null },
+  ) =>
+    call<void>("retr_agent_retry", {
+      session_id: sessionId,
+      endpoint_id: opts?.endpointId ?? null,
+      model: opts?.model ?? null,
     }),
   retrAgentCancel: (sessionId: number) =>
     call<boolean>("retr_agent_cancel", { session_id: sessionId }),

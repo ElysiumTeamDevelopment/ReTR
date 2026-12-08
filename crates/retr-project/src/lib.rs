@@ -985,4 +985,104 @@ translate russian strings:
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, main2.id);
     }
+
+    #[test]
+    fn edit_and_delete_chat_messages_handle_pending_staged_edits_selectively() {
+        let dir = temp_dir("chat-rewind");
+        let tl_dir = dir.join("game/tl/russian");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        std::fs::write(tl_dir.join("script.rpy"), SAMPLE_TL).unwrap();
+
+        let mut db = ProjectDb::open(&dir.join(".retr/project.db")).unwrap();
+        db.import_tl_dir(&tl_dir, None).unwrap();
+        let entries = db.query_entries(&EntryFilter::default()).unwrap();
+        let e0 = entries[0].id;
+        let e1 = entries[1].id;
+        let e2 = entries[2].id;
+
+        let sess = db
+            .create_chat_session("Сцена 1", "main", None, None, None, None, None, None)
+            .unwrap();
+
+        // Turn 1: stages edit on e0
+        let run1 = db.start_agent_run("builtin_api", Some("m"), None).unwrap();
+        let u1 = db
+            .append_chat_message(sess.id, Some(run1), "user", "Переведи первую", None, None)
+            .unwrap();
+        db.append_chat_message(sess.id, Some(run1), "assistant", "Готово 1", None, None)
+            .unwrap();
+        db.stage_edits(
+            Some(run1),
+            &[StageEditInput {
+                entry_id: e0,
+                proposed_text: "Доброе утро, [player]!".into(),
+                expected_rev: None,
+                reason: None,
+            }],
+        )
+        .unwrap();
+
+        // Turn 2: stages edit on e1 (unaccepted)
+        let run2 = db.start_agent_run("builtin_api", Some("m"), None).unwrap();
+        let u2 = db
+            .append_chat_message(sess.id, Some(run2), "user", "Переведи вторую", None, None)
+            .unwrap();
+        db.append_chat_message(sess.id, Some(run2), "assistant", "Готово 2", None, None)
+            .unwrap();
+        db.stage_edits(
+            Some(run2),
+            &[StageEditInput {
+                entry_id: e1,
+                proposed_text: "Пошли в клуб!".into(),
+                expected_rev: None,
+                reason: None,
+            }],
+        )
+        .unwrap();
+
+        // Turn 3: stages edit on e2 (unaccepted)
+        let run3 = db.start_agent_run("builtin_api", Some("m"), None).unwrap();
+        db.append_chat_message(sess.id, Some(run3), "user", "Переведи третью", None, None)
+            .unwrap();
+        db.append_chat_message(sess.id, Some(run3), "assistant", "Готово 3", None, None)
+            .unwrap();
+        db.stage_edits(
+            Some(run3),
+            &[StageEditInput {
+                entry_id: e2,
+                proposed_text: "Начать игру".into(),
+                expected_rev: None,
+                reason: None,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(db.overview().unwrap().pending_staged_count, 3);
+
+        // Preview editing u2: 3 future messages (a2, u3, a3) & 2 pending staged edits (run2 + run3; NOT run1!)
+        let prev = db.preview_message_rewind(sess.id, u2.id, false).unwrap();
+        assert_eq!(prev.deleted_messages_count, 3);
+        assert_eq!(prev.pending_staged_count, 2);
+        assert_eq!(prev.affected_run_ids, vec![run2, run3]);
+
+        // Edit u2 keeping staged edits (discard_staged = false)
+        let kept = db
+            .edit_chat_message_and_rewind(sess.id, u2.id, "Переведи вторую мягче", false)
+            .unwrap();
+        assert_eq!(kept.deleted_messages, 3);
+        assert_eq!(kept.discarded_staged, 0);
+        assert_eq!(kept.messages.len(), 3); // u1, a1, u2(edited)
+        assert_eq!(kept.messages[2].content, "Переведи вторую мягче");
+        assert_eq!(kept.overview.pending_staged_count, 3);
+
+        // Now delete u2 discarding staged edits (discard_staged = true): only run2's pending staged edit is rejected; run1 stays!
+        let del = db.delete_chat_message_from(sess.id, u2.id, true).unwrap();
+        assert_eq!(del.deleted_messages, 1);
+        assert_eq!(del.discarded_staged, 1);
+        assert_eq!(del.messages.len(), 2); // u1, a1
+        assert_eq!(del.messages[0].id, u1.id);
+        assert_eq!(del.overview.pending_staged_count, 2); // run1 + run3 (already unlinked after previous edit)
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

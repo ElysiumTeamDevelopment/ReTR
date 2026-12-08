@@ -10,9 +10,9 @@ use retr_agent::{
 };
 use retr_mcp::McpService;
 use retr_project::{
-    BatchJobSummary, ChatMessageRow, ChatSessionRow, CheckpointRow, EntryRow, ProjectDb,
-    ProjectOverview, QaAction, QaResolutionRow, QaSuppressionRuleInput, QaSuppressionRuleRow,
-    StageEditsReport,
+    BatchJobSummary, ChatMessageRow, ChatSessionRow, CheckpointRow, EntryRow, MessageRewindPreview,
+    MessageRewindResult, ProjectDb, ProjectOverview, QaAction, QaResolutionRow,
+    QaSuppressionRuleInput, QaSuppressionRuleRow, StageEditsReport,
 };
 use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient};
 use serde::{Deserialize, Serialize};
@@ -432,6 +432,103 @@ pub async fn retr_list_messages(
     Ok(proj.db.list_chat_messages(session_id)?)
 }
 
+/// Предпросмотр последствий редактирования (`mode = "edit"`) или удаления (`mode = "delete"`)
+/// сообщения пользователя: сколько будущих сообщений и непринятых `staged_edits` затронуто.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_preview_message_rewind(
+    state: State<'_, AppState>,
+    session_id: i64,
+    message_id: i64,
+    mode: String,
+) -> Result<MessageRewindPreview, AppError> {
+    let include_self = match mode.as_str() {
+        "delete" => true,
+        "edit" => false,
+        other => {
+            return Err(AppError::Validation(format!(
+                "invalid rewind mode `{other}` (expected `edit` or `delete`)"
+            )))
+        }
+    };
+    let guard = lock(&state.retr);
+    let proj = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj
+        .db
+        .preview_message_rewind(session_id, message_id, include_self)?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_delete_chat_message(
+    state: State<'_, AppState>,
+    session_id: i64,
+    message_id: i64,
+    discard_staged: bool,
+) -> Result<MessageRewindResult, AppError> {
+    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
+        tok.cancel();
+    }
+    let mut guard = lock(&state.retr);
+    let proj = guard
+        .as_mut()
+        .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    Ok(proj
+        .db
+        .delete_chat_message_from(session_id, message_id, discard_staged)?)
+}
+
+/// Редактирует сообщение пользователя, стирает будущий чат, при необходимости сбрасывает
+/// непринятые `staged_edits` после этого сообщения и сразу запускает новый ход агента (если `resend = true`).
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_edit_chat_message<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session_id: i64,
+    message_id: i64,
+    new_content: String,
+    discard_staged: bool,
+    resend: Option<bool>,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+) -> Result<MessageRewindResult, AppError> {
+    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
+        tok.cancel();
+    }
+    let res = {
+        let mut guard = lock(&state.retr);
+        let proj = guard
+            .as_mut()
+            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        proj.db.edit_chat_message_and_rewind(
+            session_id,
+            message_id,
+            &new_content,
+            discard_staged,
+        )?
+    };
+
+    if resend.unwrap_or(true) {
+        let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+        spawn_chat_turn(
+            &app,
+            &state,
+            ChatTurnArgs {
+                session_id,
+                prompt: new_content,
+                endpoint: ep,
+                api_key: key,
+                model_override: model,
+                attachments: Vec::new(),
+                reuse_user_message_id: Some(message_id),
+            },
+        )?;
+    }
+
+    Ok(res)
+}
+
 // ── 4. Streaming Agent Chat, Auto-Build Bible & Inline Ctrl+K ───────────────
 
 struct ChatTurnArgs {
@@ -441,6 +538,7 @@ struct ChatTurnArgs {
     api_key: Option<String>,
     model_override: Option<String>,
     attachments: Vec<EntryAttachment>,
+    reuse_user_message_id: Option<i64>,
 }
 
 fn spawn_chat_turn<R: Runtime>(
@@ -455,6 +553,7 @@ fn spawn_chat_turn<R: Runtime>(
         api_key,
         model_override,
         attachments,
+        reuse_user_message_id,
     } = args;
     let (db_path, _) = active_db_path_and_lang(state)?;
 
@@ -514,19 +613,34 @@ fn spawn_chat_turn<R: Runtime>(
     let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(trigger));
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = BuiltinApiDriver::run_chat_turn(
-            &db_path,
-            mcp,
-            endpoint,
-            api_key,
-            model_override,
-            session_id,
-            prompt,
-            attachments,
-            tx,
-            cancel,
-        )
-        .await;
+        let _ = if let Some(msg_id) = reuse_user_message_id {
+            BuiltinApiDriver::run_chat_turn_for_existing_message(
+                &db_path,
+                mcp,
+                endpoint,
+                api_key,
+                model_override,
+                session_id,
+                msg_id,
+                tx,
+                cancel,
+            )
+            .await
+        } else {
+            BuiltinApiDriver::run_chat_turn(
+                &db_path,
+                mcp,
+                endpoint,
+                api_key,
+                model_override,
+                session_id,
+                prompt,
+                attachments,
+                tx,
+                cancel,
+            )
+            .await
+        };
         let st = app_done.state::<AppState>();
         lock(&st.chat_cancels).remove(&session_id);
     });
@@ -557,6 +671,46 @@ pub async fn retr_agent_send<R: Runtime>(
             api_key: key,
             model_override: model,
             attachments: attachments.unwrap_or_default(),
+            reuse_user_message_id: None,
+        },
+    )
+}
+
+/// Повторяет отправку последнего сообщения пользователя в сессии (напр. после ошибки API)
+/// без дублирования сообщения в истории чата.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_agent_retry<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    session_id: i64,
+    endpoint_id: Option<String>,
+    model: Option<String>,
+) -> Result<(), AppError> {
+    let last_user = {
+        let guard = lock(&state.retr);
+        let proj = guard
+            .as_ref()
+            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        let msgs = proj.db.list_chat_messages(session_id)?;
+        msgs.into_iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .ok_or_else(|| {
+                AppError::NotFound("в этой сессии нет сообщения для повторной отправки".into())
+            })?
+    };
+    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    spawn_chat_turn(
+        &app,
+        &state,
+        ChatTurnArgs {
+            session_id,
+            prompt: last_user.content,
+            endpoint: ep,
+            api_key: key,
+            model_override: model,
+            attachments: Vec::new(),
+            reuse_user_message_id: Some(last_user.id),
         },
     )
 }
@@ -594,6 +748,7 @@ pub async fn retr_agent_build_bible<R: Runtime>(
             api_key: key,
             model_override: model,
             attachments: Vec::new(),
+            reuse_user_message_id: None,
         },
     )
 }

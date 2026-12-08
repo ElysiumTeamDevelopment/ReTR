@@ -5,6 +5,7 @@ import { useSettingsStore } from "../../store/settings";
 import { buildModelOptions } from "../../utils/endpointModels";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import { IconBook, IconCheck, IconFolder, IconHistory, IconSync } from "../common/Icons";
+import { type PendingRewindAction, RewindStagedDialog } from "./RewindStagedDialog";
 
 interface ParsedToolCall {
   id?: string;
@@ -32,6 +33,7 @@ export function AgentView() {
   const activeSessionId = useRetrStore((s) => s.activeSessionId);
   const messages = useRetrStore((s) => s.messages);
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
+  const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
   const endpointModels = useRetrStore((s) => s.endpointModels);
@@ -55,6 +57,11 @@ export function AgentView() {
   const rollbackCheckpoint = useRetrStore((s) => s.rollbackCheckpoint);
   const exportTl = useRetrStore((s) => s.exportTl);
   const runQuickCommand = useRetrStore((s) => s.runQuickCommand);
+  const retryLastPrompt = useRetrStore((s) => s.retryLastPrompt);
+  const clearSessionError = useRetrStore((s) => s.clearSessionError);
+  const previewMessageRewind = useRetrStore((s) => s.previewMessageRewind);
+  const deleteChatMessage = useRetrStore((s) => s.deleteChatMessage);
+  const editChatMessage = useRetrStore((s) => s.editChatMessage);
   const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
   const buildBibleWithAgent = useRetrStore((s) => s.buildBibleWithAgent);
   const startBatch = useRetrStore((s) => s.startBatch);
@@ -66,21 +73,18 @@ export function AgentView() {
 
   const [promptLang, setPromptLang] = useState("russian");
   const [composerText, setComposerText] = useState("");
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editingMessageText, setEditingMessageText] = useState("");
+  const [pendingRewind, setPendingRewind] = useState<PendingRewindAction | null>(null);
 
   const handlePickFolder = async () => {
     const folder = await pickProjectFolder();
     if (folder) await inspectFolderForOpen(folder);
   };
 
-  const handleSend = async () => {
-    const text = composerText.trim();
-    if (!text) return;
-    setComposerText("");
-    await runQuickCommand(text);
-  };
-
   const ov = project?.overview;
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const isMainSession = activeSession === null || activeSession.kind === "main";
   const parentSession =
     activeSession?.parent_session_id !== null && activeSession?.parent_session_id !== undefined
       ? sessions.find((s) => s.id === activeSession.parent_session_id) ?? null
@@ -88,6 +92,79 @@ export function AgentView() {
   const liveStream =
     activeSessionId !== null ? streamingBySession[activeSessionId] ?? null : null;
   const isStreaming = Boolean(liveStream);
+  const lastError =
+    activeSessionId !== null ? lastErrorBySession[activeSessionId] ?? null : null;
+  const lastMsg = messages[messages.length - 1] ?? null;
+  const hasUserMessage = messages.some((m) => m.role === "user" && m.id > 0);
+  const canRetryLast = Boolean(
+    project &&
+      isMainSession &&
+      activeSessionId !== null &&
+      !isStreaming &&
+      hasUserMessage &&
+      (Boolean(lastError) || lastMsg?.role === "user"),
+  );
+
+  const handleSend = async () => {
+    const text = composerText.trim();
+    if (!text) {
+      if (canRetryLast) {
+        await retryLastPrompt(activeSessionId);
+      }
+      return;
+    }
+    setComposerText("");
+    await runQuickCommand(text);
+  };
+
+  const requestDeleteMessage = async (messageId: number) => {
+    if (activeSessionId === null || messageId <= 0) return;
+    const preview = await previewMessageRewind(activeSessionId, messageId, "delete");
+    if (!preview) return;
+    if (preview.pending_staged_count > 0) {
+      setPendingRewind({
+        mode: "delete",
+        sessionId: activeSessionId,
+        messageId,
+        preview,
+      });
+      return;
+    }
+    await deleteChatMessage(activeSessionId, messageId, false);
+  };
+
+  const requestCommitEdit = async (messageId: number) => {
+    if (activeSessionId === null || messageId <= 0) return;
+    const trimmed = editingMessageText.trim();
+    if (!trimmed) return;
+    const preview = await previewMessageRewind(activeSessionId, messageId, "edit");
+    if (!preview) return;
+    if (preview.pending_staged_count > 0) {
+      setPendingRewind({
+        mode: "edit",
+        sessionId: activeSessionId,
+        messageId,
+        newContent: trimmed,
+        preview,
+      });
+      return;
+    }
+    setEditingMessageId(null);
+    await editChatMessage(activeSessionId, messageId, trimmed, false);
+  };
+
+  const confirmPendingRewind = async (discardStaged: boolean) => {
+    const act = pendingRewind;
+    setPendingRewind(null);
+    if (!act) return;
+    if (act.mode === "delete") {
+      await deleteChatMessage(act.sessionId, act.messageId, discardStaged);
+    } else if (act.newContent) {
+      setEditingMessageId(null);
+      await editChatMessage(act.sessionId, act.messageId, act.newContent, discardStaged);
+    }
+  };
+
   const activeBatch = batchJobs.find((j) =>
     ["running", "paused", "rate_limited"].includes(j.status),
   );
@@ -429,11 +506,83 @@ export function AgentView() {
         {/* Persistent Session Messages + Streaming Live Output */}
         {messages.map((msg) => {
           const tools = parseTools(msg.tool_calls_json);
-          return msg.role === "user" ? (
-            <div key={msg.id} className="msg-user">
-              {msg.content}
-            </div>
-          ) : (
+          if (msg.role === "user") {
+            const isEditing = editingMessageId === msg.id;
+            return (
+              <div key={msg.id} className="msg-user-wrap">
+                {isEditing ? (
+                  <div className="msg-edit-box" data-testid={`msg-edit-box-${msg.id}`}>
+                    <textarea
+                      className="composer-input"
+                      rows={2}
+                      value={editingMessageText}
+                      autoFocus
+                      onChange={(e) => setEditingMessageText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void requestCommitEdit(msg.id);
+                        } else if (e.key === "Escape") {
+                          setEditingMessageId(null);
+                        }
+                      }}
+                    />
+                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => setEditingMessageId(null)}
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="button"
+                        className="m3-btn primary sm"
+                        disabled={!editingMessageText.trim()}
+                        onClick={() => void requestCommitEdit(msg.id)}
+                        data-testid={`msg-edit-save-${msg.id}`}
+                      >
+                        Сохранить и отправить ↵
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="msg-user" style={{ whiteSpace: "pre-wrap" }}>
+                      {msg.content}
+                    </div>
+                    {isMainSession && !isStreaming && msg.id > 0 && (
+                      <div className="msg-user-actions">
+                        <button
+                          type="button"
+                          className="msg-action-btn"
+                          title="Редактировать сообщение (будущий чат будет стёрт)"
+                          onClick={() => {
+                            setEditingMessageId(msg.id);
+                            setEditingMessageText(msg.content);
+                          }}
+                          data-testid={`msg-edit-btn-${msg.id}`}
+                        >
+                          ✎ Изменить
+                        </button>
+                        <button
+                          type="button"
+                          className="msg-action-btn danger"
+                          title="Удалить сообщение и последующий чат"
+                          onClick={() => void requestDeleteMessage(msg.id)}
+                          data-testid={`msg-delete-btn-${msg.id}`}
+                        >
+                          Удалить
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          }
+
+          return (
             <div key={msg.id} className="msg-agent">
               {tools.length > 0 && (
                 <div className="tool-strip">
@@ -445,7 +594,11 @@ export function AgentView() {
                   ))}
                 </div>
               )}
-              {msg.content && <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>}
+              {msg.content && (
+                <div className="agent-text" style={{ whiteSpace: "pre-wrap" }}>
+                  {msg.content}
+                </div>
+              )}
             </div>
           );
         })}
@@ -472,17 +625,45 @@ export function AgentView() {
 
       {/* Bottom M3 Composer */}
       <div className="composer-wrap">
+        {lastError && activeSessionId !== null && (
+          <div className="chat-error-bar" data-testid="agent-error-bar">
+            <span className="chat-error-text" title={lastError}>
+              Ошибка: {lastError}
+            </span>
+            <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
+              {canRetryLast && (
+                <button
+                  type="button"
+                  className="m3-btn tonal sm"
+                  onClick={() => void retryLastPrompt(activeSessionId)}
+                >
+                  Повторить ↻
+                </button>
+              )}
+              <button
+                type="button"
+                className="ctx-chip-x"
+                title="Скрыть ошибку"
+                onClick={() => clearSessionError(activeSessionId)}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
         <div className="composer">
           <textarea
             className="composer-input"
             rows={1}
             placeholder={
-              project
-                ? "Попросите перевести сцену, собрать Библию, разобрать QA — или команды /qa, /sync, /bible…"
-                : "Откройте проект, чтобы начать работу с агентом…"
+              !project
+                ? "Откройте проект, чтобы начать работу с агентом…"
+                : canRetryLast
+                  ? "Нажмите «Повторить ↻» (или Enter), чтобы отправить последнее сообщение ещё раз, либо введите новое…"
+                  : "Попросите перевести сцену, собрать Библию, разобрать QA — или команды /qa, /sync, /bible…"
             }
             value={composerText}
-            disabled={!project || (activeSession !== null && activeSession.kind !== "main")}
+            disabled={!project || !isMainSession}
             onChange={(e) => setComposerText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
@@ -556,12 +737,22 @@ export function AgentView() {
               >
                 Остановить
               </button>
+            ) : !composerText.trim() && canRetryLast ? (
+              <button
+                type="button"
+                className="m3-btn primary sm"
+                onClick={() => void retryLastPrompt(activeSessionId)}
+                data-testid="retry-last-btn"
+              >
+                Повторить ↻
+              </button>
             ) : (
               <button
                 type="button"
                 className="m3-btn primary sm"
                 disabled={!project || !composerText.trim()}
                 onClick={() => void handleSend()}
+                data-testid="send-prompt-btn"
               >
                 Отправить ↵
               </button>
@@ -569,6 +760,12 @@ export function AgentView() {
           </div>
         </div>
       </div>
+
+      <RewindStagedDialog
+        pending={pendingRewind}
+        onConfirm={(discard) => void confirmPendingRewind(discard)}
+        onCancel={() => setPendingRewind(null)}
+      />
     </main>
   );
 }

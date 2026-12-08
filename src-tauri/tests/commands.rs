@@ -12,6 +12,7 @@ use tauri::test::{
     get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
 };
 use tauri::webview::InvokeRequest;
+use tauri::Manager;
 
 type MockApp = tauri::App<MockRuntime>;
 type MockWebview = tauri::WebviewWindow<MockRuntime>;
@@ -101,6 +102,7 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::agent::retr_endpoint_key_set,
             commands::agent::retr_endpoint_key_delete,
             commands::agent::retr_endpoint_list_models,
+            commands::agent::retr_endpoint_probe_models,
             commands::agent::retr_resolve_qa_issue,
             commands::agent::retr_clear_qa_resolution,
             commands::agent::retr_list_qa_rules,
@@ -111,7 +113,11 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::agent::retr_rename_session,
             commands::agent::retr_delete_session,
             commands::agent::retr_list_messages,
+            commands::agent::retr_preview_message_rewind,
+            commands::agent::retr_delete_chat_message,
+            commands::agent::retr_edit_chat_message,
             commands::agent::retr_agent_send,
+            commands::agent::retr_agent_retry,
             commands::agent::retr_agent_cancel,
             commands::agent::retr_agent_build_bible,
             commands::agent::retr_agent_inline_edit,
@@ -1724,6 +1730,54 @@ fn retr_stage3_endpoints_qa_rules_and_multi_sessions_ipc() {
         json!({ "session_id": s1["id"], "title": "Акт 1 — Финал" }),
     );
     assert_eq!(renamed["title"], "Акт 1 — Финал");
+
+    // 4. Предпросмотр/редактирование/удаление сообщений чата (без отправки к внешнему API)
+    let sid = s1["id"].as_i64().unwrap();
+    let msg_id = {
+        let st = _app.state::<retr_app_lib::AppState>();
+        let guard = st.retr.lock().unwrap();
+        let proj = guard.as_ref().unwrap();
+        let m1 = proj
+            .db
+            .append_chat_message(sid, None, "user", "Первое сообщение", None, None)
+            .unwrap();
+        proj.db
+            .append_chat_message(sid, None, "assistant", "Ответ агента", None, None)
+            .unwrap();
+        m1.id
+    };
+    let preview: Value = invoke_ok(
+        &webview,
+        "retr_preview_message_rewind",
+        json!({ "session_id": sid, "message_id": msg_id, "mode": "edit" }),
+    );
+    assert_eq!(preview["deleted_messages_count"], 1);
+    assert_eq!(preview["pending_staged_count"], 0);
+
+    let edited: Value = invoke_ok(
+        &webview,
+        "retr_edit_chat_message",
+        json!({
+            "session_id": sid,
+            "message_id": msg_id,
+            "new_content": "Исправленное сообщение",
+            "discard_staged": false,
+            "resend": false,
+            "endpoint_id": null,
+            "model": null
+        }),
+    );
+    assert_eq!(edited["deleted_messages"], 1);
+    assert_eq!(edited["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(edited["messages"][0]["content"], "Исправленное сообщение");
+
+    let del_msg: Value = invoke_ok(
+        &webview,
+        "retr_delete_chat_message",
+        json!({ "session_id": sid, "message_id": msg_id, "discard_staged": true }),
+    );
+    assert_eq!(del_msg["deleted_messages"], 1);
+    assert_eq!(del_msg["messages"].as_array().unwrap().len(), 0);
 
     let deleted: Value = invoke_ok(
         &webview,

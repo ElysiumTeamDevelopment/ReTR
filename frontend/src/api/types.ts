@@ -762,6 +762,19 @@ export interface InlineEditResult {
   overview: ProjectOverview;
 }
 
+export interface MessageRewindPreview {
+  deleted_messages_count: number;
+  pending_staged_count: number;
+  affected_run_ids: number[];
+}
+
+export interface MessageRewindResult {
+  deleted_messages: number;
+  discarded_staged: number;
+  messages: ChatMessageRow[];
+  overview: ProjectOverview;
+}
+
 export type AgentEvent =
   | { type: "text_delta"; session_id: number; delta: string }
   | {

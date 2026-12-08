@@ -20,6 +20,7 @@ import type {
   JobFinishedPayload,
   JobProgressPayload,
   MergeScope,
+  MessageRewindPreview,
   QaAction,
   QaSuppressionRuleInput,
   QaSuppressionRuleRow,
@@ -163,6 +164,7 @@ interface RetrState {
   activeSessionId: number | null;
   messages: ChatMessageRow[];
   streamingBySession: Record<number, SessionStreamState>;
+  lastErrorBySession: Record<number, string | null>;
   qaRules: QaSuppressionRuleRow[];
   batchJobs: BatchJobSummary[];
   inlineEditEntryId: number | null;
@@ -254,9 +256,28 @@ interface RetrState {
   loadSessions: () => Promise<void>;
   createSession: (title?: string) => Promise<ChatSessionRow | null>;
   selectSession: (sessionId: number) => Promise<void>;
+  renameSession: (sessionId: number, title: string) => Promise<boolean>;
   deleteSession: (sessionId: number) => Promise<void>;
 
   sendAgentPrompt: (prompt: string, attachments?: EntryAttachment[]) => Promise<void>;
+  retryLastPrompt: (sessionId?: number | null) => Promise<void>;
+  clearSessionError: (sessionId: number) => void;
+  previewMessageRewind: (
+    sessionId: number,
+    messageId: number,
+    mode: "edit" | "delete",
+  ) => Promise<MessageRewindPreview | null>;
+  deleteChatMessage: (
+    sessionId: number,
+    messageId: number,
+    discardStaged: boolean,
+  ) => Promise<boolean>;
+  editChatMessage: (
+    sessionId: number,
+    messageId: number,
+    newContent: string,
+    discardStaged: boolean,
+  ) => Promise<boolean>;
   cancelAgentTurn: (sessionId?: number | null) => Promise<void>;
   buildBibleWithAgent: () => Promise<void>;
 
@@ -324,6 +345,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   activeSessionId: null,
   messages: [],
   streamingBySession: {},
+  lastErrorBySession: {},
   qaRules: [],
   batchJobs: [],
   inlineEditEntryId: null,
@@ -1323,6 +1345,21 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }
   },
 
+  renameSession: async (sessionId, title) => {
+    const trimmed = title.trim();
+    if (!trimmed) return false;
+    try {
+      const updated = await api.retrRenameSession(sessionId, trimmed);
+      set((s) => ({
+        sessions: s.sessions.map((sess) => (sess.id === sessionId ? updated : sess)),
+      }));
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
   deleteSession: async (sessionId) => {
     try {
       await api.retrDeleteSession(sessionId);
@@ -1373,6 +1410,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     };
     set((s) => ({
       messages: [...s.messages, optimistic],
+      lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
       streamingBySession: {
         ...s.streamingBySession,
         [sessionId]: { text: "", tools: [] },
@@ -1386,12 +1424,139 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         attachments,
       });
     } catch (e) {
+      const msg = errMsg(e);
       set((s) => {
         const next = { ...s.streamingBySession };
         delete next[sessionId];
-        return { streamingBySession: next };
+        return {
+          streamingBySession: next,
+          lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: msg },
+        };
       });
+      useUiStore.getState().pushToast("error", msg);
+    }
+  },
+
+  retryLastPrompt: async (sessionId) => {
+    const sid = sessionId ?? get().activeSessionId;
+    if (sid === null || !get().project) return;
+    if (get().endpoints.length === 0) {
+      useUiStore
+        .getState()
+        .pushToast("warning", "Добавьте API Endpoint в Настройках (⚙), чтобы повторить отправку.");
+      set({ settingsOpen: true });
+      return;
+    }
+    set((s) => ({
+      lastErrorBySession: { ...s.lastErrorBySession, [sid]: null },
+      streamingBySession: {
+        ...s.streamingBySession,
+        [sid]: { text: "", tools: [] },
+      },
+    }));
+    try {
+      await api.retrAgentRetry(sid, {
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+    } catch (e) {
+      const msg = errMsg(e);
+      set((s) => {
+        const next = { ...s.streamingBySession };
+        delete next[sid];
+        return {
+          streamingBySession: next,
+          lastErrorBySession: { ...s.lastErrorBySession, [sid]: msg },
+        };
+      });
+      useUiStore.getState().pushToast("error", msg);
+    }
+  },
+
+  clearSessionError: (sessionId) =>
+    set((s) => ({
+      lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
+    })),
+
+  previewMessageRewind: async (sessionId, messageId, mode) => {
+    try {
+      return await api.retrPreviewMessageRewind(sessionId, messageId, mode);
+    } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
+      return null;
+    }
+  },
+
+  deleteChatMessage: async (sessionId, messageId, discardStaged) => {
+    try {
+      const res = await api.retrDeleteChatMessage(sessionId, messageId, discardStaged);
+      set((s) => {
+        const nextStream = { ...s.streamingBySession };
+        delete nextStream[sessionId];
+        return {
+          messages: s.activeSessionId === sessionId ? res.messages : s.messages,
+          streamingBySession: nextStream,
+          lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
+          project: s.project ? { ...s.project, overview: res.overview } : null,
+        };
+      });
+      if (res.discarded_staged > 0) {
+        await Promise.all([
+          get().loadStagedPreview(),
+          get().reloadEntries(),
+          get().refreshProjectState(),
+        ]);
+      }
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  editChatMessage: async (sessionId, messageId, newContent, discardStaged) => {
+    const trimmed = newContent.trim();
+    if (!trimmed) return false;
+    const canResend = get().endpoints.length > 0;
+    try {
+      const res = await api.retrEditChatMessage(sessionId, messageId, trimmed, discardStaged, {
+        resend: canResend,
+        endpointId: get().activeEndpointId,
+        model: get().selectedModel || null,
+      });
+      set((s) => ({
+        messages: s.activeSessionId === sessionId ? res.messages : s.messages,
+        lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: null },
+        streamingBySession: canResend
+          ? { ...s.streamingBySession, [sessionId]: { text: "", tools: [] } }
+          : s.streamingBySession,
+        project: s.project ? { ...s.project, overview: res.overview } : null,
+      }));
+      if (res.discarded_staged > 0) {
+        await Promise.all([
+          get().loadStagedPreview(),
+          get().reloadEntries(),
+          get().refreshProjectState(),
+        ]);
+      }
+      if (!canResend) {
+        useUiStore
+          .getState()
+          .pushToast("warning", "Сообщение обновлено. Настройте API Endpoint, чтобы отправить его.");
+      }
+      return true;
+    } catch (e) {
+      const msg = errMsg(e);
+      set((s) => {
+        const next = { ...s.streamingBySession };
+        delete next[sessionId];
+        return {
+          streamingBySession: next,
+          lastErrorBySession: { ...s.lastErrorBySession, [sessionId]: msg },
+        };
+      });
+      useUiStore.getState().pushToast("error", msg);
+      return false;
     }
   },
 
@@ -1689,7 +1854,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         set((s) => {
           const next = { ...s.streamingBySession };
           delete next[ev.session_id];
-          return { streamingBySession: next };
+          return {
+            streamingBySession: next,
+            lastErrorBySession: { ...s.lastErrorBySession, [ev.session_id]: null },
+          };
         });
         void get().loadSessions();
         void get().refreshProjectState();
@@ -1701,7 +1869,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         set((s) => {
           const next = { ...s.streamingBySession };
           delete next[ev.session_id];
-          return { streamingBySession: next };
+          return {
+            streamingBySession: next,
+            lastErrorBySession: { ...s.lastErrorBySession, [ev.session_id]: ev.message },
+          };
         });
         useUiStore.getState().pushToast("error", ev.message);
         void get().loadSessions();

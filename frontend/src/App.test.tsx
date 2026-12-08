@@ -86,7 +86,12 @@ const apiMocks = vi.hoisted(() => ({
   retrEndpointProbeModels: vi.fn(),
   retrListSessions: vi.fn(),
   retrCreateSession: vi.fn(),
+  retrRenameSession: vi.fn(),
   retrListMessages: vi.fn(),
+  retrPreviewMessageRewind: vi.fn(),
+  retrDeleteChatMessage: vi.fn(),
+  retrEditChatMessage: vi.fn(),
+  retrAgentRetry: vi.fn(),
   retrListQaRules: vi.fn(),
   retrBatchList: vi.fn(),
   appAbout: vi.fn(),
@@ -196,6 +201,43 @@ beforeEach(() => {
     updated_at: 1001,
   });
   apiMocks.retrListMessages.mockResolvedValue([]);
+  apiMocks.retrRenameSession.mockImplementation(async (id: number, title: string) => ({
+    id,
+    title,
+    kind: "main",
+    parent_session_id: null,
+    batch_job_id: null,
+    batch_chunk_id: null,
+    driver_kind: "builtin_api",
+    profile_id: null,
+    model: "gpt-4o-mini",
+    external_session_id: null,
+    status: "idle",
+    tokens_in: 0,
+    tokens_out: 0,
+    context_used: 0,
+    context_limit: 128000,
+    created_at: 1000,
+    updated_at: 1002,
+  }));
+  apiMocks.retrPreviewMessageRewind.mockResolvedValue({
+    deleted_messages_count: 1,
+    pending_staged_count: 0,
+    affected_run_ids: [],
+  });
+  apiMocks.retrDeleteChatMessage.mockResolvedValue({
+    deleted_messages: 1,
+    discarded_staged: 0,
+    messages: [],
+    overview: sampleProject.overview,
+  });
+  apiMocks.retrEditChatMessage.mockResolvedValue({
+    deleted_messages: 1,
+    discarded_staged: 0,
+    messages: [],
+    overview: sampleProject.overview,
+  });
+  apiMocks.retrAgentRetry.mockResolvedValue(undefined);
   apiMocks.retrListQaRules.mockResolvedValue([]);
   apiMocks.retrBatchList.mockResolvedValue([]);
   apiMocks.appAbout.mockResolvedValue({
@@ -227,6 +269,7 @@ beforeEach(() => {
     activeSessionId: null,
     messages: [],
     streamingBySession: {},
+    lastErrorBySession: {},
     qaRules: [],
     batchJobs: [],
     inlineEditEntryId: null,
@@ -323,5 +366,86 @@ describe("App (Stage 2 Compact M3)", () => {
       expect(screen.getByTestId("endpoint-models-panel-google-gemini")).toBeInTheDocument(),
     );
     expect(screen.getByRole("button", { name: /gemini-2\.5-pro/i })).toBeInTheDocument();
+  });
+
+  it("supports session rename, retry-on-error button, and edit message staged-edits confirmation popup", async () => {
+    const ep = {
+      id: "or",
+      name: "OpenRouter",
+      protocol: "open_ai_compat" as const,
+      base_url: "https://openrouter.ai/api/v1",
+      default_model: "google/gemma-4-31b",
+      reasoning: "auto",
+      max_concurrency: 2,
+      request_delay_ms: 100,
+      key_present: true,
+      masked_tail: "...9999",
+    };
+    apiMocks.retrEndpointsList.mockResolvedValue({
+      endpoints: [ep],
+      active_endpoint_id: "or",
+    });
+    apiMocks.retrListMessages.mockResolvedValue([
+      {
+        id: 10,
+        session_id: 1,
+        run_id: 5,
+        role: "user",
+        content: "Переведи интерфейс",
+        tool_calls_json: null,
+        attachments_json: null,
+        created_at: 1000,
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("rename-session-btn-1")).toBeInTheDocument());
+
+    // 1. Rename session inline
+    fireEvent.click(screen.getByTestId("rename-session-btn-1"));
+    const renameInput = screen.getByTestId("rename-session-input-1") as HTMLInputElement;
+    fireEvent.change(renameInput, { target: { value: "Перевод UI" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() => expect(apiMocks.retrRenameSession).toHaveBeenCalledWith(1, "Перевод UI"));
+
+    // 2. Simulate provider error -> primary action becomes enabled "Повторить ↻" and calls retrAgentRetry
+    useRetrStore.getState().handleAgentEvent({
+      type: "error",
+      session_id: 1,
+      code: "E_RATE_LIMIT",
+      message: "High demand on Google API",
+    });
+    await waitFor(() => expect(screen.getByTestId("retry-last-btn")).toBeInTheDocument());
+    expect(screen.getByTestId("retry-last-btn")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("retry-last-btn"));
+    await waitFor(() => expect(apiMocks.retrAgentRetry).toHaveBeenCalledTimes(1));
+
+    // Clear streaming state so user message action buttons are visible
+    useRetrStore.setState({ streamingBySession: {} });
+    await waitFor(() => expect(screen.getByTestId("msg-edit-btn-10")).toBeInTheDocument());
+
+    // 3. Edit user message when unaccepted staged edits exist -> popup asks keep vs discard
+    apiMocks.retrPreviewMessageRewind.mockResolvedValue({
+      deleted_messages_count: 1,
+      pending_staged_count: 2,
+      affected_run_ids: [5],
+    });
+    fireEvent.click(screen.getByTestId("msg-edit-btn-10"));
+    const editBox = screen.getByTestId("msg-edit-box-10");
+    const textarea = editBox.querySelector("textarea")!;
+    fireEvent.change(textarea, { target: { value: "Переведи интерфейс аккуратнее" } });
+    fireEvent.click(screen.getByTestId("msg-edit-save-10"));
+
+    await waitFor(() => expect(screen.getByTestId("rewind-staged-dialog")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("rewind-discard-staged-btn"));
+    await waitFor(() =>
+      expect(apiMocks.retrEditChatMessage).toHaveBeenCalledWith(
+        1,
+        10,
+        "Переведи интерфейс аккуратнее",
+        true,
+        expect.objectContaining({ resend: true }),
+      ),
+    );
   });
 });

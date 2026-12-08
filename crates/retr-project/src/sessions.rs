@@ -4,7 +4,10 @@
 use rusqlite::{params, OptionalExtension};
 
 use crate::error::{ProjectError, Result};
-use crate::model::{BatchChunkRow, BatchJobSummary, ChatMessageRow, ChatSessionRow};
+use crate::model::{
+    BatchChunkRow, BatchJobSummary, ChatMessageRow, ChatSessionRow, MessageRewindPreview,
+    MessageRewindResult,
+};
 use crate::{now_ts, ProjectDb};
 
 fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSessionRow> {
@@ -224,6 +227,206 @@ impl ProjectDb {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_chat_message(&self, message_id: i64) -> Result<ChatMessageRow> {
+        self.conn
+            .query_row(
+                "SELECT id, session_id, run_id, role, content, tool_calls_json, attachments_json, created_at
+                 FROM chat_messages
+                 WHERE id = ?1",
+                [message_id],
+                |r| {
+                    Ok(ChatMessageRow {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        run_id: r.get(2)?,
+                        role: r.get(3)?,
+                        content: r.get(4)?,
+                        tool_calls_json: r.get(5)?,
+                        attachments_json: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("chat_message #{message_id}")))
+    }
+
+    /// Обновляет `run_id` существующего сообщения пользователя при повторе / переотправке.
+    pub fn update_chat_message_run_id(&self, message_id: i64, run_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chat_messages SET run_id = ?1 WHERE id = ?2",
+            params![run_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Собирает уникальные `run_id` из всех сообщений сессии, начиная с `message_id` (включительно).
+    fn affected_run_ids_from(&self, session_id: i64, message_id: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT run_id
+             FROM chat_messages
+             WHERE session_id = ?1 AND id >= ?2 AND run_id IS NOT NULL
+             ORDER BY run_id ASC",
+        )?;
+        let ids = stmt
+            .query_map(params![session_id, message_id], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    fn count_pending_staged_for_runs(&self, run_ids: &[i64]) -> Result<usize> {
+        let mut total = 0usize;
+        for &rid in run_ids {
+            let n: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM staged_edits WHERE state = 'pending' AND run_id = ?1",
+                [rid],
+                |r| r.get(0),
+            )?;
+            total += n as usize;
+        }
+        Ok(total)
+    }
+
+    /// Предпросмотр последствий редактирования (`include_self = false`) или удаления (`include_self = true`)
+    /// сообщения пользователя: сколько будущих сообщений будет стёрто и сколько непринятых `staged_edits`
+    /// было создано после (и в результате) этого сообщения.
+    pub fn preview_message_rewind(
+        &self,
+        session_id: i64,
+        message_id: i64,
+        include_self: bool,
+    ) -> Result<MessageRewindPreview> {
+        let msg = self.get_chat_message(message_id)?;
+        if msg.session_id != session_id {
+            return Err(ProjectError::InvalidArgument(format!(
+                "сообщение #{message_id} не принадлежит сессии #{session_id}"
+            )));
+        }
+        let cmp = if include_self { ">=" } else { ">" };
+        let deleted_messages_count: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?1 AND id {cmp} ?2"),
+            params![session_id, message_id],
+            |r| r.get(0),
+        )?;
+        let affected_run_ids = self.affected_run_ids_from(session_id, message_id)?;
+        let pending_staged_count = self.count_pending_staged_for_runs(&affected_run_ids)?;
+        Ok(MessageRewindPreview {
+            deleted_messages_count: deleted_messages_count as usize,
+            pending_staged_count,
+            affected_run_ids,
+        })
+    }
+
+    /// Удаляет сообщение пользователя и весь последующий чат в сессии (`id >= message_id`).
+    /// При `discard_staged = true` переводит непринятые `staged_edits` затронутых запусков в `rejected`.
+    pub fn delete_chat_message_from(
+        &mut self,
+        session_id: i64,
+        message_id: i64,
+        discard_staged: bool,
+    ) -> Result<MessageRewindResult> {
+        let msg = self.get_chat_message(message_id)?;
+        if msg.session_id != session_id {
+            return Err(ProjectError::InvalidArgument(format!(
+                "сообщение #{message_id} не принадлежит сессии #{session_id}"
+            )));
+        }
+        let affected_run_ids = self.affected_run_ids_from(session_id, message_id)?;
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        let deleted_messages = tx.execute(
+            "DELETE FROM chat_messages WHERE session_id = ?1 AND id >= ?2",
+            params![session_id, message_id],
+        )?;
+        let mut discarded_staged = 0usize;
+        if discard_staged {
+            for rid in &affected_run_ids {
+                discarded_staged += tx.execute(
+                    "UPDATE staged_edits SET state = 'rejected'
+                     WHERE state = 'pending' AND run_id = ?1",
+                    [rid],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE chat_sessions SET status = 'idle', updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+
+        let messages = self.list_chat_messages(session_id)?;
+        let overview = self.overview()?;
+        Ok(MessageRewindResult {
+            deleted_messages,
+            discarded_staged,
+            messages,
+            overview,
+        })
+    }
+
+    /// Редактирует текст сообщения пользователя, стирает весь последующий чат (`id > message_id`)
+    /// и при `discard_staged = true` отменяет непринятые `staged_edits`, созданные после этого сообщения.
+    pub fn edit_chat_message_and_rewind(
+        &mut self,
+        session_id: i64,
+        message_id: i64,
+        new_content: &str,
+        discard_staged: bool,
+    ) -> Result<MessageRewindResult> {
+        let trimmed = new_content.trim();
+        if trimmed.is_empty() {
+            return Err(ProjectError::InvalidArgument(
+                "текст сообщения не может быть пустым".to_string(),
+            ));
+        }
+        let msg = self.get_chat_message(message_id)?;
+        if msg.session_id != session_id {
+            return Err(ProjectError::InvalidArgument(format!(
+                "сообщение #{message_id} не принадлежит сессии #{session_id}"
+            )));
+        }
+        if msg.role != "user" {
+            return Err(ProjectError::InvalidArgument(
+                "редактировать можно только сообщения пользователя".to_string(),
+            ));
+        }
+        let affected_run_ids = self.affected_run_ids_from(session_id, message_id)?;
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE chat_messages SET content = ?1 WHERE id = ?2",
+            params![trimmed, message_id],
+        )?;
+        let deleted_messages = tx.execute(
+            "DELETE FROM chat_messages WHERE session_id = ?1 AND id > ?2",
+            params![session_id, message_id],
+        )?;
+        let mut discarded_staged = 0usize;
+        if discard_staged {
+            for rid in &affected_run_ids {
+                discarded_staged += tx.execute(
+                    "UPDATE staged_edits SET state = 'rejected'
+                     WHERE state = 'pending' AND run_id = ?1",
+                    [rid],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE chat_sessions SET status = 'idle', updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+
+        let messages = self.list_chat_messages(session_id)?;
+        let overview = self.overview()?;
+        Ok(MessageRewindResult {
+            deleted_messages,
+            discarded_staged,
+            messages,
+            overview,
+        })
     }
 
     // ── Batch Jobs & Chunks (RETR_ARCH §4, §7.3) ─────────────────────────────

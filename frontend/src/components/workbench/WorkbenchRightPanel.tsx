@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EntryAttachment, EntryRow, MergeScope } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { buildModelOptions } from "../../utils/endpointModels";
+import { type PendingRewindAction, RewindStagedDialog } from "../agent/RewindStagedDialog";
 import { IconCheck, IconClose, IconPlus } from "../common/Icons";
 
 interface WorkbenchRightPanelProps {
@@ -39,6 +40,7 @@ export function WorkbenchRightPanel({
   const activeSessionId = useRetrStore((s) => s.activeSessionId);
   const messages = useRetrStore((s) => s.messages);
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
+  const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
   const endpointModels = useRetrStore((s) => s.endpointModels);
@@ -53,7 +55,13 @@ export function WorkbenchRightPanel({
   const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const selectSession = useRetrStore((s) => s.selectSession);
   const createSession = useRetrStore((s) => s.createSession);
+  const renameSession = useRetrStore((s) => s.renameSession);
   const sendAgentPrompt = useRetrStore((s) => s.sendAgentPrompt);
+  const retryLastPrompt = useRetrStore((s) => s.retryLastPrompt);
+  const clearSessionError = useRetrStore((s) => s.clearSessionError);
+  const previewMessageRewind = useRetrStore((s) => s.previewMessageRewind);
+  const deleteChatMessage = useRetrStore((s) => s.deleteChatMessage);
+  const editChatMessage = useRetrStore((s) => s.editChatMessage);
   const runQuickCommand = useRetrStore((s) => s.runQuickCommand);
   const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
   const acceptScope = useRetrStore((s) => s.acceptScope);
@@ -63,10 +71,29 @@ export function WorkbenchRightPanel({
   const [width, setWidth] = useState(312);
   const [composerText, setComposerText] = useState("");
   const [attachContext, setAttachContext] = useState(true);
+  const [renamingSession, setRenamingSession] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editingMessageText, setEditingMessageText] = useState("");
+  const [pendingRewind, setPendingRewind] = useState<PendingRewindAction | null>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
 
   const liveStream =
     activeSessionId !== null ? streamingBySession[activeSessionId] ?? null : null;
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const isMainSession = activeSession === null || activeSession.kind === "main";
+  const lastError =
+    activeSessionId !== null ? lastErrorBySession[activeSessionId] ?? null : null;
+  const lastMsg = messages[messages.length - 1] ?? null;
+  const hasUserMessage = messages.some((m) => m.role === "user" && m.id > 0);
+  const canRetryLast = Boolean(
+    project &&
+      isMainSession &&
+      activeSessionId !== null &&
+      !liveStream &&
+      hasUserMessage &&
+      (Boolean(lastError) || lastMsg?.role === "user"),
+  );
 
   useEffect(() => {
     if (rightPanelTab === "chat") {
@@ -113,7 +140,12 @@ export function WorkbenchRightPanel({
 
   const handleSend = async () => {
     const text = composerText.trim();
-    if (!text) return;
+    if (!text) {
+      if (canRetryLast) {
+        await retryLastPrompt(activeSessionId);
+      }
+      return;
+    }
     setComposerText("");
     if (text.startsWith("/")) {
       await runQuickCommand(text);
@@ -130,6 +162,54 @@ export function WorkbenchRightPanel({
           ]
         : [];
     await sendAgentPrompt(text, attachments);
+  };
+
+  const requestDeleteMessage = async (messageId: number) => {
+    if (activeSessionId === null || messageId <= 0) return;
+    const preview = await previewMessageRewind(activeSessionId, messageId, "delete");
+    if (!preview) return;
+    if (preview.pending_staged_count > 0) {
+      setPendingRewind({
+        mode: "delete",
+        sessionId: activeSessionId,
+        messageId,
+        preview,
+      });
+      return;
+    }
+    await deleteChatMessage(activeSessionId, messageId, false);
+  };
+
+  const requestCommitEdit = async (messageId: number) => {
+    if (activeSessionId === null || messageId <= 0) return;
+    const trimmed = editingMessageText.trim();
+    if (!trimmed) return;
+    const preview = await previewMessageRewind(activeSessionId, messageId, "edit");
+    if (!preview) return;
+    if (preview.pending_staged_count > 0) {
+      setPendingRewind({
+        mode: "edit",
+        sessionId: activeSessionId,
+        messageId,
+        newContent: trimmed,
+        preview,
+      });
+      return;
+    }
+    setEditingMessageId(null);
+    await editChatMessage(activeSessionId, messageId, trimmed, false);
+  };
+
+  const confirmPendingRewind = async (discardStaged: boolean) => {
+    const act = pendingRewind;
+    setPendingRewind(null);
+    if (!act) return;
+    if (act.mode === "delete") {
+      await deleteChatMessage(act.sessionId, act.messageId, discardStaged);
+    } else if (act.newContent) {
+      setEditingMessageId(null);
+      await editChatMessage(act.sessionId, act.messageId, act.newContent, discardStaged);
+    }
   };
 
   const pendingStaged = project?.overview.pending_staged_count ?? 0;
@@ -185,21 +265,61 @@ export function WorkbenchRightPanel({
       {/* Tab 1: Cursor-style Compact Agent Chat */}
       {rightPanelTab === "chat" && (
         <div className="wb-chat-wrap" data-testid="workbench-chat-tab">
-          {/* Session selector + New session button */}
+          {/* Session selector + Rename + New session button */}
           {sessions.length > 0 && (
             <div className="wb-chat-staged-bar">
-              <select
-                className="m3-select"
-                style={{ flex: 1, minWidth: 0, padding: "2px 6px", fontSize: 11 }}
-                value={activeSessionId ?? sessions[0].id}
-                onChange={(e) => void selectSession(Number(e.target.value))}
-              >
-                {sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.kind === "main" ? s.title : `↳ ${s.title}`}
-                  </option>
-                ))}
-              </select>
+              {renamingSession && activeSession ? (
+                <input
+                  className="m3-input"
+                  style={{ flex: 1, minWidth: 0, padding: "2px 6px", fontSize: 11 }}
+                  value={renameDraft}
+                  autoFocus
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => {
+                    const next = renameDraft.trim();
+                    setRenamingSession(false);
+                    if (next) void renameSession(activeSession.id, next);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const next = renameDraft.trim();
+                      setRenamingSession(false);
+                      if (next) void renameSession(activeSession.id, next);
+                    } else if (e.key === "Escape") {
+                      setRenamingSession(false);
+                    }
+                  }}
+                />
+              ) : (
+                <>
+                  <select
+                    className="m3-select"
+                    style={{ flex: 1, minWidth: 0, padding: "2px 6px", fontSize: 11 }}
+                    value={activeSessionId ?? sessions[0].id}
+                    onChange={(e) => void selectSession(Number(e.target.value))}
+                  >
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.kind === "main" ? s.title : `↳ ${s.title}`}
+                      </option>
+                    ))}
+                  </select>
+                  {activeSession && activeSession.kind === "main" && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Переименовать сессию"
+                      onClick={() => {
+                        setRenameDraft(activeSession.title);
+                        setRenamingSession(true);
+                      }}
+                    >
+                      ✎
+                    </button>
+                  )}
+                </>
+              )}
               <button
                 type="button"
                 className="icon-btn"
@@ -233,11 +353,80 @@ export function WorkbenchRightPanel({
             ) : (
               messages.map((msg) => {
                 const tools = parseTools(msg.tool_calls_json);
-                return msg.role === "user" ? (
-                  <div key={msg.id} className="msg-user compact">
-                    {msg.content}
-                  </div>
-                ) : (
+                if (msg.role === "user") {
+                  const isEditing = editingMessageId === msg.id;
+                  return (
+                    <div key={msg.id} className="msg-user-wrap">
+                      {isEditing ? (
+                        <div className="msg-edit-box">
+                          <textarea
+                            className="composer-input compact"
+                            rows={2}
+                            value={editingMessageText}
+                            autoFocus
+                            onChange={(e) => setEditingMessageText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault();
+                                void requestCommitEdit(msg.id);
+                              } else if (e.key === "Escape") {
+                                setEditingMessageId(null);
+                              }
+                            }}
+                          />
+                          <div style={{ display: "flex", gap: 4, justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              className="m3-btn ghost sm"
+                              onClick={() => setEditingMessageId(null)}
+                            >
+                              Отмена
+                            </button>
+                            <button
+                              type="button"
+                              className="m3-btn primary sm"
+                              disabled={!editingMessageText.trim()}
+                              onClick={() => void requestCommitEdit(msg.id)}
+                            >
+                              ↵
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="msg-user compact" style={{ whiteSpace: "pre-wrap" }}>
+                            {msg.content}
+                          </div>
+                          {isMainSession && !liveStream && msg.id > 0 && (
+                            <div className="msg-user-actions">
+                              <button
+                                type="button"
+                                className="msg-action-btn"
+                                title="Редактировать"
+                                onClick={() => {
+                                  setEditingMessageId(msg.id);
+                                  setEditingMessageText(msg.content);
+                                }}
+                              >
+                                ✎
+                              </button>
+                              <button
+                                type="button"
+                                className="msg-action-btn danger"
+                                title="Удалить"
+                                onClick={() => void requestDeleteMessage(msg.id)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
                   <div key={msg.id} className="msg-agent compact">
                     {tools.length > 0 && (
                       <div className="tool-strip">
@@ -279,6 +468,21 @@ export function WorkbenchRightPanel({
           </div>
 
           <div className="wb-chat-composer-wrap">
+            {lastError && activeSessionId !== null && (
+              <div className="chat-error-bar" style={{ padding: "4px 7px", fontSize: 10.5 }}>
+                <span className="chat-error-text" title={lastError}>
+                  {lastError}
+                </span>
+                <button
+                  type="button"
+                  className="ctx-chip-x"
+                  onClick={() => clearSessionError(activeSessionId)}
+                  title="Скрыть"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             <div className="composer compact">
               {contextLabel && (
                 <div className="ctx-chip-row">
@@ -373,6 +577,15 @@ export function WorkbenchRightPanel({
                   >
                     Стоп
                   </button>
+                ) : !composerText.trim() && canRetryLast ? (
+                  <button
+                    type="button"
+                    className="m3-btn primary sm"
+                    title="Повторить последнее сообщение"
+                    onClick={() => void retryLastPrompt(activeSessionId)}
+                  >
+                    ↻
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -386,6 +599,12 @@ export function WorkbenchRightPanel({
               </div>
             </div>
           </div>
+
+          <RewindStagedDialog
+            pending={pendingRewind}
+            onConfirm={(discard) => void confirmPendingRewind(discard)}
+            onCancel={() => setPendingRewind(null)}
+          />
         </div>
       )}
 

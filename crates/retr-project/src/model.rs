@@ -528,3 +528,20 @@ pub struct BatchChunkRow {
     pub last_error: Option<String>,
     pub updated_at: i64,
 }
+
+/// Предпросмотр отката чата при редактировании или удалении сообщения пользователя.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRewindPreview {
+    pub deleted_messages_count: usize,
+    pub pending_staged_count: usize,
+    pub affected_run_ids: Vec<i64>,
+}
+
+/// Результат отката чата при редактировании или удалении сообщения.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MessageRewindResult {
+    pub deleted_messages: usize,
+    pub discarded_staged: usize,
+    pub messages: Vec<ChatMessageRow>,
+    pub overview: ProjectOverview,
+}
