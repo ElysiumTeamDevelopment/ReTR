@@ -419,7 +419,11 @@ impl McpService {
             .map(ToString::to_string);
         let addressing: BTreeMap<String, String> = args
             .get("addressing")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| match v {
+                Value::Object(_) => serde_json::from_value(v.clone()).ok(),
+                Value::String(s) => serde_json::from_str(s).ok(),
+                _ => None,
+            })
             .unwrap_or_default();
 
         let card = CharacterCard {
@@ -724,6 +728,92 @@ mod tests {
         );
         assert!(err.is_err());
 
+        // 5. upsert_character accepts addressing both as JSON object and as JSON-encoded string (Gemini)
+        let char_ok = svc
+            .call_tool(
+                "s1",
+                None,
+                "upsert_character",
+                json!({
+                    "tag": "s",
+                    "original_name": "Sayori",
+                    "translated_name": "Сайори",
+                    "addressing": "{\"mc\":\"ты\"}"
+                }),
+            )
+            .unwrap();
+        assert_eq!(char_ok["ok"], true);
+        let bible = shared.lock().unwrap().get_bible().unwrap();
+        assert_eq!(
+            bible.characters[0].addressing.get("mc").map(String::as_str),
+            Some("ты")
+        );
+
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn all_13_mcp_tools_conform_to_strict_gemini_schema_contract() {
+        const ALLOWED_GEMINI_SCHEMA_KEYS: &[&str] = &[
+            "type",
+            "format",
+            "description",
+            "nullable",
+            "enum",
+            "maxItems",
+            "minItems",
+            "properties",
+            "required",
+            "items",
+        ];
+
+        fn assert_valid_gemini_schema(path: &str, v: &Value) {
+            let obj = v
+                .as_object()
+                .unwrap_or_else(|| panic!("{path}: schema must be a JSON object"));
+            for key in obj.keys() {
+                assert!(
+                    ALLOWED_GEMINI_SCHEMA_KEYS.contains(&key.as_str()),
+                    "{path}: forbidden Gemini Schema field `{key}`"
+                );
+            }
+            if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
+                let props = obj
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .unwrap_or_else(|| {
+                        panic!("{path}: Gemini OBJECT schema must have non-empty `properties`")
+                    });
+                assert!(
+                    !props.is_empty(),
+                    "{path}: Gemini OBJECT schema `properties` must not be empty"
+                );
+                for (k, child) in props {
+                    assert_valid_gemini_schema(&format!("{path}.properties.{k}"), child);
+                }
+            }
+            if let Some(items) = obj.get("items") {
+                assert_valid_gemini_schema(&format!("{path}.items"), items);
+            }
+        }
+
+        let tools = crate::tool_definitions();
+        assert_eq!(tools.len(), 13);
+        let body = rpy_ai::endpoint::build_gemini_chat_body(
+            &[rpy_ai::LlmMessage::User {
+                content: "Собери Библию".into(),
+            }],
+            &tools,
+        );
+        let decls = body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .expect("functionDeclarations array");
+        assert_eq!(decls.len(), 13);
+        for decl in decls {
+            let name = decl["name"].as_str().unwrap();
+            if let Some(params) = decl.get("parameters") {
+                assert_valid_gemini_schema(&format!("tool[{name}].parameters"), params);
+            }
+        }
     }
 }

@@ -59,6 +59,9 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// Подпись reasoning-шага Gemini 2.5/3 (нужно возвращать в следующем ходе `functionCall`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Сообщение в унифицированном диалоге `EndpointClient`.
@@ -534,6 +537,7 @@ impl EndpointClient {
                     },
                     name,
                     arguments,
+                    thought_signature: None,
                 }
             })
             .collect();
@@ -562,65 +566,7 @@ impl EndpointClient {
             .ok_or_else(|| AiError::Auth("Gemini API key is not configured".into()))?;
         let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
 
-        let mut system_parts: Vec<Value> = Vec::new();
-        let mut contents: Vec<Value> = Vec::new();
-        for m in messages {
-            match m {
-                LlmMessage::System { content } => system_parts.push(json!({ "text": content })),
-                LlmMessage::User { content } => contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "text": content }],
-                })),
-                LlmMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut parts = Vec::new();
-                    if !content.is_empty() {
-                        parts.push(json!({ "text": content }));
-                    }
-                    for tc in tool_calls {
-                        parts.push(json!({
-                            "functionCall": { "name": tc.name, "args": tc.arguments }
-                        }));
-                    }
-                    if !parts.is_empty() {
-                        contents.push(json!({ "role": "model", "parts": parts }));
-                    }
-                }
-                LlmMessage::ToolResult { name, content, .. } => {
-                    let resp_val: Value = serde_json::from_str(content)
-                        .unwrap_or_else(|_| json!({ "output": content }));
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{
-                            "functionResponse": {
-                                "name": name,
-                                "response": { "result": resp_val }
-                            }
-                        }]
-                    }));
-                }
-            }
-        }
-
-        let mut body = json!({ "contents": contents });
-        if !system_parts.is_empty() {
-            body["systemInstruction"] = json!({ "parts": system_parts });
-        }
-        if !tools.is_empty() {
-            let decls: Vec<Value> = tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
-                })
-                .collect();
-            body["tools"] = json!([{ "functionDeclarations": decls }]);
-        }
+        let body = build_gemini_chat_body(messages, tools);
 
         let mut resp = self
             .client
@@ -688,10 +634,16 @@ impl EndpointClient {
                         if let Some(fc) = p.get("functionCall") {
                             if let Some(name) = fc.get("name").and_then(|n| n.as_str()) {
                                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                let thought_signature = p
+                                    .get("thoughtSignature")
+                                    .or_else(|| p.get("thought_signature"))
+                                    .and_then(|s| s.as_str())
+                                    .map(ToString::to_string);
                                 tool_calls.push(ToolCall {
                                     id: format!("gemini_call_{call_seq}"),
                                     name: name.to_string(),
                                     arguments: args,
+                                    thought_signature,
                                 });
                                 call_seq += 1;
                             }
@@ -730,70 +682,7 @@ impl EndpointClient {
             .ok_or_else(|| AiError::Auth("Anthropic API key is not configured".into()))?;
         let url = format!("{base}/v1/messages");
 
-        let mut system_chunks: Vec<String> = Vec::new();
-        let mut api_msgs: Vec<Value> = Vec::new();
-        for m in messages {
-            match m {
-                LlmMessage::System { content } => system_chunks.push(content.clone()),
-                LlmMessage::User { content } => api_msgs.push(json!({
-                    "role": "user",
-                    "content": content,
-                })),
-                LlmMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut blocks = Vec::new();
-                    if !content.is_empty() {
-                        blocks.push(json!({ "type": "text", "text": content }));
-                    }
-                    for tc in tool_calls {
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }));
-                    }
-                    api_msgs.push(json!({ "role": "assistant", "content": blocks }));
-                }
-                LlmMessage::ToolResult {
-                    tool_call_id,
-                    content,
-                    ..
-                } => api_msgs.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": tool_call_id,
-                        "content": content,
-                    }]
-                })),
-            }
-        }
-
-        let mut body = json!({
-            "model": model,
-            "max_tokens": 4096,
-            "messages": api_msgs,
-            "stream": true,
-        });
-        if !system_chunks.is_empty() {
-            body["system"] = json!(system_chunks.join("\n\n"));
-        }
-        if !tools.is_empty() {
-            let api_tools: Vec<Value> = tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.parameters,
-                    })
-                })
-                .collect();
-            body["tools"] = Value::Array(api_tools);
-        }
+        let body = build_anthropic_chat_body(model, messages, tools);
 
         let mut resp = self
             .client
@@ -908,6 +797,7 @@ impl EndpointClient {
                     },
                     name,
                     arguments,
+                    thought_signature: None,
                 }
             })
             .collect();
@@ -965,6 +855,7 @@ where
                         id,
                         name,
                         arguments,
+                        thought_signature: None,
                     })
                 })
                 .collect()
@@ -976,6 +867,260 @@ where
         tool_calls,
         usage,
     })
+}
+
+/// Преобразует стандартную JSON Schema в строгий поднабор OpenAPI 3.0 Schema,
+/// принимаемый protobuf-валидатором Google Gemini (`functionDeclarations[].parameters`).
+///
+/// Gemini отвергает `additionalProperties`, `default`, `$schema`, `title` и др.,
+/// а также пустые `type: "object"` без непустого `properties`.
+pub fn sanitize_gemini_schema(schema: &Value, is_root: bool) -> Option<Value> {
+    let obj = schema.as_object()?;
+    let mut out = serde_json::Map::new();
+
+    // Копируем только поля, разрешённые в google.ai.generativelanguage.v1beta.Schema.
+    for key in [
+        "type",
+        "format",
+        "description",
+        "nullable",
+        "enum",
+        "maxItems",
+        "minItems",
+    ] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+
+    let is_object = obj
+        .get("type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t.eq_ignore_ascii_case("object"));
+
+    if is_object {
+        let mut clean_props = serde_json::Map::new();
+        if let Some(props) = obj.get("properties").and_then(|p| p.as_object()) {
+            for (k, v) in props {
+                if let Some(sanitized) = sanitize_gemini_schema(v, false) {
+                    clean_props.insert(k.clone(), sanitized);
+                }
+            }
+        }
+        if clean_props.is_empty() {
+            if is_root {
+                // У 0-аргументной функции (например `project_overview`) Gemini требует опустить `parameters`.
+                return None;
+            }
+            // Вложенный произвольный словарь (напр. `addressing` с `additionalProperties`)
+            // заменяем на JSON-строку, которую `retr-mcp` парсит наравне с объектом.
+            let mut str_map = serde_json::Map::new();
+            str_map.insert("type".into(), json!("string"));
+            let desc = obj
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(|d| format!("{d} (JSON object string)"))
+                .unwrap_or_else(|| "JSON object string, e.g. {\"key\": \"value\"}".to_string());
+            str_map.insert("description".into(), json!(desc));
+            return Some(Value::Object(str_map));
+        }
+
+        if let Some(req) = obj.get("required").and_then(|r| r.as_array()) {
+            let filtered: Vec<Value> = req
+                .iter()
+                .filter(|item| item.as_str().is_some_and(|k| clean_props.contains_key(k)))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                out.insert("required".into(), Value::Array(filtered));
+            }
+        }
+        out.insert("properties".into(), Value::Object(clean_props));
+    } else if let Some(items) = obj.get("items") {
+        if let Some(sanitized_items) = sanitize_gemini_schema(items, false) {
+            out.insert("items".into(), sanitized_items);
+        }
+    }
+
+    Some(Value::Object(out))
+}
+
+/// Строит JSON-тело запроса `streamGenerateContent` для Google Gemini Native API.
+pub fn build_gemini_chat_body(messages: &[LlmMessage], tools: &[ToolDefinition]) -> Value {
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    let mut pending_tool_responses: Vec<Value> = Vec::new();
+
+    let flush_tool_responses = |pending: &mut Vec<Value>, contents: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            let parts = std::mem::take(pending);
+            contents.push(json!({
+                "role": "user",
+                "parts": parts,
+            }));
+        }
+    };
+
+    for m in messages {
+        match m {
+            LlmMessage::ToolResult { name, content, .. } => {
+                let resp_val: Value =
+                    serde_json::from_str(content).unwrap_or_else(|_| json!({ "output": content }));
+                pending_tool_responses.push(json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": resp_val }
+                    }
+                }));
+            }
+            LlmMessage::System { content } => {
+                system_parts.push(json!({ "text": content }));
+            }
+            LlmMessage::User { content } => {
+                flush_tool_responses(&mut pending_tool_responses, &mut contents);
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": content }],
+                }));
+            }
+            LlmMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                flush_tool_responses(&mut pending_tool_responses, &mut contents);
+                let mut parts = Vec::new();
+                if !content.is_empty() {
+                    parts.push(json!({ "text": content }));
+                }
+                for tc in tool_calls {
+                    let mut part = serde_json::Map::new();
+                    part.insert(
+                        "functionCall".into(),
+                        json!({ "name": tc.name, "args": tc.arguments }),
+                    );
+                    if let Some(sig) = &tc.thought_signature {
+                        part.insert("thoughtSignature".into(), json!(sig));
+                    }
+                    parts.push(Value::Object(part));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+        }
+    }
+    flush_tool_responses(&mut pending_tool_responses, &mut contents);
+
+    let mut body = json!({ "contents": contents });
+    if !system_parts.is_empty() {
+        body["systemInstruction"] = json!({ "parts": system_parts });
+    }
+    if !tools.is_empty() {
+        let decls: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let mut decl = serde_json::Map::new();
+                decl.insert("name".into(), json!(t.name));
+                decl.insert("description".into(), json!(t.description));
+                if let Some(params) = sanitize_gemini_schema(&t.parameters, true) {
+                    decl.insert("parameters".into(), params);
+                }
+                Value::Object(decl)
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": decls }]);
+    }
+    body
+}
+
+/// Строит JSON-тело запроса `/v1/messages` для Anthropic Messages API,
+/// корректно объединяя подряд идущие `ToolResult` в один `role: "user"`.
+pub fn build_anthropic_chat_body(
+    model: &str,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+) -> Value {
+    let mut system_chunks: Vec<String> = Vec::new();
+    let mut api_msgs: Vec<Value> = Vec::new();
+    let mut pending_tool_results: Vec<Value> = Vec::new();
+
+    let flush_tool_results = |pending: &mut Vec<Value>, api_msgs: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            let blocks = std::mem::take(pending);
+            api_msgs.push(json!({
+                "role": "user",
+                "content": blocks,
+            }));
+        }
+    };
+
+    for m in messages {
+        match m {
+            LlmMessage::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                pending_tool_results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": content,
+                }));
+            }
+            LlmMessage::System { content } => system_chunks.push(content.clone()),
+            LlmMessage::User { content } => {
+                flush_tool_results(&mut pending_tool_results, &mut api_msgs);
+                api_msgs.push(json!({
+                    "role": "user",
+                    "content": content,
+                }));
+            }
+            LlmMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                flush_tool_results(&mut pending_tool_results, &mut api_msgs);
+                let mut blocks = Vec::new();
+                if !content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": content }));
+                }
+                for tc in tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                api_msgs.push(json!({ "role": "assistant", "content": blocks }));
+            }
+        }
+    }
+    flush_tool_results(&mut pending_tool_results, &mut api_msgs);
+
+    let mut body = json!({
+        "model": model,
+        "max_tokens": 4096,
+        "messages": api_msgs,
+        "stream": true,
+    });
+    if !system_chunks.is_empty() {
+        body["system"] = json!(system_chunks.join("\n\n"));
+    }
+    if !tools.is_empty() {
+        let api_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(api_tools);
+    }
+    body
 }
 
 #[cfg(test)]
@@ -1135,5 +1280,108 @@ mod tests {
             normalize_gemini_base_url("http://127.0.0.1:8080/v1beta/"),
             "http://127.0.0.1:8080/v1beta"
         );
+    }
+
+    #[test]
+    fn gemini_schema_sanitizer_strips_forbidden_keys_and_handles_empty_objects() {
+        let tools = vec![
+            ToolDefinition {
+                name: "zero_arg".into(),
+                description: "No params".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDefinition {
+                name: "with_map_and_defaults".into(),
+                description: "Has map and defaults".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tag": { "type": "string", "default": "mc" },
+                        "addressing": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" }
+                        }
+                    },
+                    "required": ["tag"]
+                }),
+            },
+        ];
+
+        let body = build_gemini_chat_body(
+            &[LlmMessage::User {
+                content: "hi".into(),
+            }],
+            &tools,
+        );
+        let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(decls.len(), 2);
+        // 0-arg tool must NOT have `parameters`
+        assert!(decls[0].get("parameters").is_none());
+
+        // Second tool must have no `additionalProperties` and no `default`, and `addressing` converted to string
+        let p1 = &decls[1]["parameters"];
+        assert!(p1.get("additionalProperties").is_none());
+        assert!(p1["properties"]["tag"].get("default").is_none());
+        assert_eq!(p1["properties"]["addressing"]["type"], "string");
+        assert!(p1["properties"]["addressing"]
+            .get("additionalProperties")
+            .is_none());
+    }
+
+    #[test]
+    fn gemini_and_anthropic_group_multi_tool_results_and_preserve_thought_signature() {
+        let msgs = vec![
+            LlmMessage::User {
+                content: "inspect".into(),
+            },
+            LlmMessage::Assistant {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "project_overview".into(),
+                        arguments: json!({}),
+                        thought_signature: Some("sig-abc-123".into()),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "list_scenes".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    },
+                ],
+            },
+            LlmMessage::ToolResult {
+                tool_call_id: "c1".into(),
+                name: "project_overview".into(),
+                content: "{\"files\":1}".into(),
+            },
+            LlmMessage::ToolResult {
+                tool_call_id: "c2".into(),
+                name: "list_scenes".into(),
+                content: "{\"scenes\":[]}".into(),
+            },
+        ];
+
+        let gem = build_gemini_chat_body(&msgs, &[]);
+        let contents = gem["contents"].as_array().unwrap();
+        // user -> model -> SINGLE grouped user turn with 2 functionResponse parts
+        assert_eq!(contents.len(), 3);
+        assert_eq!(
+            contents[1]["parts"][0]["thoughtSignature"].as_str(),
+            Some("sig-abc-123")
+        );
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
+
+        let anth = build_anthropic_chat_body("claude-sonnet-4-5", &msgs, &[]);
+        let amsgs = anth["messages"].as_array().unwrap();
+        assert_eq!(amsgs.len(), 3);
+        assert_eq!(amsgs[2]["role"], "user");
+        assert_eq!(amsgs[2]["content"].as_array().unwrap().len(), 2);
     }
 }
