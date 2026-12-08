@@ -14,7 +14,7 @@ use retr_project::{
     ProjectOverview, QaAction, QaResolutionRow, QaSuppressionRuleInput, QaSuppressionRuleRow,
     StageEditsReport,
 };
-use rpy_ai::{ApiEndpoint, EndpointClient};
+use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::mpsc;
@@ -227,6 +227,41 @@ pub async fn retr_endpoint_list_models(
     id: String,
 ) -> Result<Vec<String>, AppError> {
     let (ep, key) = resolve_endpoint_and_key(&state, Some(&id))?;
+    let client = EndpointClient::new(ep, key);
+    Ok(client.list_models().await?)
+}
+
+/// Загружает список моделей прямо из формы добавления/редактирования эндпоинта (до сохранения).
+/// Если `api_key` не передан, но указан `endpoint_id`, берёт сохранённый ключ из OS Keyring.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_endpoint_probe_models(
+    state: State<'_, AppState>,
+    protocol: ApiProtocol,
+    base_url: String,
+    api_key: Option<String>,
+    endpoint_id: Option<String>,
+) -> Result<Vec<String>, AppError> {
+    let key = match api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => Some(k.to_string()),
+        None => match endpoint_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => state.keys.get(&endpoint_key_name(id))?,
+            None => None,
+        },
+    };
+    let ep = ApiEndpoint {
+        id: endpoint_id.unwrap_or_else(|| "probe".to_string()),
+        name: "probe".to_string(),
+        protocol,
+        base_url: base_url.trim().to_string(),
+        default_model: String::new(),
+        reasoning: rpy_ai::Reasoning::Auto,
+        max_concurrency: 1,
+        request_delay_ms: 0,
+    };
     let client = EndpointClient::new(ep, key);
     Ok(client.list_models().await?)
 }

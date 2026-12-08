@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EntryAttachment, EntryRow, MergeScope } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
+import { buildModelOptions } from "../../utils/endpointModels";
 import { IconCheck, IconClose, IconPlus } from "../common/Icons";
 
 interface WorkbenchRightPanelProps {
@@ -40,11 +41,16 @@ export function WorkbenchRightPanel({
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
+  const endpointModels = useRetrStore((s) => s.endpointModels);
+  const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
+  const selectedModel = useRetrStore((s) => s.selectedModel);
   const tmMatch = useRetrStore((s) => s.tmMatch);
 
   const setInspectorOpen = useRetrStore((s) => s.setInspectorOpen);
   const setRightPanelTab = useRetrStore((s) => s.setRightPanelTab);
   const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
+  const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
+  const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const selectSession = useRetrStore((s) => s.selectSession);
   const createSession = useRetrStore((s) => s.createSession);
   const sendAgentPrompt = useRetrStore((s) => s.sendAgentPrompt);
@@ -316,9 +322,38 @@ export function WorkbenchRightPanel({
 
               <div className="composer-bar">
                 {activeEp ? (
-                  <span className="drv-chip" style={{ fontSize: 10 }}>
-                    {activeEp.name}
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
+                    <select
+                      className="m3-select"
+                      style={{ padding: "2px 5px", fontSize: 10.5, minWidth: 0, flex: 1 }}
+                      value={selectedModel || activeEp.default_model}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      title={`Эндпоинт: ${activeEp.name}`}
+                      aria-label="Модель чата Workbench"
+                      data-testid="workbench-model-select"
+                    >
+                      {buildModelOptions(
+                        activeEp.protocol,
+                        endpointModels[activeEp.id],
+                        selectedModel,
+                        activeEp.default_model,
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="drv-chip"
+                      style={{ fontSize: 10, padding: "2px 6px" }}
+                      disabled={Boolean(endpointModelsLoading[activeEp.id])}
+                      onClick={() => void fetchEndpointModels(activeEp.id)}
+                      title="Обновить список моделей с API"
+                    >
+                      {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"

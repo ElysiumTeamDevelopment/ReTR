@@ -81,6 +81,9 @@ const apiMocks = vi.hoisted(() => ({
   retrQueryEntries: vi.fn(),
   retrGetBible: vi.fn(),
   retrEndpointsList: vi.fn(),
+  retrEndpointUpsert: vi.fn(),
+  retrEndpointListModels: vi.fn(),
+  retrEndpointProbeModels: vi.fn(),
   retrListSessions: vi.fn(),
   retrCreateSession: vi.fn(),
   retrListMessages: vi.fn(),
@@ -146,6 +149,12 @@ beforeEach(() => {
     endpoints: [],
     active_endpoint_id: null,
   });
+  apiMocks.retrEndpointUpsert.mockResolvedValue({
+    endpoints: [],
+    active_endpoint_id: null,
+  });
+  apiMocks.retrEndpointListModels.mockResolvedValue([]);
+  apiMocks.retrEndpointProbeModels.mockResolvedValue([]);
   apiMocks.retrListSessions.mockResolvedValue([
     {
       id: 1,
@@ -210,6 +219,10 @@ beforeEach(() => {
     activityFeed: [],
     endpoints: [],
     activeEndpointId: null,
+    endpointModels: {},
+    endpointModelsLoading: {},
+    endpointModelsError: {},
+    selectedModel: "",
     sessions: [],
     activeSessionId: null,
     messages: [],
@@ -264,5 +277,51 @@ describe("App (Stage 2 Compact M3)", () => {
 
     fireEvent.click(screen.getByTestId("new-session-btn"));
     await waitFor(() => expect(apiMocks.retrCreateSession).toHaveBeenCalledTimes(1));
+  });
+
+  it("loads and displays Google Gemini models in SettingsDrawer and chat model picker", async () => {
+    const geminiEp = {
+      id: "google-gemini",
+      name: "Google Gemini",
+      protocol: "gemini_native" as const,
+      base_url: "https://generativelanguage.googleapis.com/v1beta",
+      default_model: "gemini-2.5-flash",
+      reasoning: "auto",
+      max_concurrency: 2,
+      request_delay_ms: 150,
+      key_present: true,
+      masked_tail: "...1234",
+    };
+    apiMocks.retrEndpointsList.mockResolvedValue({
+      endpoints: [geminiEp],
+      active_endpoint_id: "google-gemini",
+    });
+    apiMocks.retrEndpointListModels.mockResolvedValue([
+      "gemini-2.5-pro",
+      "gemini-2.5-flash",
+      "gemini-2.0-flash",
+    ]);
+    apiMocks.retrEndpointUpsert.mockImplementation(async (ep) => ({
+      endpoints: [{ ...geminiEp, ...ep }],
+      active_endpoint_id: ep.id,
+    }));
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("agent-model-select")).toBeInTheDocument());
+
+    // Model dropdown in Agent composer has loaded live models
+    const composerSelect = screen.getByTestId("agent-model-select") as HTMLSelectElement;
+    await waitFor(() => expect(composerSelect.options.length).toBeGreaterThanOrEqual(3));
+
+    // Open Settings -> click "Модели" -> searchable models panel opens & selects a model
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("endpoint-models-btn-google-gemini")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("endpoint-models-btn-google-gemini"));
+    await waitFor(() =>
+      expect(screen.getByTestId("endpoint-models-panel-google-gemini")).toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: /gemini-2\.5-pro/i })).toBeInTheDocument();
   });
 });

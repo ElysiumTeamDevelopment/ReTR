@@ -275,6 +275,7 @@ pub fn run() {
             commands::agent::retr_endpoint_key_set,
             commands::agent::retr_endpoint_key_delete,
             commands::agent::retr_endpoint_list_models,
+            commands::agent::retr_endpoint_probe_models,
             commands::agent::retr_resolve_qa_issue,
             commands::agent::retr_clear_qa_resolution,
             commands::agent::retr_list_qa_rules,

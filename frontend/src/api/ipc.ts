@@ -5,6 +5,7 @@ import type {
   AboutOk,
   ApiEndpoint,
   ApiKeyStatusOk,
+  ApiProtocol,
   BatchConfig,
   BatchJobSummary,
   BibleMutationResult,
@@ -324,6 +325,18 @@ export const api = {
   retrEndpointKeyDelete: (id: string) =>
     call<EndpointsListOk>("retr_endpoint_key_delete", { id }),
   retrEndpointListModels: (id: string) => call<string[]>("retr_endpoint_list_models", { id }),
+  retrEndpointProbeModels: (params: {
+    protocol: ApiProtocol;
+    baseUrl: string;
+    apiKey?: string | null;
+    endpointId?: string | null;
+  }) =>
+    call<string[]>("retr_endpoint_probe_models", {
+      protocol: params.protocol,
+      base_url: params.baseUrl,
+      api_key: params.apiKey ?? null,
+      endpoint_id: params.endpointId ?? null,
+    }),
 
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
     call<QaResolveResult>("retr_resolve_qa_issue", {

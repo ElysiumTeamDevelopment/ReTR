@@ -4,6 +4,7 @@ import type {
   AgentEvent,
   ApiEndpoint,
   ApiEndpointInfo,
+  ApiProtocol,
   BatchConfig,
   BatchJobSummary,
   BibleSnapshot,
@@ -32,6 +33,7 @@ import type {
   TmMatch,
 } from "../api/types";
 import { useUiStore } from "./ui";
+import { canAutoFetchModels } from "../utils/endpointModels";
 
 export type UiMode = "agent" | "workbench";
 export type WorkbenchTab = "files" | "bible" | "qa" | "checkpoints";
@@ -154,6 +156,8 @@ interface RetrState {
   endpoints: ApiEndpointInfo[];
   activeEndpointId: string | null;
   endpointModels: Record<string, string[]>;
+  endpointModelsLoading: Record<string, boolean>;
+  endpointModelsError: Record<string, string | null>;
   selectedModel: string;
   sessions: ChatSessionRow[];
   activeSessionId: number | null;
@@ -237,7 +241,14 @@ interface RetrState {
   setActiveEndpoint: (id: string | null) => Promise<void>;
   setEndpointKey: (id: string, key: string) => Promise<boolean>;
   deleteEndpointKey: (id: string) => Promise<void>;
-  fetchEndpointModels: (id: string) => Promise<string[]>;
+  fetchEndpointModels: (id: string, opts?: { silent?: boolean }) => Promise<string[]>;
+  probeEndpointModels: (params: {
+    protocol: ApiProtocol;
+    baseUrl: string;
+    apiKey?: string | null;
+    endpointId?: string | null;
+  }) => Promise<{ models: string[]; error: string | null }>;
+  setEndpointDefaultModel: (id: string, model: string) => Promise<boolean>;
   setSelectedModel: (model: string) => void;
 
   loadSessions: () => Promise<void>;
@@ -306,6 +317,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   endpoints: [],
   activeEndpointId: null,
   endpointModels: {},
+  endpointModelsLoading: {},
+  endpointModelsError: {},
   selectedModel: "",
   sessions: [],
   activeSessionId: null,
@@ -1080,12 +1093,21 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   loadEndpoints: async () => {
     try {
       const res = await api.retrEndpointsList();
-      const activeEp = res.endpoints.find((e) => e.id === res.active_endpoint_id) ?? res.endpoints[0];
+      const activeEp =
+        res.endpoints.find((e) => e.id === res.active_endpoint_id) ?? res.endpoints[0];
       set((s) => ({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
         selectedModel: s.selectedModel || activeEp?.default_model || "",
       }));
+      if (
+        activeEp &&
+        canAutoFetchModels(activeEp) &&
+        !(get().endpointModels[activeEp.id]?.length) &&
+        !get().endpointModelsLoading[activeEp.id]
+      ) {
+        void get().fetchEndpointModels(activeEp.id, { silent: true });
+      }
     } catch {
       // ignore on early boot / mocks
     }
@@ -1100,6 +1122,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         selectedModel: endpoint.default_model,
       });
       useUiStore.getState().pushToast("info", `API Endpoint «${endpoint.name}» сохранён`);
+      const saved = res.endpoints.find((e) => e.id === endpoint.id);
+      if (saved && canAutoFetchModels(saved)) {
+        void get().fetchEndpointModels(saved.id, { silent: true });
+      }
       return true;
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
@@ -1126,6 +1152,14 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         activeEndpointId: res.active_endpoint_id,
         selectedModel: ep?.default_model ?? "",
       });
+      if (
+        ep &&
+        canAutoFetchModels(ep) &&
+        !(get().endpointModels[ep.id]?.length) &&
+        !get().endpointModelsLoading[ep.id]
+      ) {
+        void get().fetchEndpointModels(ep.id, { silent: true });
+      }
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
     }
@@ -1136,6 +1170,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const res = await api.retrEndpointKeySet(id, key);
       set({ endpoints: res.endpoints, activeEndpointId: res.active_endpoint_id });
       useUiStore.getState().pushToast("info", "API-ключ сохранён в связке ключей ОС");
+      void get().fetchEndpointModels(id, { silent: true });
       return true;
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
@@ -1153,17 +1188,77 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }
   },
 
-  fetchEndpointModels: async (id) => {
+  fetchEndpointModels: async (id, opts) => {
+    const silent = opts?.silent === true;
+    set((s) => ({
+      endpointModelsLoading: { ...s.endpointModelsLoading, [id]: true },
+      endpointModelsError: { ...s.endpointModelsError, [id]: null },
+    }));
     try {
       const models = await api.retrEndpointListModels(id);
       set((s) => ({
         endpointModels: { ...s.endpointModels, [id]: models },
+        endpointModelsLoading: { ...s.endpointModelsLoading, [id]: false },
+        endpointModelsError: { ...s.endpointModelsError, [id]: null },
       }));
-      useUiStore.getState().pushToast("info", `Загружено моделей: ${models.length}`);
+      if (!silent) {
+        useUiStore.getState().pushToast("info", `Загружено моделей: ${models.length}`);
+      }
       return models;
     } catch (e) {
-      useUiStore.getState().pushToast("error", errMsg(e));
+      const msg = errMsg(e);
+      set((s) => ({
+        endpointModelsLoading: { ...s.endpointModelsLoading, [id]: false },
+        endpointModelsError: { ...s.endpointModelsError, [id]: msg },
+      }));
+      if (!silent) {
+        useUiStore.getState().pushToast("error", msg);
+      }
       return [];
+    }
+  },
+
+  probeEndpointModels: async (params) => {
+    try {
+      const models = await api.retrEndpointProbeModels(params);
+      if (params.endpointId) {
+        set((s) => ({
+          endpointModels: { ...s.endpointModels, [params.endpointId!]: models },
+          endpointModelsError: { ...s.endpointModelsError, [params.endpointId!]: null },
+        }));
+      }
+      return { models, error: null };
+    } catch (e) {
+      return { models: [], error: errMsg(e) };
+    }
+  },
+
+  setEndpointDefaultModel: async (id, model) => {
+    const trimmed = model.trim();
+    if (!trimmed) return false;
+    const ep = get().endpoints.find((e) => e.id === id);
+    if (!ep) return false;
+    const payload: ApiEndpoint = {
+      id: ep.id,
+      name: ep.name,
+      protocol: ep.protocol,
+      base_url: ep.base_url,
+      default_model: trimmed,
+      reasoning: ep.reasoning,
+      max_concurrency: ep.max_concurrency,
+      request_delay_ms: ep.request_delay_ms,
+    };
+    try {
+      const res = await api.retrEndpointUpsert(payload, null);
+      set((s) => ({
+        endpoints: res.endpoints,
+        activeEndpointId: res.active_endpoint_id,
+        selectedModel: s.activeEndpointId === id ? trimmed : s.selectedModel,
+      }));
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
     }
   },
 

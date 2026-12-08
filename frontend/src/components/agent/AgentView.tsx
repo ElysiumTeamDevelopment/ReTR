@@ -2,6 +2,7 @@ import { useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
+import { buildModelOptions } from "../../utils/endpointModels";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import { IconBook, IconCheck, IconFolder, IconHistory, IconSync } from "../common/Icons";
 
@@ -33,6 +34,8 @@ export function AgentView() {
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
   const endpoints = useRetrStore((s) => s.endpoints);
   const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
+  const endpointModels = useRetrStore((s) => s.endpointModels);
+  const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
   const selectedModel = useRetrStore((s) => s.selectedModel);
   const batchJobs = useRetrStore((s) => s.batchJobs);
 
@@ -44,6 +47,8 @@ export function AgentView() {
   const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
   const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
   const setActiveEndpoint = useRetrStore((s) => s.setActiveEndpoint);
+  const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
+  const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const selectSession = useRetrStore((s) => s.selectSession);
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const rejectScope = useRetrStore((s) => s.rejectScope);
@@ -488,19 +493,50 @@ export function AgentView() {
           />
           <div className="composer-bar">
             <div className="driver-pills">
-              {endpoints.length > 0 ? (
-                <select
-                  className="m3-select"
-                  style={{ padding: "2px 6px", fontSize: 11 }}
-                  value={activeEndpointId ?? endpoints[0].id}
-                  onChange={(e) => void setActiveEndpoint(e.target.value)}
-                >
-                  {endpoints.map((ep) => (
-                    <option key={ep.id} value={ep.id}>
-                      {ep.name} · {ep.default_model}
-                    </option>
-                  ))}
-                </select>
+              {endpoints.length > 0 && activeEp ? (
+                <>
+                  <select
+                    className="m3-select"
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    value={activeEndpointId ?? endpoints[0].id}
+                    onChange={(e) => void setActiveEndpoint(e.target.value)}
+                    aria-label="Активный API Endpoint"
+                  >
+                    {endpoints.map((ep) => (
+                      <option key={ep.id} value={ep.id}>
+                        {ep.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="m3-select"
+                    style={{ padding: "2px 6px", fontSize: 11, maxWidth: 210 }}
+                    value={selectedModel || activeEp.default_model}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    aria-label="Модель"
+                    data-testid="agent-model-select"
+                  >
+                    {buildModelOptions(
+                      activeEp.protocol,
+                      endpointModels[activeEp.id],
+                      selectedModel,
+                      activeEp.default_model,
+                    ).map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="drv-chip"
+                    disabled={Boolean(endpointModelsLoading[activeEp.id])}
+                    onClick={() => void fetchEndpointModels(activeEp.id)}
+                    title="Обновить список моделей с API"
+                  >
+                    {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
@@ -509,9 +545,6 @@ export function AgentView() {
                 >
                   + Настроить API Endpoint
                 </button>
-              )}
-              {activeEp && selectedModel && (
-                <span className="drv-chip">{selectedModel}</span>
               )}
             </div>
 

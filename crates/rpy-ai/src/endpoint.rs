@@ -102,6 +102,22 @@ pub struct EndpointClient {
     api_key: Option<String>,
 }
 
+fn normalize_gemini_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return crate::gemini::DEFAULT_BASE_URL.to_string();
+    }
+    let without_models = trimmed.strip_suffix("/models").unwrap_or(trimmed);
+    if without_models.contains("generativelanguage.googleapis.com")
+        && !without_models.ends_with("/v1beta")
+        && !without_models.ends_with("/v1")
+    {
+        format!("{without_models}/v1beta")
+    } else {
+        without_models.to_string()
+    }
+}
+
 impl EndpointClient {
     pub fn new(endpoint: ApiEndpoint, api_key: Option<String>) -> Self {
         let key = api_key.and_then(|k| {
@@ -170,12 +186,7 @@ impl EndpointClient {
     }
 
     async fn list_gemini_models(&self) -> Result<Vec<String>, AiError> {
-        let base = self.endpoint.base_url.trim_end_matches('/');
-        let base = if base.is_empty() {
-            crate::gemini::DEFAULT_BASE_URL
-        } else {
-            base
-        };
+        let base = normalize_gemini_base_url(&self.endpoint.base_url);
         let key = self
             .api_key
             .as_deref()
@@ -222,7 +233,24 @@ impl EndpointClient {
                     .collect()
             })
             .unwrap_or_default();
-        models.sort();
+        // Новые Gemini-модели (gemini-3*, gemini-2.5-*, gemini-2.0-*) поднимаем вверх списка.
+        models.sort_by(|a, b| {
+            let rank = |s: &str| -> u8 {
+                if s.starts_with("gemini-3") {
+                    0
+                } else if s.starts_with("gemini-2.5") {
+                    1
+                } else if s.starts_with("gemini-2.0") {
+                    2
+                } else if s.starts_with("gemini-") {
+                    3
+                } else {
+                    4
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+        models.dedup();
         Ok(models)
     }
 
@@ -527,12 +555,7 @@ impl EndpointClient {
     where
         F: FnMut(&str) + Send,
     {
-        let base = self.endpoint.base_url.trim_end_matches('/');
-        let base = if base.is_empty() {
-            crate::gemini::DEFAULT_BASE_URL
-        } else {
-            base
-        };
+        let base = normalize_gemini_base_url(&self.endpoint.base_url);
         let key = self
             .api_key
             .as_deref()
@@ -1092,5 +1115,25 @@ mod tests {
         assert_eq!(res.tool_calls[0].arguments["section"], "all");
         assert_eq!(res.usage.input_tokens, 88);
         assert_eq!(res.usage.output_tokens, 21);
+    }
+
+    #[test]
+    fn normalizes_gemini_base_urls_safely() {
+        assert_eq!(
+            normalize_gemini_base_url(""),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/models"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:8080/v1beta/"),
+            "http://127.0.0.1:8080/v1beta"
+        );
     }
 }
