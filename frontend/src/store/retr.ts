@@ -24,6 +24,7 @@ import type {
   QaAction,
   QaSuppressionRuleInput,
   QaSuppressionRuleRow,
+  ReasoningMode,
   RecentProjectSummary,
   RejectTarget,
   RetrProjectState,
@@ -166,6 +167,7 @@ interface RetrState {
   endpointModelsLoading: Record<string, boolean>;
   endpointModelsError: Record<string, string | null>;
   selectedModel: string;
+  selectedReasoning: ReasoningMode;
   compactingSessionId: number | null;
   sessions: ChatSessionRow[];
   activeSessionId: number | null;
@@ -258,7 +260,9 @@ interface RetrState {
     endpointId?: string | null;
   }) => Promise<{ models: string[]; error: string | null }>;
   setEndpointDefaultModel: (id: string, model: string) => Promise<boolean>;
+  setEndpointReasoning: (id: string, reasoning: ReasoningMode) => Promise<boolean>;
   setSelectedModel: (model: string) => void;
+  setSelectedReasoning: (reasoning: ReasoningMode) => Promise<void>;
 
   loadSessions: () => Promise<void>;
   createSession: (title?: string) => Promise<ChatSessionRow | null>;
@@ -350,6 +354,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   endpointModelsLoading: {},
   endpointModelsError: {},
   selectedModel: "",
+  selectedReasoning: "auto",
   compactingSessionId: null,
   sessions: [],
   activeSessionId: null,
@@ -1143,6 +1148,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
         selectedModel: s.selectedModel || activeEp?.default_model || "",
+        selectedReasoning: activeEp?.reasoning ?? s.selectedReasoning,
       }));
       if (
         activeEp &&
@@ -1164,6 +1170,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
         selectedModel: endpoint.default_model,
+        selectedReasoning: endpoint.reasoning,
       });
       useUiStore.getState().pushToast("info", `API Endpoint «${endpoint.name}» сохранён`);
       const saved = res.endpoints.find((e) => e.id === endpoint.id);
@@ -1195,6 +1202,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpoints: res.endpoints,
         activeEndpointId: res.active_endpoint_id,
         selectedModel: ep?.default_model ?? "",
+        selectedReasoning: ep?.reasoning ?? "auto",
       });
       if (
         ep &&
@@ -1331,6 +1339,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       reasoning: ep.reasoning,
       max_concurrency: ep.max_concurrency,
       request_delay_ms: ep.request_delay_ms,
+      context_limit: ep.context_limit ?? null,
     };
     try {
       const res = await api.retrEndpointUpsert(payload, null);
@@ -1346,7 +1355,46 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }
   },
 
+  setEndpointReasoning: async (id, reasoning) => {
+    const ep = get().endpoints.find((e) => e.id === id);
+    if (!ep) return false;
+    set((s) => ({
+      selectedReasoning: s.activeEndpointId === id || !s.activeEndpointId ? reasoning : s.selectedReasoning,
+      endpoints: s.endpoints.map((item) => (item.id === id ? { ...item, reasoning } : item)),
+    }));
+    const payload: ApiEndpoint = {
+      id: ep.id,
+      name: ep.name,
+      protocol: ep.protocol,
+      base_url: ep.base_url,
+      default_model: ep.default_model,
+      reasoning,
+      max_concurrency: ep.max_concurrency,
+      request_delay_ms: ep.request_delay_ms,
+      context_limit: ep.context_limit ?? null,
+    };
+    try {
+      const res = await api.retrEndpointUpsert(payload, null);
+      set({
+        endpoints: res.endpoints,
+        activeEndpointId: res.active_endpoint_id,
+      });
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
   setSelectedModel: (model) => set({ selectedModel: model }),
+
+  setSelectedReasoning: async (reasoning) => {
+    set({ selectedReasoning: reasoning });
+    const activeId = get().activeEndpointId ?? get().endpoints[0]?.id ?? null;
+    if (activeId) {
+      await get().setEndpointReasoning(activeId, reasoning);
+    }
+  },
 
   loadSessions: async () => {
     if (!get().project) {
@@ -1492,6 +1540,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         model: chosenModel || null,
         attachments,
         contextLimit: resolvedLimit,
+        reasoning: get().selectedReasoning,
       });
     } catch (e) {
       const msg = errMsg(e);
@@ -1535,6 +1584,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpointId: activeId,
         model: chosenModel || null,
         contextLimit: resolvedLimit,
+        reasoning: get().selectedReasoning,
       });
     } catch (e) {
       const msg = errMsg(e);
@@ -1624,6 +1674,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         resend: canResend,
         endpointId: get().activeEndpointId,
         model: get().selectedModel || null,
+        reasoning: get().selectedReasoning,
       });
       set((s) => ({
         messages: s.activeSessionId === sessionId ? res.messages : s.messages,
@@ -1698,6 +1749,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       await api.retrAgentBuildBible(created.id, {
         endpointId: get().activeEndpointId,
         model: get().selectedModel || null,
+        reasoning: get().selectedReasoning,
       });
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
@@ -1720,6 +1772,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const res = await api.retrAgentInlineEdit(entryIds, instruction.trim(), {
         endpointId: get().activeEndpointId,
         model: get().selectedModel || null,
+        reasoning: get().selectedReasoning,
       });
       set((s) => ({
         inlineEditBusy: false,
@@ -1772,6 +1825,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpointId: get().activeEndpointId,
         model: get().selectedModel || null,
         parentSessionId: get().activeSessionId,
+        reasoning: get().selectedReasoning,
       });
       set((s) => ({ batchJobs: [job, ...s.batchJobs] }));
       useUiStore
@@ -1801,6 +1855,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         endpointId: get().activeEndpointId,
         model: get().selectedModel || null,
         parentSessionId: get().activeSessionId,
+        reasoning: get().selectedReasoning,
       });
       set((s) => ({
         batchJobs: s.batchJobs.map((j) => (j.id === jobId ? updated : j)),

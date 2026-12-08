@@ -82,6 +82,7 @@ const apiMocks = vi.hoisted(() => ({
   retrGetBible: vi.fn(),
   retrEndpointsList: vi.fn(),
   retrEndpointUpsert: vi.fn(),
+  retrEndpointSetActive: vi.fn(),
   retrEndpointListModels: vi.fn(),
   retrEndpointProbeModels: vi.fn(),
   retrListSessions: vi.fn(),
@@ -155,6 +156,10 @@ beforeEach(() => {
     active_endpoint_id: null,
   });
   apiMocks.retrEndpointUpsert.mockResolvedValue({
+    endpoints: [],
+    active_endpoint_id: null,
+  });
+  apiMocks.retrEndpointSetActive.mockResolvedValue({
     endpoints: [],
     active_endpoint_id: null,
   });
@@ -265,6 +270,7 @@ beforeEach(() => {
     endpointModelsLoading: {},
     endpointModelsError: {},
     selectedModel: "",
+    selectedReasoning: "auto",
     sessions: [],
     activeSessionId: null,
     messages: [],
@@ -328,39 +334,80 @@ describe("App (Stage 2 Compact M3)", () => {
     await waitFor(() => expect(apiMocks.retrCreateSession).toHaveBeenCalledTimes(1));
   });
 
-  it("loads and displays Google Gemini models in SettingsDrawer and chat model picker", async () => {
+  it("loads and displays Google Gemini models in unified 3-column model/reasoning picker and SettingsDrawer", async () => {
     const geminiEp = {
       id: "google-gemini",
       name: "Google Gemini",
       protocol: "gemini_native" as const,
       base_url: "https://generativelanguage.googleapis.com/v1beta",
       default_model: "gemini-2.5-flash",
-      reasoning: "auto",
+      reasoning: "auto" as const,
       max_concurrency: 2,
       request_delay_ms: 150,
       key_present: true,
       masked_tail: "...1234",
     };
+    const orEp = {
+      id: "openrouter",
+      name: "OpenRouter",
+      protocol: "open_ai_compat" as const,
+      base_url: "https://openrouter.ai/api/v1",
+      default_model: "google/gemma-4-31b",
+      reasoning: "medium" as const,
+      max_concurrency: 2,
+      request_delay_ms: 150,
+      key_present: true,
+      masked_tail: "...9999",
+    };
     apiMocks.retrEndpointsList.mockResolvedValue({
-      endpoints: [geminiEp],
+      endpoints: [geminiEp, orEp],
       active_endpoint_id: "google-gemini",
     });
+    apiMocks.retrEndpointSetActive.mockImplementation(async (id: string | null) => ({
+      endpoints: [geminiEp, orEp],
+      active_endpoint_id: id,
+    }));
     apiMocks.retrEndpointListModels.mockResolvedValue([
       "gemini-2.5-pro",
       "gemini-2.5-flash",
       "gemini-2.0-flash",
     ]);
     apiMocks.retrEndpointUpsert.mockImplementation(async (ep) => ({
-      endpoints: [{ ...geminiEp, ...ep }],
+      endpoints: [
+        ep.id === geminiEp.id ? { ...geminiEp, ...ep } : geminiEp,
+        ep.id === orEp.id ? { ...orEp, ...ep } : orEp,
+      ],
       active_endpoint_id: ep.id,
     }));
 
     render(<App />);
-    await waitFor(() => expect(screen.getByTestId("agent-model-select")).toBeInTheDocument());
+    // Empty chat centers the composer inside agent-empty-stage
+    await waitFor(() => expect(screen.getByTestId("agent-empty-stage")).toBeInTheDocument());
+    expect(screen.getByTestId("agent-centered-composer")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-bottom-composer")).toBeNull();
 
-    // Model dropdown in Agent composer has loaded live models
-    const composerSelect = screen.getByTestId("agent-model-select") as HTMLSelectElement;
-    await waitFor(() => expect(composerSelect.options.length).toBeGreaterThanOrEqual(3));
+    // Open unified 3-column model/endpoint/reasoning popover
+    const trigger = screen.getByTestId("agent-model-picker-trigger");
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-popover")).toBeInTheDocument(),
+    );
+
+    // Left: endpoints, Center: live models, Right: reasoning levels
+    expect(screen.getByTestId("mp-endpoint-google-gemini")).toBeInTheDocument();
+    expect(screen.getByTestId("mp-endpoint-openrouter")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("mp-model-gemini-2.5-pro")).toBeInTheDocument());
+
+    // Select model + reasoning level "high"
+    fireEvent.click(screen.getByTestId("mp-model-gemini-2.5-pro"));
+    fireEvent.click(screen.getByTestId("mp-reasoning-high"));
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-reasoning-badge").textContent).toBe("Высок."),
+    );
+    expect(apiMocks.retrEndpointUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "google-gemini", reasoning: "high" }),
+      null,
+    );
 
     // Open Settings -> click "Модели" -> searchable models panel opens & selects a model
     fireEvent.click(screen.getByTestId("settings-toggle-btn"));
@@ -478,6 +525,11 @@ describe("App (Stage 2 Compact M3)", () => {
 
     const { container } = render(<App />);
     await waitFor(() => expect(screen.getByText("read_scene")).toBeInTheDocument());
+
+    // Active chat pins composer to the bottom below agent-active-feed
+    expect(screen.getByTestId("agent-active-feed")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-bottom-composer")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-empty-stage")).toBeNull();
 
     // Markdown strong & safe <details> rendered, <script> stripped
     expect(container.querySelector("strong")).toBeInTheDocument();

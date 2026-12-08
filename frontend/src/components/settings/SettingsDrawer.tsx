@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api/ipc";
-import type { AboutOk, ApiEndpoint, ApiEndpointInfo, ApiProtocol } from "../../api/types";
+import type {
+  AboutOk,
+  ApiEndpoint,
+  ApiEndpointInfo,
+  ApiProtocol,
+  ReasoningMode,
+} from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
 import { normalizeTheme, type Theme } from "../../theme";
@@ -70,6 +76,7 @@ export function SettingsDrawer() {
   const [epProtocol, setEpProtocol] = useState<ApiProtocol>("gemini_native");
   const [epUrl, setEpUrl] = useState("");
   const [epModel, setEpModel] = useState("");
+  const [epReasoning, setEpReasoning] = useState<ReasoningMode>("auto");
   const [epKey, setEpKey] = useState("");
   const [epCtxOverride, setEpCtxOverride] = useState("");
   const [customModelMode, setCustomModelMode] = useState(false);
@@ -108,6 +115,7 @@ export function SettingsDrawer() {
     setEditingId(null);
     setEditingHasKey(false);
     setCustomModelMode(false);
+    setEpReasoning("auto");
     setEpCtxOverride("");
     setProbeModels([]);
     setProbeError(null);
@@ -133,6 +141,7 @@ export function SettingsDrawer() {
     setEpProtocol(ep.protocol);
     setEpUrl(ep.base_url);
     setEpModel(ep.default_model);
+    setEpReasoning(ep.reasoning ?? "auto");
     setEpCtxOverride(ep.context_limit ? String(ep.context_limit) : "");
     setEpKey("");
     const cached = endpointModels[ep.id] ?? [];
@@ -183,7 +192,7 @@ export function SettingsDrawer() {
       protocol: epProtocol,
       base_url: epUrl.trim(),
       default_model: epModel.trim() || fallbackModel,
-      reasoning: "auto",
+      reasoning: epReasoning,
       max_concurrency: 2,
       request_delay_ms: 150,
       context_limit: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,

@@ -404,7 +404,12 @@ export const api = {
     messageId: number,
     newContent: string,
     discardStaged: boolean,
-    opts?: { resend?: boolean; endpointId?: string | null; model?: string | null },
+    opts?: {
+      resend?: boolean;
+      endpointId?: string | null;
+      model?: string | null;
+      reasoning?: ReasoningMode | null;
+    },
   ) =>
     call<MessageRewindResult>("retr_edit_chat_message", {
       session_id: sessionId,
@@ -414,6 +419,7 @@ export const api = {
       resend: opts?.resend ?? true,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
 
   retrAgentSend: (
@@ -424,6 +430,7 @@ export const api = {
       model?: string | null;
       attachments?: EntryAttachment[];
       contextLimit?: number | null;
+      reasoning?: ReasoningMode | null;
     },
   ) =>
     call<void>("retr_agent_send", {
@@ -433,16 +440,23 @@ export const api = {
       model: opts?.model ?? null,
       attachments: opts?.attachments ?? [],
       context_limit: opts?.contextLimit ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
   retrAgentRetry: (
     sessionId: number,
-    opts?: { endpointId?: string | null; model?: string | null; contextLimit?: number | null },
+    opts?: {
+      endpointId?: string | null;
+      model?: string | null;
+      contextLimit?: number | null;
+      reasoning?: ReasoningMode | null;
+    },
   ) =>
     call<void>("retr_agent_retry", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
       context_limit: opts?.contextLimit ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
   retrAgentCompactSession: (
     sessionId: number,
@@ -457,23 +471,25 @@ export const api = {
     call<boolean>("retr_agent_cancel", { session_id: sessionId }),
   retrAgentBuildBible: (
     sessionId: number,
-    opts?: { endpointId?: string | null; model?: string | null },
+    opts?: { endpointId?: string | null; model?: string | null; reasoning?: ReasoningMode | null },
   ) =>
     call<void>("retr_agent_build_bible", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
   retrAgentInlineEdit: (
     entryIds: number[],
     instruction: string,
-    opts?: { endpointId?: string | null; model?: string | null },
+    opts?: { endpointId?: string | null; model?: string | null; reasoning?: ReasoningMode | null },
   ) =>
     call<InlineEditResult>("retr_agent_inline_edit", {
       entry_ids: entryIds,
       instruction,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
 
   retrBatchList: () => call<BatchJobSummary[]>("retr_batch_list"),
@@ -483,6 +499,7 @@ export const api = {
       endpointId?: string | null;
       model?: string | null;
       parentSessionId?: number | null;
+      reasoning?: ReasoningMode | null;
     },
   ) =>
     call<BatchJobSummary>("retr_batch_start", {
@@ -490,6 +507,7 @@ export const api = {
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
       parent_session_id: opts?.parentSessionId ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
   retrBatchPause: (jobId: number) => call<BatchJobSummary>("retr_batch_pause", { job_id: jobId }),
   retrBatchResume: (
@@ -498,6 +516,7 @@ export const api = {
       endpointId?: string | null;
       model?: string | null;
       parentSessionId?: number | null;
+      reasoning?: ReasoningMode | null;
     },
   ) =>
     call<BatchJobSummary>("retr_batch_resume", {
@@ -505,6 +524,7 @@ export const api = {
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
       parent_session_id: opts?.parentSessionId ?? null,
+      reasoning: opts?.reasoning ?? null,
     }),
   retrBatchCancel: (jobId: number) => call<BatchJobSummary>("retr_batch_cancel", { job_id: jobId }),
 };

@@ -15,7 +15,7 @@ use retr_project::{
     MessageRewindResult, ProjectDb, ProjectOverview, QaAction, QaResolutionRow,
     QaSuppressionRuleInput, QaSuppressionRuleRow, StageEditsReport,
 };
-use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient, ModelInfo};
+use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient, ModelInfo, Reasoning};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::mpsc;
@@ -540,6 +540,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
     resend: Option<bool>,
     endpoint_id: Option<String>,
     model: Option<String>,
+    reasoning: Option<Reasoning>,
 ) -> Result<MessageRewindResult, AppError> {
     if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
         tok.cancel();
@@ -558,7 +559,10 @@ pub async fn retr_edit_chat_message<R: Runtime>(
     };
 
     if resend.unwrap_or(true) {
-        let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+        let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+        if let Some(r) = reasoning {
+            ep.reasoning = r;
+        }
         spawn_chat_turn(
             &app,
             &state,
@@ -705,11 +709,15 @@ pub async fn retr_agent_send<R: Runtime>(
     model: Option<String>,
     attachments: Option<Vec<EntryAttachment>>,
     context_limit: Option<i64>,
+    reasoning: Option<Reasoning>,
 ) -> Result<(), AppError> {
     if prompt.trim().is_empty() {
         return Err(AppError::Validation("empty prompt".into()));
     }
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     spawn_chat_turn(
         &app,
         &state,
@@ -728,6 +736,7 @@ pub async fn retr_agent_send<R: Runtime>(
 
 /// Повторяет отправку последнего сообщения пользователя в сессии (напр. после ошибки API)
 /// без дублирования сообщения в истории чата.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_agent_retry<R: Runtime>(
     app: AppHandle<R>,
@@ -736,6 +745,7 @@ pub async fn retr_agent_retry<R: Runtime>(
     endpoint_id: Option<String>,
     model: Option<String>,
     context_limit: Option<i64>,
+    reasoning: Option<Reasoning>,
 ) -> Result<(), AppError> {
     let last_user = {
         let guard = lock(&state.retr);
@@ -750,7 +760,10 @@ pub async fn retr_agent_retry<R: Runtime>(
                 AppError::NotFound("в этой сессии нет сообщения для повторной отправки".into())
             })?
     };
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     spawn_chat_turn(
         &app,
         &state,
@@ -814,9 +827,13 @@ pub async fn retr_agent_build_bible<R: Runtime>(
     session_id: i64,
     endpoint_id: Option<String>,
     model: Option<String>,
+    reasoning: Option<Reasoning>,
 ) -> Result<(), AppError> {
     let (_, target_lang) = active_db_path_and_lang(&state)?;
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     let prompt = build_bible_prompt(&target_lang);
     spawn_chat_turn(
         &app,
@@ -841,9 +858,13 @@ pub async fn retr_agent_inline_edit(
     instruction: String,
     endpoint_id: Option<String>,
     model: Option<String>,
+    reasoning: Option<Reasoning>,
 ) -> Result<InlineEditResult, AppError> {
     let (db_path, _) = active_db_path_and_lang(&state)?;
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     let report = BuiltinApiDriver::run_inline_edit(
         &db_path,
         ep,
@@ -935,9 +956,13 @@ pub async fn retr_batch_start<R: Runtime>(
     endpoint_id: Option<String>,
     model: Option<String>,
     parent_session_id: Option<i64>,
+    reasoning: Option<Reasoning>,
 ) -> Result<BatchJobSummary, AppError> {
     let (db_path, _) = active_db_path_and_lang(&state)?;
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     let job = {
         let mut guard = lock(&state.retr);
         let proj = guard
@@ -990,9 +1015,13 @@ pub async fn retr_batch_resume<R: Runtime>(
     endpoint_id: Option<String>,
     model: Option<String>,
     parent_session_id: Option<i64>,
+    reasoning: Option<Reasoning>,
 ) -> Result<BatchJobSummary, AppError> {
     let (db_path, _) = active_db_path_and_lang(&state)?;
-    let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
+    if let Some(r) = reasoning {
+        ep.reasoning = r;
+    }
     let job = {
         let guard = lock(&state.retr);
         let proj = guard

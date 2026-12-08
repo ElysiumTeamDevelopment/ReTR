@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EntryAttachment, EntryRow, MergeScope } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
-import { buildModelOptions } from "../../utils/endpointModels";
 import {
   AgentTimeline,
   groupStreamBlocks,
   parseMessageSegments,
 } from "../agent/AgentTimelineBlocks";
 import { MarkdownMessage } from "../agent/MarkdownMessage";
+import { ModelPickerPopover } from "../agent/ModelPickerPopover";
 import { type PendingRewindAction, RewindStagedDialog } from "../agent/RewindStagedDialog";
 import {
   filterSlashCommands,
@@ -42,18 +42,10 @@ export function WorkbenchRightPanel({
   const messages = useRetrStore((s) => s.messages);
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
   const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
-  const endpoints = useRetrStore((s) => s.endpoints);
-  const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
-  const endpointModels = useRetrStore((s) => s.endpointModels);
-  const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
-  const selectedModel = useRetrStore((s) => s.selectedModel);
   const tmMatch = useRetrStore((s) => s.tmMatch);
 
   const setInspectorOpen = useRetrStore((s) => s.setInspectorOpen);
   const setRightPanelTab = useRetrStore((s) => s.setRightPanelTab);
-  const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
-  const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
-  const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const selectSession = useRetrStore((s) => s.selectSession);
   const createSession = useRetrStore((s) => s.createSession);
   const renameSession = useRetrStore((s) => s.renameSession);
@@ -229,7 +221,6 @@ export function WorkbenchRightPanel({
   };
 
   const pendingStaged = project?.overview.pending_staged_count ?? 0;
-  const activeEp = endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null;
 
   return (
     <aside
@@ -563,49 +554,13 @@ export function WorkbenchRightPanel({
               />
 
               <div className="composer-bar">
-                {activeEp ? (
-                  <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
-                    <select
-                      className="m3-select"
-                      style={{ padding: "2px 5px", fontSize: 10.5, minWidth: 0, flex: 1 }}
-                      value={selectedModel || activeEp.default_model}
-                      onChange={(e) => setSelectedModel(e.target.value)}
-                      title={`Эндпоинт: ${activeEp.name}`}
-                      aria-label="Модель чата Workbench"
-                      data-testid="workbench-model-select"
-                    >
-                      {buildModelOptions(
-                        activeEp.protocol,
-                        endpointModels[activeEp.id],
-                        selectedModel,
-                        activeEp.default_model,
-                      ).map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="drv-chip"
-                      style={{ fontSize: 10, padding: "2px 6px" }}
-                      disabled={Boolean(endpointModelsLoading[activeEp.id])}
-                      onClick={() => void fetchEndpointModels(activeEp.id)}
-                      title="Обновить список моделей с API"
-                    >
-                      {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="drv-chip"
-                    style={{ fontSize: 10 }}
-                    onClick={() => setSettingsOpen(true)}
-                  >
-                    + API Endpoint
-                  </button>
-                )}
+                <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center" }}>
+                  <ModelPickerPopover
+                    compact
+                    preferredPlacement="top"
+                    testIdPrefix="workbench-model-picker"
+                  />
+                </div>
 
                 {liveStream ? (
                   <button

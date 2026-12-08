@@ -615,7 +615,8 @@ impl EndpointClient {
             .ok_or_else(|| AiError::Auth("Gemini API key is not configured".into()))?;
         let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
 
-        let body = build_gemini_chat_body(messages, tools);
+        let body =
+            build_gemini_chat_body_with_reasoning(model, messages, tools, self.endpoint.reasoning);
 
         let mut resp = self
             .client
@@ -734,7 +735,12 @@ impl EndpointClient {
             .ok_or_else(|| AiError::Auth("Anthropic API key is not configured".into()))?;
         let url = format!("{base}/v1/messages");
 
-        let body = build_anthropic_chat_body(model, messages, tools);
+        let body = build_anthropic_chat_body_with_reasoning(
+            model,
+            messages,
+            tools,
+            self.endpoint.reasoning,
+        );
 
         let mut resp = self
             .client
@@ -1004,6 +1010,17 @@ pub fn sanitize_gemini_schema(schema: &Value, is_root: bool) -> Option<Value> {
 
 /// Строит JSON-тело запроса `streamGenerateContent` для Google Gemini Native API.
 pub fn build_gemini_chat_body(messages: &[LlmMessage], tools: &[ToolDefinition]) -> Value {
+    build_gemini_chat_body_with_reasoning("", messages, tools, Reasoning::Auto)
+}
+
+/// Строит JSON-тело запроса `streamGenerateContent` для Google Gemini Native API
+/// с учётом уровня размышлений (`thinkingConfig`).
+pub fn build_gemini_chat_body_with_reasoning(
+    model: &str,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    reasoning: Reasoning,
+) -> Value {
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     let mut pending_tool_responses: Vec<Value> = Vec::new();
@@ -1087,6 +1104,35 @@ pub fn build_gemini_chat_body(messages: &[LlmMessage], tools: &[ToolDefinition])
             .collect();
         body["tools"] = json!([{ "functionDeclarations": decls }]);
     }
+    if reasoning != Reasoning::Auto {
+        let lower_model = model.trim().to_ascii_lowercase();
+        let thinking_cfg = if lower_model.starts_with("gemini-3") {
+            let level = match reasoning {
+                Reasoning::Off => {
+                    if lower_model.contains("pro") {
+                        "LOW"
+                    } else {
+                        "MINIMAL"
+                    }
+                }
+                Reasoning::Low => "LOW",
+                Reasoning::Medium => "MEDIUM",
+                Reasoning::High => "HIGH",
+                Reasoning::Auto => "MEDIUM",
+            };
+            json!({ "thinkingLevel": level })
+        } else {
+            let budget = match reasoning {
+                Reasoning::Off => 0,
+                Reasoning::Low => 2048,
+                Reasoning::Medium => 8192,
+                Reasoning::High => -1,
+                Reasoning::Auto => -1,
+            };
+            json!({ "thinkingBudget": budget })
+        };
+        body["generationConfig"] = json!({ "thinkingConfig": thinking_cfg });
+    }
     body
 }
 
@@ -1096,6 +1142,17 @@ pub fn build_anthropic_chat_body(
     model: &str,
     messages: &[LlmMessage],
     tools: &[ToolDefinition],
+) -> Value {
+    build_anthropic_chat_body_with_reasoning(model, messages, tools, Reasoning::Auto)
+}
+
+/// Строит JSON-тело запроса `/v1/messages` для Anthropic Messages API
+/// с учётом уровня размышлений (`thinking.budget_tokens`).
+pub fn build_anthropic_chat_body_with_reasoning(
+    model: &str,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    reasoning: Reasoning,
 ) -> Value {
     let mut system_chunks: Vec<String> = Vec::new();
     let mut api_msgs: Vec<Value> = Vec::new();
@@ -1155,12 +1212,26 @@ pub fn build_anthropic_chat_body(
     }
     flush_tool_results(&mut pending_tool_results, &mut api_msgs);
 
+    let thinking_budget: Option<i64> = match reasoning {
+        Reasoning::Auto | Reasoning::Off => None,
+        Reasoning::Low => Some(2048),
+        Reasoning::Medium => Some(8192),
+        Reasoning::High => Some(16384),
+    };
+    let max_tokens = thinking_budget.map(|b| b + 4096).unwrap_or(4096);
+
     let mut body = json!({
         "model": model,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         "messages": api_msgs,
         "stream": true,
     });
+    if let Some(budget) = thinking_budget {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
     if !system_chunks.is_empty() {
         // Статический system-блок с cache_control для сохранения KV-кэша Anthropic между шагами.
         body["system"] = json!([{
@@ -1454,5 +1525,69 @@ mod tests {
         assert_eq!(amsgs.len(), 3);
         assert_eq!(amsgs[2]["role"], "user");
         assert_eq!(amsgs[2]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reasoning_maps_to_gemini_and_anthropic_bodies() {
+        let msgs = vec![LlmMessage::User {
+            content: "translate".into(),
+        }];
+
+        // Gemini 2.5 uses thinkingBudget
+        let gem25_auto =
+            build_gemini_chat_body_with_reasoning("gemini-2.5-flash", &msgs, &[], Reasoning::Auto);
+        assert!(gem25_auto.get("generationConfig").is_none());
+
+        let gem25_med = build_gemini_chat_body_with_reasoning(
+            "gemini-2.5-flash",
+            &msgs,
+            &[],
+            Reasoning::Medium,
+        );
+        assert_eq!(
+            gem25_med["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            8192
+        );
+
+        let gem25_off =
+            build_gemini_chat_body_with_reasoning("gemini-2.5-flash", &msgs, &[], Reasoning::Off);
+        assert_eq!(
+            gem25_off["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        // Gemini 3 uses thinkingLevel
+        let gem3_high =
+            build_gemini_chat_body_with_reasoning("gemini-3-pro", &msgs, &[], Reasoning::High);
+        assert_eq!(
+            gem3_high["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+        let gem3_pro_off =
+            build_gemini_chat_body_with_reasoning("gemini-3-pro", &msgs, &[], Reasoning::Off);
+        assert_eq!(
+            gem3_pro_off["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+
+        // Anthropic uses thinking.budget_tokens and scales max_tokens accordingly
+        let anth_auto = build_anthropic_chat_body_with_reasoning(
+            "claude-sonnet-4-5",
+            &msgs,
+            &[],
+            Reasoning::Auto,
+        );
+        assert!(anth_auto.get("thinking").is_none());
+        assert_eq!(anth_auto["max_tokens"], 4096);
+
+        let anth_high = build_anthropic_chat_body_with_reasoning(
+            "claude-sonnet-4-5",
+            &msgs,
+            &[],
+            Reasoning::High,
+        );
+        assert_eq!(anth_high["thinking"]["type"], "enabled");
+        assert_eq!(anth_high["thinking"]["budget_tokens"], 16384);
+        assert_eq!(anth_high["max_tokens"], 20480);
     }
 }

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
-import { buildModelOptions } from "../../utils/endpointModels";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import { IconBook, IconCheck, IconFolder, IconSync } from "../common/Icons";
 import {
@@ -11,6 +10,7 @@ import {
   parseMessageSegments,
 } from "./AgentTimelineBlocks";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ModelPickerPopover } from "./ModelPickerPopover";
 import { type PendingRewindAction, RewindStagedDialog } from "./RewindStagedDialog";
 import {
   filterSlashCommands,
@@ -28,11 +28,6 @@ export function AgentView() {
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
   const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
   const compactingSessionId = useRetrStore((s) => s.compactingSessionId);
-  const endpoints = useRetrStore((s) => s.endpoints);
-  const activeEndpointId = useRetrStore((s) => s.activeEndpointId);
-  const endpointModels = useRetrStore((s) => s.endpointModels);
-  const endpointModelsLoading = useRetrStore((s) => s.endpointModelsLoading);
-  const selectedModel = useRetrStore((s) => s.selectedModel);
   const batchJobs = useRetrStore((s) => s.batchJobs);
 
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
@@ -41,10 +36,6 @@ export function AgentView() {
   const setUiMode = useRetrStore((s) => s.setUiMode);
   const setFilterPreset = useRetrStore((s) => s.setFilterPreset);
   const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
-  const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
-  const setActiveEndpoint = useRetrStore((s) => s.setActiveEndpoint);
-  const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
-  const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const selectSession = useRetrStore((s) => s.selectSession);
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const rejectScope = useRetrStore((s) => s.rejectScope);
@@ -183,7 +174,16 @@ export function AgentView() {
   const activeBatch = batchJobs.find((j) =>
     ["running", "paused", "rate_limited"].includes(j.status),
   );
-  const activeEp = endpoints.find((e) => e.id === activeEndpointId) ?? endpoints[0] ?? null;
+
+  const isEmptyChat = Boolean(
+    project &&
+      isMainSession &&
+      messages.length === 0 &&
+      !liveStream &&
+      !preparing &&
+      !preparePrompt &&
+      !lastError,
+  );
 
   const prepPct =
     preparing && preparing.total > 0
@@ -193,6 +193,130 @@ export function AgentView() {
   const totalEntries = ov?.total_entries ?? 0;
   const translatedCount = totalEntries - (ov?.untranslated_count ?? 0);
   const progressPct = totalEntries > 0 ? Math.round((translatedCount / totalEntries) * 100) : 0;
+
+  const composerNode = (
+    <>
+      {lastError && activeSessionId !== null && (
+        <div className="chat-error-bar" data-testid="agent-error-bar">
+          <span className="chat-error-text" title={lastError}>
+            Ошибка: {lastError}
+          </span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+            {canRetryLast && (
+              <button
+                type="button"
+                className="m3-btn tonal sm"
+                onClick={() => void retryLastPrompt(activeSessionId)}
+              >
+                Повторить ↻
+              </button>
+            )}
+            <button
+              type="button"
+              className="ctx-chip-x"
+              title="Скрыть ошибку"
+              onClick={() => clearSessionError(activeSessionId)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="composer" style={{ position: "relative" }}>
+        <SlashCommandMenu
+          items={slashItems}
+          selectedIndex={safeSlashIdx}
+          onHover={setSlashIdx}
+          onSelect={(cmd) => void applySlashCommand(cmd)}
+        />
+
+        <textarea
+          className="composer-input"
+          rows={isEmptyChat ? 3 : 2}
+          placeholder={
+            !project
+              ? "Откройте проект, чтобы начать работу с агентом…"
+              : canRetryLast
+                ? "Нажмите «Повторить ↻» (или Enter), чтобы отправить последнее сообщение ещё раз, либо введите новое…"
+                : "Напишите задачу агенту или введите / для списка команд…"
+          }
+          value={composerText}
+          disabled={!project || !isMainSession}
+          onChange={(e) => {
+            setComposerText(e.target.value);
+            setSlashIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (slashItems.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIdx((i) => (i + 1) % slashItems.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                void applySlashCommand(slashItems[safeSlashIdx]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setComposerText("");
+                return;
+              }
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void handleSend();
+            }
+          }}
+          data-testid="agent-composer-input"
+        />
+        <div className="composer-bar">
+          <div className="driver-pills">
+            <ModelPickerPopover
+              preferredPlacement={isEmptyChat ? "bottom" : "top"}
+              testIdPrefix="agent-model-picker"
+            />
+          </div>
+
+          {isStreaming ? (
+            <button
+              type="button"
+              className="m3-btn danger sm"
+              onClick={() => void cancelAgentTurn(activeSessionId)}
+            >
+              Остановить
+            </button>
+          ) : !composerText.trim() && canRetryLast ? (
+            <button
+              type="button"
+              className="m3-btn primary sm"
+              onClick={() => void retryLastPrompt(activeSessionId)}
+              data-testid="retry-last-btn"
+            >
+              Повторить ↻
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="m3-btn primary sm"
+              disabled={!project || !composerText.trim()}
+              onClick={() => void handleSend()}
+              data-testid="send-prompt-btn"
+            >
+              Отправить ↵
+            </button>
+          )}
+        </div>
+      </div>
+    </>
+  );
 
   return (
     <main className="agent-main">
@@ -354,90 +478,24 @@ export function AgentView() {
         </div>
       )}
 
-      {/* Clean Chat Feed */}
-      <div className="agent-feed">
-        {preparing && (
-          <div className="agent-card">
-            <div className="agent-card-head">
-              <div className="agent-card-title">
-                <span className="status-dot busy" />
-                <span>Подготовка проекта ({preparing.targetLang})…</span>
+      {/* Empty Chat: Vertically Centered Welcome + Composer + Starters */}
+      {isEmptyChat && project ? (
+        <div className="agent-empty-stage" data-testid="agent-empty-stage">
+          <div className="agent-empty-stack">
+            <div className="chat-welcome-head">
+              <div className="chat-welcome-title">
+                Чем займёмся в «{project.name}»?
               </div>
-              <span className="hud-mono">{prepPct}%</span>
-            </div>
-            <div className="mini-bar">
-              <span style={{ width: `${prepPct}%` }} />
-            </div>
-            {preparing.message && <div className="hud-muted">{preparing.message}</div>}
-          </div>
-        )}
-
-        {preparePrompt && (
-          <div className="agent-card">
-            <div className="agent-card-head">
-              <div className="agent-card-title">
-                <IconFolder size={15} />
-                <span>В проекте пока нет папки game/tl/</span>
+              <div className="chat-welcome-sub">
+                Агент работает через 13 MCP-инструментов поверх проектной БД и всегда предлагает
+                правки в буфер <code>staged_edits</code> для безопасного ревью.
               </div>
-              <button
-                type="button"
-                className="m3-btn ghost sm"
-                onClick={dismissPreparePrompt}
-              >
-                Отмена
-              </button>
             </div>
-            <div className="hud-muted">
-              Папка: <span className="hud-mono">{preparePrompt.game_root}</span>. ReTR безопасно
-              распакует <code>.rpa</code> в изолированный кэш <code>.retr/cache/</code>,
-              декомпилирует <code>.rpyc</code> и сгенерирует чистый <code>game/tl/</code>.
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <input
-                className="m3-input"
-                style={{ width: 150 }}
-                value={promptLang}
-                onChange={(e) => setPromptLang(e.target.value)}
-                placeholder="russian"
-                aria-label="Целевой язык tl"
-              />
-              <button
-                type="button"
-                className="m3-btn primary sm"
-                onClick={() =>
-                  void prepareProject(preparePrompt.game_root, promptLang.trim() || "russian")
-                }
-              >
-                Подготовить и сгенерировать tl/{promptLang.trim() || "russian"}
-              </button>
-            </div>
-          </div>
-        )}
 
-        {!project && !preparing && !preparePrompt && (
-          <div className="agent-empty">
-            <RetrLogo variant={logoVariant} size={46} />
-            <h2>Добро пожаловать в ReTR</h2>
-            <p>
-              Откройте папку с игрой или модом Ren&apos;Py — ReTR сам подготовит <code>game/tl/</code>,
-              соберёт Библию перевода, прогонит QA и даст удобный inline-review без единой модалки.
-            </p>
-            <button type="button" className="m3-btn primary" onClick={() => void handlePickFolder()}>
-              <IconFolder size={15} /> Открыть проект Ren&apos;Py
-            </button>
-          </div>
-        )}
+            <div className="composer-inner" data-testid="agent-centered-composer">
+              {composerNode}
+            </div>
 
-        {/* Clean empty-session starter prompts */}
-        {project && messages.length === 0 && !liveStream && isMainSession && (
-          <div className="chat-welcome">
-            <div className="chat-welcome-title">
-              Чем займёмся в «{project.name}»?
-            </div>
-            <div className="chat-welcome-sub">
-              Агент работает через 13 MCP-инструментов поверх проектной БД и всегда предлагает правки
-              в буфер <code>staged_edits</code> для безопасного ревью.
-            </div>
             <div className="chat-starter-grid">
               <button
                 type="button"
@@ -477,298 +535,215 @@ export function AgentView() {
               </button>
             </div>
           </div>
-        )}
-
-        {/* Persistent Session Messages (Markdown + Safe HTML + Interleaved Tool Steps) */}
-        {messages.map((msg) => {
-          if (msg.role === "compaction") {
-            return (
-              <div key={msg.id} className="compaction-divider" data-testid="compaction-divider">
-                <details>
-                  <summary>Контекст сжат · показать сводку</summary>
-                  <div className="compaction-summary-body">
-                    <MarkdownMessage content={msg.content} compact />
-                  </div>
-                </details>
-              </div>
-            );
-          }
-
-          if (msg.role === "user") {
-            const isEditing = editingMessageId === msg.id;
-            return (
-              <div key={msg.id} className="msg-user-wrap">
-                {isEditing ? (
-                  <div className="msg-edit-box" data-testid={`msg-edit-box-${msg.id}`}>
-                    <textarea
-                      className="composer-input"
-                      rows={3}
-                      value={editingMessageText}
-                      autoFocus
-                      onChange={(e) => setEditingMessageText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          void requestCommitEdit(msg.id);
-                        } else if (e.key === "Escape") {
-                          setEditingMessageId(null);
-                        }
-                      }}
-                    />
-                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="m3-btn ghost sm"
-                        onClick={() => setEditingMessageId(null)}
-                      >
-                        Отмена
-                      </button>
-                      <button
-                        type="button"
-                        className="m3-btn primary sm"
-                        disabled={!editingMessageText.trim()}
-                        onClick={() => void requestCommitEdit(msg.id)}
-                        data-testid={`msg-edit-save-${msg.id}`}
-                      >
-                        Сохранить и отправить ↵
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div className="msg-user" style={{ whiteSpace: "pre-wrap" }}>
-                      {msg.content}
-                    </div>
-                    {isMainSession && !isStreaming && msg.id > 0 && (
-                      <div className="msg-user-actions">
-                        <button
-                          type="button"
-                          className="msg-action-btn"
-                          title="Редактировать сообщение (будущий чат будет стёрт)"
-                          onClick={() => {
-                            setEditingMessageId(msg.id);
-                            setEditingMessageText(msg.content);
-                          }}
-                          data-testid={`msg-edit-btn-${msg.id}`}
-                        >
-                          ✎ Изменить
-                        </button>
-                        <button
-                          type="button"
-                          className="msg-action-btn danger"
-                          title="Удалить сообщение и последующий чат"
-                          onClick={() => void requestDeleteMessage(msg.id)}
-                          data-testid={`msg-delete-btn-${msg.id}`}
-                        >
-                          Удалить
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            );
-          }
-
-          const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
-          return (
-            <div key={msg.id} className="msg-agent">
-              <AgentTimeline segments={segments} />
-            </div>
-          );
-        })}
-
-        {liveStream && (
-          <div className="msg-agent" data-testid="agent-live-stream">
-            <AgentTimeline
-              segments={groupStreamBlocks(liveStream.blocks)}
-              streamingFallback="Агент работает…"
-            />
-          </div>
-        )}
-
-        {isCompacting && (
-          <div className="compaction-divider">
-            <span>Сжимаю контекст сессии…</span>
-          </div>
-        )}
-
-        <div ref={feedEndRef} />
-      </div>
-
-      {/* Bottom M3 Composer with Slash-Command Popup & Non-Blocking Retry */}
-      <div className="composer-wrap">
-        <div className="composer-inner">
-          {lastError && activeSessionId !== null && (
-            <div className="chat-error-bar" data-testid="agent-error-bar">
-              <span className="chat-error-text" title={lastError}>
-                Ошибка: {lastError}
-              </span>
-              <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
-                {canRetryLast && (
-                  <button
-                    type="button"
-                    className="m3-btn tonal sm"
-                    onClick={() => void retryLastPrompt(activeSessionId)}
-                  >
-                    Повторить ↻
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="ctx-chip-x"
-                  title="Скрыть ошибку"
-                  onClick={() => clearSessionError(activeSessionId)}
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="composer" style={{ position: "relative" }}>
-            <SlashCommandMenu
-              items={slashItems}
-              selectedIndex={safeSlashIdx}
-              onHover={setSlashIdx}
-              onSelect={(cmd) => void applySlashCommand(cmd)}
-            />
-
-            <textarea
-              className="composer-input"
-              rows={2}
-              placeholder={
-                !project
-                  ? "Откройте проект, чтобы начать работу с агентом…"
-                  : canRetryLast
-                    ? "Нажмите «Повторить ↻» (или Enter), чтобы отправить последнее сообщение ещё раз, либо введите новое…"
-                    : "Напишите задачу агенту или введите / для списка команд…"
-              }
-              value={composerText}
-              disabled={!project || !isMainSession}
-              onChange={(e) => {
-                setComposerText(e.target.value);
-                setSlashIdx(0);
-              }}
-              onKeyDown={(e) => {
-                if (slashItems.length > 0) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setSlashIdx((i) => (i + 1) % slashItems.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
-                    return;
-                  }
-                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-                    e.preventDefault();
-                    void applySlashCommand(slashItems[safeSlashIdx]);
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setComposerText("");
-                    return;
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              data-testid="agent-composer-input"
-            />
-            <div className="composer-bar">
-              <div className="driver-pills">
-                {endpoints.length > 0 && activeEp ? (
-                  <>
-                    <select
-                      className="m3-select"
-                      style={{ padding: "4px 8px", fontSize: 12 }}
-                      value={activeEndpointId ?? endpoints[0].id}
-                      onChange={(e) => void setActiveEndpoint(e.target.value)}
-                      aria-label="Активный API Endpoint"
-                    >
-                      {endpoints.map((ep) => (
-                        <option key={ep.id} value={ep.id}>
-                          {ep.name}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      className="m3-select"
-                      style={{ padding: "4px 8px", fontSize: 12, maxWidth: 240 }}
-                      value={selectedModel || activeEp.default_model}
-                      onChange={(e) => setSelectedModel(e.target.value)}
-                      aria-label="Модель"
-                      data-testid="agent-model-select"
-                    >
-                      {buildModelOptions(
-                        activeEp.protocol,
-                        endpointModels[activeEp.id],
-                        selectedModel,
-                        activeEp.default_model,
-                      ).map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="drv-chip"
-                      disabled={Boolean(endpointModelsLoading[activeEp.id])}
-                      onClick={() => void fetchEndpointModels(activeEp.id)}
-                      title="Обновить список моделей с API"
-                    >
-                      {endpointModelsLoading[activeEp.id] ? "…" : "↻"}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="drv-chip"
-                    onClick={() => setSettingsOpen(true)}
-                  >
-                    + Настроить API Endpoint
-                  </button>
-                )}
-              </div>
-
-              {isStreaming ? (
-                <button
-                  type="button"
-                  className="m3-btn danger sm"
-                  onClick={() => void cancelAgentTurn(activeSessionId)}
-                >
-                  Остановить
-                </button>
-              ) : !composerText.trim() && canRetryLast ? (
-                <button
-                  type="button"
-                  className="m3-btn primary sm"
-                  onClick={() => void retryLastPrompt(activeSessionId)}
-                  data-testid="retry-last-btn"
-                >
-                  Повторить ↻
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="m3-btn primary sm"
-                  disabled={!project || !composerText.trim()}
-                  onClick={() => void handleSend()}
-                  data-testid="send-prompt-btn"
-                >
-                  Отправить ↵
-                </button>
-              )}
-            </div>
-          </div>
         </div>
-      </div>
+      ) : (
+        <>
+          {/* Active Chat Feed (Scrollable, fills viewport above pinned bottom composer) */}
+          <div className="agent-feed" data-testid="agent-active-feed">
+            {preparing && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <div className="agent-card-title">
+                    <span className="status-dot busy" />
+                    <span>Подготовка проекта ({preparing.targetLang})…</span>
+                  </div>
+                  <span className="hud-mono">{prepPct}%</span>
+                </div>
+                <div className="mini-bar">
+                  <span style={{ width: `${prepPct}%` }} />
+                </div>
+                {preparing.message && <div className="hud-muted">{preparing.message}</div>}
+              </div>
+            )}
+
+            {preparePrompt && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <div className="agent-card-title">
+                    <IconFolder size={15} />
+                    <span>В проекте пока нет папки game/tl/</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="m3-btn ghost sm"
+                    onClick={dismissPreparePrompt}
+                  >
+                    Отмена
+                  </button>
+                </div>
+                <div className="hud-muted">
+                  Папка: <span className="hud-mono">{preparePrompt.game_root}</span>. ReTR безопасно
+                  распакует <code>.rpa</code> в изолированный кэш <code>.retr/cache/</code>,
+                  декомпилирует <code>.rpyc</code> и сгенерирует чистый <code>game/tl/</code>.
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    className="m3-input"
+                    style={{ width: 150 }}
+                    value={promptLang}
+                    onChange={(e) => setPromptLang(e.target.value)}
+                    placeholder="russian"
+                    aria-label="Целевой язык tl"
+                  />
+                  <button
+                    type="button"
+                    className="m3-btn primary sm"
+                    onClick={() =>
+                      void prepareProject(preparePrompt.game_root, promptLang.trim() || "russian")
+                    }
+                  >
+                    Подготовить и сгенерировать tl/{promptLang.trim() || "russian"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!project && !preparing && !preparePrompt && (
+              <div className="agent-empty">
+                <RetrLogo variant={logoVariant} size={46} />
+                <h2>Добро пожаловать в ReTR</h2>
+                <p>
+                  Откройте папку с игрой или модом Ren&apos;Py — ReTR сам подготовит{" "}
+                  <code>game/tl/</code>, соберёт Библию перевода, прогонит QA и даст удобный
+                  inline-review без единой модалки.
+                </p>
+                <button
+                  type="button"
+                  className="m3-btn primary"
+                  onClick={() => void handlePickFolder()}
+                >
+                  <IconFolder size={15} /> Открыть проект Ren&apos;Py
+                </button>
+              </div>
+            )}
+
+            {/* Persistent Session Messages (Markdown + Safe HTML + Interleaved Tool Steps) */}
+            {messages.map((msg) => {
+              if (msg.role === "compaction") {
+                return (
+                  <div
+                    key={msg.id}
+                    className="compaction-divider"
+                    data-testid="compaction-divider"
+                  >
+                    <details>
+                      <summary>Контекст сжат · показать сводку</summary>
+                      <div className="compaction-summary-body">
+                        <MarkdownMessage content={msg.content} compact />
+                      </div>
+                    </details>
+                  </div>
+                );
+              }
+
+              if (msg.role === "user") {
+                const isEditing = editingMessageId === msg.id;
+                return (
+                  <div key={msg.id} className="msg-user-wrap">
+                    {isEditing ? (
+                      <div className="msg-edit-box" data-testid={`msg-edit-box-${msg.id}`}>
+                        <textarea
+                          className="composer-input"
+                          rows={3}
+                          value={editingMessageText}
+                          autoFocus
+                          onChange={(e) => setEditingMessageText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              void requestCommitEdit(msg.id);
+                            } else if (e.key === "Escape") {
+                              setEditingMessageId(null);
+                            }
+                          }}
+                        />
+                        <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="m3-btn ghost sm"
+                            onClick={() => setEditingMessageId(null)}
+                          >
+                            Отмена
+                          </button>
+                          <button
+                            type="button"
+                            className="m3-btn primary sm"
+                            disabled={!editingMessageText.trim()}
+                            onClick={() => void requestCommitEdit(msg.id)}
+                            data-testid={`msg-edit-save-${msg.id}`}
+                          >
+                            Сохранить и отправить ↵
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="msg-user" style={{ whiteSpace: "pre-wrap" }}>
+                          {msg.content}
+                        </div>
+                        {isMainSession && !isStreaming && msg.id > 0 && (
+                          <div className="msg-user-actions">
+                            <button
+                              type="button"
+                              className="msg-action-btn"
+                              title="Редактировать сообщение (будущий чат будет стёрт)"
+                              onClick={() => {
+                                setEditingMessageId(msg.id);
+                                setEditingMessageText(msg.content);
+                              }}
+                              data-testid={`msg-edit-btn-${msg.id}`}
+                            >
+                              ✎ Изменить
+                            </button>
+                            <button
+                              type="button"
+                              className="msg-action-btn danger"
+                              title="Удалить сообщение и последующий чат"
+                              onClick={() => void requestDeleteMessage(msg.id)}
+                              data-testid={`msg-delete-btn-${msg.id}`}
+                            >
+                              Удалить
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              }
+
+              const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
+              return (
+                <div key={msg.id} className="msg-agent">
+                  <AgentTimeline segments={segments} />
+                </div>
+              );
+            })}
+
+            {liveStream && (
+              <div className="msg-agent" data-testid="agent-live-stream">
+                <AgentTimeline
+                  segments={groupStreamBlocks(liveStream.blocks)}
+                  streamingFallback="Агент работает…"
+                />
+              </div>
+            )}
+
+            {isCompacting && (
+              <div className="compaction-divider">
+                <span>Сжимаю контекст сессии…</span>
+              </div>
+            )}
+
+            <div ref={feedEndRef} />
+          </div>
+
+          {/* Pinned Bottom M3 Composer */}
+          <div className="composer-wrap" data-testid="agent-bottom-composer">
+            <div className="composer-inner">{composerNode}</div>
+          </div>
+        </>
+      )}
 
       <RewindStagedDialog
         pending={pendingRewind}
