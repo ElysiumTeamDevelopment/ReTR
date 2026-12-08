@@ -260,10 +260,26 @@ pub fn dispatch_jsonrpc_with_run(
             let tools: Vec<Value> = tool_definitions()
                 .into_iter()
                 .map(|t| {
+                    let read_only = matches!(
+                        t.name.as_str(),
+                        "project_overview"
+                            | "list_scenes"
+                            | "read_scene"
+                            | "search_entries"
+                            | "get_bible"
+                            | "run_qa"
+                            | "subagent_status"
+                    );
                     json!({
                         "name": t.name,
                         "description": t.description,
                         "inputSchema": t.parameters,
+                        "annotations": {
+                            "readOnlyHint": read_only,
+                            "destructiveHint": false,
+                            "idempotentHint": read_only,
+                            "openWorldHint": false
+                        }
                     })
                 })
                 .collect();

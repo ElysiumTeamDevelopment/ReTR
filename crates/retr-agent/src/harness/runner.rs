@@ -1329,6 +1329,8 @@ async fn run_codex_turn(
                 "--skip-git-repo-check".to_string(),
                 "--trust".to_string(),
                 "-c".to_string(),
+                "approval_policy=\"never\"".to_string(),
+                "-c".to_string(),
                 format!(
                     "mcp_servers.retr.url={}",
                     serde_json::to_string(mcp_url).unwrap_or_default()
@@ -1338,6 +1340,8 @@ async fn run_codex_turn(
                     "mcp_servers.retr.http_headers={{Authorization={}}}",
                     serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
                 ),
+                "-c".to_string(),
+                "mcp_servers.retr.required=true".to_string(),
             ];
             if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
                 a.push("-m".to_string());
@@ -1362,6 +1366,8 @@ async fn run_codex_turn(
                 "-C".to_string(),
                 sandbox_dir.to_string_lossy().to_string(),
                 "-c".to_string(),
+                "approval_policy=\"never\"".to_string(),
+                "-c".to_string(),
                 format!(
                     "mcp_servers.retr.url={}",
                     serde_json::to_string(mcp_url).unwrap_or_default()
@@ -1371,6 +1377,8 @@ async fn run_codex_turn(
                     "mcp_servers.retr.http_headers={{Authorization={}}}",
                     serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
                 ),
+                "-c".to_string(),
+                "mcp_servers.retr.required=true".to_string(),
             ];
             if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
                 a.push("-m".to_string());
@@ -1514,8 +1522,9 @@ async fn parse_codex_event(
                             .and_then(|s| s.as_str())
                             .unwrap_or("retr_tool")
                             .to_string();
+                        let has_err = item.get("error").is_some_and(|e| !e.is_null());
                         let ok = item.get("status").and_then(|s| s.as_str()) != Some("failed")
-                            && item.get("error").is_none();
+                            && !has_err;
                         let summary = item
                             .pointer("/error/message")
                             .and_then(|s| s.as_str())
@@ -1910,6 +1919,12 @@ mod tests {
         )
         .await;
         parse_codex_event(
+            &json!({"type":"item.completed","item":{"type":"mcp_tool_call","id":"mc1","tool":"get_bible","status":"completed","error":null}}),
+            &mut err2,
+            &mut acc2,
+        )
+        .await;
+        parse_codex_event(
             &json!({"type":"item.completed","item":{"type":"agent_message","text":"Ответ"}}),
             &mut err2,
             &mut acc2,
@@ -1917,6 +1932,10 @@ mod tests {
         .await;
         assert_eq!(acc2.external_session_id.as_deref(), Some("th-9"));
         assert_eq!(acc2.final_text, "Ответ");
+        assert!(acc2.timeline_blocks.iter().any(|b| {
+            b.get("type").and_then(|v| v.as_str()) == Some("tool")
+                && b.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        }));
 
         // pi JSON
         let mut acc3 = TurnAccumulator::new(3, &tx);
@@ -1938,5 +1957,74 @@ mod tests {
         )
         .await;
         assert_eq!(acc4.final_text, "b");
+    }
+
+    #[tokio::test]
+    #[ignore = "live local codex CLI MCP smoke check"]
+    async fn live_codex_mcp_tool_call_smoke() {
+        let dir = std::env::temp_dir().join(format!("retr-codex-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tl_dir = dir.join("game/tl/russian");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        std::fs::write(
+            tl_dir.join("script.rpy"),
+            "translate russian start_a1b2c3d4:\n    # s \"Hello world!\"\n    s \"\"\n",
+        )
+        .unwrap();
+        let db_path = dir.join(".retr/project.db");
+        {
+            let mut db = ProjectDb::open(&db_path).unwrap();
+            db.import_tl_dir(&tl_dir, None).unwrap();
+        }
+        let mcp = Arc::new(McpService::from_db_path(db_path.clone()));
+        let profile = crate::harness::default_harness_profiles()
+            .into_iter()
+            .find(|p| p.id == "codex")
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let res = ExternalHarnessRunner::run_single_prompt(
+            &db_path,
+            mcp,
+            &profile,
+            None,
+            Reasoning::Low,
+            1,
+            None,
+            None,
+            "Вызови `project_overview`, `read_scene` и переведи 1 строку через `stage_edits`, затем кратко отчитайся.",
+            &tx,
+            CancellationToken::new(),
+        )
+        .await;
+        drop(tx);
+        while let Some(ev) = rx.recv().await {
+            println!("EV: {ev:?}");
+        }
+        let out = res.expect("codex turn failed");
+        println!("FINAL: {}", out.final_text);
+        println!("BLOCKS: {:?}", out.timeline_blocks);
+        let ok_tools: Vec<&str> = out
+            .timeline_blocks
+            .iter()
+            .filter(|b| {
+                b.get("type").and_then(|v| v.as_str()) == Some("tool")
+                    && b.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            })
+            .filter_map(|b| b.get("name").and_then(|v| v.as_str()))
+            .collect();
+        let failed_tools: Vec<&str> = out
+            .timeline_blocks
+            .iter()
+            .filter(|b| {
+                b.get("type").and_then(|v| v.as_str()) == Some("tool")
+                    && b.get("ok").and_then(|v| v.as_bool()) == Some(false)
+            })
+            .filter_map(|b| b.get("name").and_then(|v| v.as_str()))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !ok_tools.is_empty() && failed_tools.is_empty(),
+            "expected all MCP tools to succeed; ok={ok_tools:?}, failed={failed_tools:?}"
+        );
     }
 }
