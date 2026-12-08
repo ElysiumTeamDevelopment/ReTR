@@ -1530,6 +1530,48 @@ fn read_codex_rollout_telemetry_from_dir(
     None
 }
 
+fn parse_rfc3339_utc_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let base = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date_part, time_part) = base.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let time_clean = time_part.split('.').next()?;
+    let mut t = time_clean.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let min: i64 = t.next()?.parse().ok()?;
+    let sec: i64 = t.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Алгоритм Ховарда Хиннанта: количество дней с 1970-01-01 UTC.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ts = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    (ts > 0).then_some(ts)
+}
+
+fn short_agy_group_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        "Gemini".to_string()
+    } else if lower.contains("claude") && lower.contains("gpt") {
+        "Claude/GPT".to_string()
+    } else {
+        raw.trim()
+            .trim_end_matches(" models")
+            .trim_end_matches(" Models")
+            .to_string()
+    }
+}
+
 fn parse_agy_usage_json(raw: &str) -> Option<HarnessQuotaInfo> {
     let clean = strip_ansi(raw);
     let trimmed = clean.trim();
@@ -1542,90 +1584,144 @@ fn parse_agy_usage_json(raw: &str) -> Option<HarnessQuotaInfo> {
         .get("plan")
         .or_else(|| v.get("tier"))
         .or_else(|| v.get("planName"))
+        .or_else(|| v.pointer("/command/data/plan"))
+        .or_else(|| v.pointer("/command/data/tier"))
         .and_then(|s| s.as_str())
         .map(title_case_plan)
         .filter(|s| !s.is_empty());
 
-    let extract_item = |obj: &serde_json::Map<String, serde_json::Value>,
-                        fallback_label: Option<&str>|
-     -> Option<QuotaWindow> {
-        let label = obj
-            .get("label")
-            .or_else(|| obj.get("displayName"))
-            .or_else(|| obj.get("model"))
-            .or_else(|| obj.get("name"))
-            .or_else(|| obj.get("id"))
-            .and_then(|s| s.as_str())
-            .or(fallback_label)?
-            .trim()
-            .to_string();
-        let used_percent = obj
-            .get("usedPercent")
-            .or_else(|| obj.get("used_percent"))
-            .and_then(|n| n.as_f64())
-            .or_else(|| {
-                obj.get("remainingPercent")
-                    .or_else(|| obj.get("remaining_percent"))
+    // 1. Официальный формат `agy usage --json`: `command.data.groups[].buckets[]`
+    if let Some(groups) = v
+        .pointer("/command/data/groups")
+        .or_else(|| v.get("groups"))
+        .and_then(|a| a.as_array())
+    {
+        for grp in groups {
+            let grp_name = grp
+                .get("name")
+                .and_then(|s| s.as_str())
+                .map(short_agy_group_name)
+                .unwrap_or_else(|| "Antigravity".to_string());
+            let Some(buckets) = grp.get("buckets").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            let mut group_windows: Vec<(u8, QuotaWindow)> = Vec::new();
+            for b in buckets {
+                let win_raw = b.get("window").and_then(|s| s.as_str()).unwrap_or("");
+                let (sort_key, win_label) = match win_raw.to_ascii_lowercase().as_str() {
+                    "5h" | "five_hour" => (0u8, "5ч".to_string()),
+                    "weekly" | "7d" | "seven_day" => (1u8, "7д".to_string()),
+                    "" => (
+                        2u8,
+                        b.get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("лимит")
+                            .to_string(),
+                    ),
+                    other => (2u8, other.to_string()),
+                };
+                let used_percent = b
+                    .get("remaining_fraction")
+                    .or_else(|| b.get("remainingFraction"))
                     .and_then(|n| n.as_f64())
-                    .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
-            })
-            .or_else(|| {
-                obj.get("remainingFraction")
-                    .or_else(|| obj.get("remaining_fraction"))
-                    .and_then(|n| n.as_f64())
-                    .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))
-            })
-            .or_else(|| {
-                obj.get("usedFraction")
-                    .or_else(|| obj.get("used_fraction"))
-                    .and_then(|n| n.as_f64())
-                    .map(|f| (f * 100.0).clamp(0.0, 100.0))
-            });
-        let resets_at = obj
-            .get("resetsAt")
-            .or_else(|| obj.get("resets_at"))
-            .and_then(|n| n.as_i64());
-        let detail = obj
-            .get("resetTime")
-            .or_else(|| obj.get("reset_time"))
-            .or_else(|| obj.get("status"))
-            .and_then(|s| s.as_str())
-            .map(ToString::to_string);
-        if used_percent.is_none() && detail.is_none() {
-            return None;
-        }
-        Some(QuotaWindow {
-            label,
-            used_percent: used_percent.map(|u| u.clamp(0.0, 100.0)),
-            resets_at,
-            detail,
-        })
-    };
-
-    let arr_opt = v
-        .as_array()
-        .or_else(|| v.get("quotas").and_then(|a| a.as_array()))
-        .or_else(|| v.get("models").and_then(|a| a.as_array()))
-        .or_else(|| v.get("buckets").and_then(|a| a.as_array()))
-        .or_else(|| v.get("windows").and_then(|a| a.as_array()));
-
-    if let Some(arr) = arr_opt {
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                if let Some(w) = extract_item(obj, None) {
-                    windows.push(w);
+                    .map(|rem| ((1.0 - rem) * 100.0).clamp(0.0, 100.0))
+                    .or_else(|| {
+                        b.get("used_percent")
+                            .or_else(|| b.get("usedPercent"))
+                            .and_then(|n| n.as_f64())
+                            .map(|u| u.clamp(0.0, 100.0))
+                    });
+                let resets_at = b
+                    .get("reset_time")
+                    .or_else(|| b.get("resetTime"))
+                    .and_then(|s| s.as_str())
+                    .and_then(parse_rfc3339_utc_secs)
+                    .or_else(|| {
+                        b.get("resets_at")
+                            .or_else(|| b.get("resetsAt"))
+                            .and_then(|n| n.as_i64())
+                            .filter(|&ts| ts > 0)
+                    });
+                if used_percent.is_some() {
+                    group_windows.push((
+                        sort_key,
+                        QuotaWindow {
+                            label: format!("{grp_name} · {win_label}"),
+                            used_percent,
+                            resets_at,
+                            detail: None,
+                        },
+                    ));
                 }
             }
+            group_windows.sort_by_key(|(k, _)| *k);
+            for (_, w) in group_windows {
+                windows.push(w);
+            }
         }
-    } else if let Some(map) = v
-        .get("quotas")
-        .or_else(|| v.get("models"))
-        .and_then(|o| o.as_object())
-    {
-        for (k, val) in map {
-            if let Some(obj) = val.as_object() {
-                if let Some(w) = extract_item(obj, Some(k)) {
-                    windows.push(w);
+    }
+
+    // 2. Fallback для плоских форматов (`quotas` / `models` / `buckets`)
+    if windows.is_empty() {
+        let extract_item = |obj: &serde_json::Map<String, serde_json::Value>,
+                            fallback_label: Option<&str>|
+         -> Option<QuotaWindow> {
+            let label = obj
+                .get("label")
+                .or_else(|| obj.get("displayName"))
+                .or_else(|| obj.get("model"))
+                .or_else(|| obj.get("name"))
+                .or_else(|| obj.get("id"))
+                .and_then(|s| s.as_str())
+                .or(fallback_label)?
+                .trim()
+                .to_string();
+            let used_percent = obj
+                .get("usedPercent")
+                .or_else(|| obj.get("used_percent"))
+                .and_then(|n| n.as_f64())
+                .or_else(|| {
+                    obj.get("remainingPercent")
+                        .or_else(|| obj.get("remaining_percent"))
+                        .and_then(|n| n.as_f64())
+                        .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
+                })
+                .or_else(|| {
+                    obj.get("remainingFraction")
+                        .or_else(|| obj.get("remaining_fraction"))
+                        .and_then(|n| n.as_f64())
+                        .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))
+                });
+            let resets_at = obj
+                .get("reset_time")
+                .or_else(|| obj.get("resetTime"))
+                .and_then(|s| s.as_str())
+                .and_then(parse_rfc3339_utc_secs)
+                .or_else(|| {
+                    obj.get("resetsAt")
+                        .or_else(|| obj.get("resets_at"))
+                        .and_then(|n| n.as_i64())
+                        .filter(|&ts| ts > 0)
+                });
+            used_percent.map(|u| QuotaWindow {
+                label,
+                used_percent: Some(u.clamp(0.0, 100.0)),
+                resets_at,
+                detail: None,
+            })
+        };
+
+        if let Some(arr) = v
+            .as_array()
+            .or_else(|| v.get("quotas").and_then(|a| a.as_array()))
+            .or_else(|| v.get("models").and_then(|a| a.as_array()))
+            .or_else(|| v.get("buckets").and_then(|a| a.as_array()))
+        {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(w) = extract_item(obj, None) {
+                        windows.push(w);
+                    }
                 }
             }
         }
@@ -1720,7 +1816,7 @@ pub async fn fetch_harness_quotas(saved: &[HarnessProfile]) -> Vec<HarnessQuotaI
         if let Some(bin) = resolve_harness_binary(agy_prof) {
             let mut cmd = build_cli_command(&bin, &["usage".into(), "--json".into()]);
             cmd.stdin(Stdio::null());
-            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
                 let stdout = String::from_utf8_lossy(&res.stdout);
                 let stderr = String::from_utf8_lossy(&res.stderr);
                 let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
@@ -1895,14 +1991,20 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
         assert_eq!(q.windows[1].label, "7д лимит");
         assert_eq!(q.windows[1].used_percent, Some(12.0));
 
-        // Парсер JSON квот `agy usage --json`
+        // Парсер реального JSON `agy usage --json` (`command.data.groups[].buckets[]`)
         let agy_q = parse_agy_usage_json(
-            r#"{"plan":"pro","quotas":[{"label":"Gemini 4 Neon","remainingPercent":82}]}"#,
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.22,"reset_time":"2026-12-13T12:21:56Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.38,"reset_time":"2026-12-08T23:24:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#,
         )
         .unwrap();
-        assert_eq!(agy_q.plan.as_deref(), Some("Pro"));
-        assert_eq!(agy_q.windows.len(), 1);
-        assert_eq!(agy_q.windows[0].used_percent, Some(18.0));
+        assert_eq!(agy_q.windows.len(), 4);
+        assert_eq!(agy_q.windows[0].label, "Gemini · 5ч");
+        assert!((agy_q.windows[0].used_percent.unwrap() - 62.0).abs() < 0.01);
+        assert!(agy_q.windows[0].resets_at.is_some());
+        assert_eq!(agy_q.windows[1].label, "Gemini · 7д");
+        assert!((agy_q.windows[1].used_percent.unwrap() - 78.0).abs() < 0.01);
+        assert_eq!(agy_q.windows[2].label, "Claude/GPT · 5ч");
+        assert_eq!(agy_q.windows[2].used_percent, Some(0.0));
+        assert_eq!(agy_q.windows[2].resets_at, None);
 
         let _ = std::fs::remove_dir_all(&base);
     }
