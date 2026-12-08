@@ -8,7 +8,8 @@ use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
     detect_harnesses, list_harness_models, merge_with_default_harnesses, AgentEvent,
     AgentRunConfig, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment,
-    ExternalHarnessRunner, HarnessDetectedInfo, HarnessProfile, InlineEditRequest,
+    ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
+    InlineEditRequest,
 };
 use retr_mcp::McpService;
 use retr_project::{
@@ -419,7 +420,7 @@ pub async fn retr_harness_set_active(
 pub async fn retr_harness_list_models(
     state: State<'_, AppState>,
     id: String,
-) -> Result<Vec<String>, AppError> {
+) -> Result<Vec<HarnessModelInfo>, AppError> {
     let profile = {
         let s = lock(&state.settings).get().clone();
         merge_with_default_harnesses(&s.external_harnesses)

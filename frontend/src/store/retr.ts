@@ -18,6 +18,7 @@ import type {
   EntryRow,
   GlossaryTermInput,
   HarnessDetectedInfo,
+  HarnessModelInfo,
   HarnessProfile,
   JobFinishedPayload,
   JobProgressPayload,
@@ -173,7 +174,7 @@ interface RetrState {
   harnesses: HarnessDetectedInfo[];
   activeHarnessId: string | null;
   harnessesLoading: boolean;
-  harnessModels: Record<string, string[]>;
+  harnessModels: Record<string, HarnessModelInfo[]>;
   harnessModelsLoading: Record<string, boolean>;
   harnessModelsError: Record<string, string | null>;
   selectedModel: string;
@@ -275,9 +276,14 @@ interface RetrState {
   loadHarnesses: () => Promise<void>;
   setActiveHarness: (id: string | null) => Promise<void>;
   upsertHarness: (profile: HarnessProfile, opts?: { silent?: boolean }) => Promise<boolean>;
-  fetchHarnessModels: (id: string, opts?: { silent?: boolean }) => Promise<string[]>;
+  fetchHarnessModels: (id: string, opts?: { silent?: boolean }) => Promise<HarnessModelInfo[]>;
   setHarnessDefaultModel: (id: string, model: string) => Promise<boolean>;
   setHarnessReasoning: (id: string, reasoning: ReasoningMode) => Promise<boolean>;
+  setHarnessModelAndReasoning: (
+    id: string,
+    model: string,
+    reasoning: ReasoningMode,
+  ) => Promise<boolean>;
   setSelectedModel: (model: string) => void;
   setSelectedReasoning: (reasoning: ReasoningMode) => Promise<void>;
 
@@ -1570,6 +1576,32 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         driver_kind: h.driver_kind,
         binary_override: h.binary_override,
         default_model: h.default_model,
+        reasoning,
+        extra_args: h.extra_args,
+        strict_isolation: h.strict_isolation,
+      },
+      { silent: true },
+    );
+  },
+
+  setHarnessModelAndReasoning: async (id, model, reasoning) => {
+    const trimmed = model.trim();
+    const h = get().harnesses.find((x) => x.id === id);
+    if (!h) return false;
+    set((s) => ({
+      selectedModel: s.activeHarnessId === id ? trimmed : s.selectedModel,
+      selectedReasoning: s.activeHarnessId === id ? reasoning : s.selectedReasoning,
+      harnesses: s.harnesses.map((x) =>
+        x.id === id ? { ...x, default_model: trimmed, reasoning } : x,
+      ),
+    }));
+    return get().upsertHarness(
+      {
+        id: h.id,
+        name: h.name,
+        driver_kind: h.driver_kind,
+        binary_override: h.binary_override,
+        default_model: trimmed,
         reasoning,
         extra_args: h.extra_args,
         strict_isolation: h.strict_isolation,

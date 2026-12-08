@@ -39,6 +39,54 @@ pub struct HarnessProfile {
     pub strict_isolation: bool,
 }
 
+/// Вариант уровня размышлений, поддерживаемый конкретной моделью внешнего harness'а.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessReasoningOption {
+    pub value: Reasoning,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Если уровень размышлений кодируется отдельным ID модели в CLI (например `agy`: `gemini-4-neon-high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id_override: Option<String>,
+}
+
+/// Структурированные метаданные модели внешнего CLI/ACP harness'а (для 3-колоночного селектора и Настроек).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<i64>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// `Some(false)` — модель не поддерживает размышления; `Some(true)` — поддерживает (см. `reasoning_levels`);
+    /// `None` — неизвестно (использовать дефолтные опции драйвера).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<HarnessReasoningOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<Reasoning>,
+}
+
+impl HarnessModelInfo {
+    pub fn simple(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            display_name: None,
+            context_limit: None,
+            disabled: false,
+            badge: None,
+            supports_reasoning: None,
+            reasoning_levels: Vec::new(),
+            default_reasoning: None,
+        }
+    }
+}
+
 /// Результат автодетекта harness'а для фронтенда (Настройки → Внешние Harness'ы и 3-колоночный селектор).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessDetectedInfo {
@@ -424,16 +472,39 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn push_unique(out: &mut Vec<String>, candidate: &str) {
-    let trimmed = candidate.trim();
-    if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
-        out.push(trimmed.to_string());
+fn push_unique_model(out: &mut Vec<HarnessModelInfo>, item: HarnessModelInfo) {
+    let trimmed = item.id.trim();
+    if !trimmed.is_empty() && !out.iter().any(|x| x.id == trimmed) {
+        out.push(item);
     }
+}
+
+fn parse_compact_token_count(raw: &str) -> Option<i64> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(num) = s.strip_suffix('M') {
+        let v: f64 = num.trim().parse().ok()?;
+        return Some((v * 1_000_000.0).round() as i64);
+    }
+    if let Some(num) = s.strip_suffix('K') {
+        let v: f64 = num.trim().parse().ok()?;
+        return Some((v * 1_000.0).round() as i64);
+    }
+    s.parse::<i64>().ok()
+}
+
+fn is_claude_short_alias(id: &str) -> bool {
+    matches!(
+        id.trim().to_ascii_lowercase().as_str(),
+        "opus" | "sonnet" | "haiku" | "fable" | "default" | "best"
+    )
 }
 
 /// Читает актуальный каталог моделей Codex из `~/.codex/config.toml` и `~/.codex/models_cache.json`
 /// (без чтения каких-либо секретов или `auth.json`).
-fn read_codex_local_models() -> Vec<String> {
+fn read_codex_local_models() -> Vec<HarnessModelInfo> {
     let codex_dir = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| user_home_dir().map(|h| h.join(".codex")));
@@ -443,8 +514,8 @@ fn read_codex_local_models() -> Vec<String> {
     read_codex_models_from_dir(&dir)
 }
 
-fn read_codex_models_from_dir(dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
+fn read_codex_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
+    let mut preferred_model: Option<String> = None;
 
     if let Ok(toml_text) = std::fs::read_to_string(dir.join("config.toml")) {
         for line in toml_text.lines() {
@@ -462,12 +533,15 @@ fn read_codex_models_from_dir(dir: &Path) -> Vec<String> {
                         .trim()
                         .trim_matches('"')
                         .trim_matches('\'');
-                    push_unique(&mut out, val);
+                    if !val.is_empty() {
+                        preferred_model = Some(val.to_string());
+                    }
                 }
             }
         }
     }
 
+    let mut out: Vec<HarnessModelInfo> = Vec::new();
     if let Ok(raw) = std::fs::read_to_string(dir.join("models_cache.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(models) = v.get("models").and_then(|m| m.as_array()) {
@@ -479,11 +553,93 @@ fn read_codex_models_from_dir(dir: &Path) -> Vec<String> {
                     if visibility == "hide" {
                         continue;
                     }
-                    if let Some(slug) = m.get("slug").and_then(|s| s.as_str()) {
-                        push_unique(&mut out, slug);
+                    let Some(slug) = m
+                        .get("slug")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let display_name = m
+                        .get("display_name")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let context_limit = m.get("context_window").and_then(|n| n.as_i64());
+                    let default_reasoning = m
+                        .get("default_reasoning_level")
+                        .and_then(|s| s.as_str())
+                        .and_then(Reasoning::parse_strict)
+                        .filter(|r| *r != Reasoning::Auto);
+
+                    let mut reasoning_levels = Vec::new();
+                    if let Some(arr) = m
+                        .get("supported_reasoning_levels")
+                        .and_then(|a| a.as_array())
+                    {
+                        for lvl in arr {
+                            let eff = lvl
+                                .get("effort")
+                                .and_then(|s| s.as_str())
+                                .or_else(|| lvl.as_str());
+                            if let Some(val) = eff
+                                .and_then(Reasoning::parse_strict)
+                                .filter(|r| *r != Reasoning::Auto)
+                            {
+                                let desc = lvl
+                                    .get("description")
+                                    .and_then(|s| s.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                if !reasoning_levels
+                                    .iter()
+                                    .any(|o: &HarnessReasoningOption| o.value == val)
+                                {
+                                    reasoning_levels.push(HarnessReasoningOption {
+                                        value: val,
+                                        description: desc,
+                                        model_id_override: None,
+                                    });
+                                }
+                            }
+                        }
                     }
+
+                    let supports_reasoning = if reasoning_levels.is_empty() {
+                        None
+                    } else {
+                        Some(true)
+                    };
+
+                    push_unique_model(
+                        &mut out,
+                        HarnessModelInfo {
+                            id: slug.to_string(),
+                            display_name,
+                            context_limit,
+                            disabled: false,
+                            badge: None,
+                            supports_reasoning,
+                            reasoning_levels,
+                            default_reasoning,
+                        },
+                    );
                 }
             }
+        }
+    }
+
+    if let Some(pref) = preferred_model {
+        if let Some(pos) = out.iter().position(|m| m.id == pref) {
+            if pos > 0 {
+                let item = out.remove(pos);
+                out.insert(0, item);
+            }
+        } else {
+            out.insert(0, HarnessModelInfo::simple(pref));
         }
     }
 
@@ -492,7 +648,7 @@ fn read_codex_models_from_dir(dir: &Path) -> Vec<String> {
 
 /// Читает актуальный каталог моделей Claude Code из `~/.claude/cache/model-catalog/*-cc.json`,
 /// `~/.claude/settings.json` и `~/.claude/stats-cache.json` (без чтения `.credentials.json`).
-fn read_claude_local_models() -> Vec<String> {
+fn read_claude_local_models() -> Vec<HarnessModelInfo> {
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| user_home_dir().map(|h| h.join(".claude")));
@@ -502,8 +658,13 @@ fn read_claude_local_models() -> Vec<String> {
     read_claude_models_from_dir(&dir)
 }
 
-fn read_claude_models_from_dir(dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
+fn read_claude_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
+    let mut preferred_model: Option<String> = None;
+    let mut enabled_main: Vec<HarnessModelInfo> = Vec::new();
+    let mut enabled_other: Vec<HarnessModelInfo> = Vec::new();
+    let mut disabled_main: Vec<HarnessModelInfo> = Vec::new();
+    let mut disabled_other: Vec<HarnessModelInfo> = Vec::new();
+    let mut had_catalog = false;
 
     // 1. Официальный кэш каталога моделей Claude Code (`cache/model-catalog/*-cc.json`)
     let catalog_dir = dir.join("cache").join("model-catalog");
@@ -528,30 +689,101 @@ fn read_claude_models_from_dir(dir: &Path) -> Vec<String> {
         if let Some((_, newest)) = files.first() {
             if let Ok(raw) = std::fs::read_to_string(newest) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(cur) = v.pointer("/catalog/state/model").and_then(|s| s.as_str()) {
-                        push_unique(&mut out, cur);
+                    if let Some(cur) = v
+                        .pointer("/catalog/state/model")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_claude_short_alias(s))
+                    {
+                        preferred_model = Some(cur.to_string());
                     }
                     if let Some(models) = v
                         .pointer("/catalog/config/models")
                         .and_then(|m| m.as_array())
                     {
-                        for section in ["main", "overflow"] {
-                            for m in models {
-                                let sec = m
-                                    .get("section")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("overflow");
-                                if sec != section {
-                                    continue;
-                                }
-                                if let Some(id) = m.get("id").and_then(|s| s.as_str()) {
-                                    push_unique(&mut out, id);
+                        for m in models {
+                            let Some(id) = m
+                                .get("id")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            had_catalog = true;
+                            let display_name = m
+                                .get("name")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let section = m
+                                .get("section")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("overflow");
+                            let disabled =
+                                m.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false);
+                            let badge = m
+                                .pointer("/badge/message")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let context_limit = m
+                                .pointer("/runtime/max_input_tokens")
+                                .and_then(|n| n.as_i64());
+                            let default_reasoning = m
+                                .pointer("/runtime/default_effort")
+                                .and_then(|s| s.as_str())
+                                .and_then(Reasoning::parse_strict)
+                                .filter(|r| *r != Reasoning::Auto);
+
+                            let mut reasoning_levels = Vec::new();
+                            if let Some(effs) = m
+                                .pointer("/runtime/effort_levels")
+                                .and_then(|a| a.as_array())
+                            {
+                                for e in effs {
+                                    if let Some(val) = e
+                                        .as_str()
+                                        .and_then(Reasoning::parse_strict)
+                                        .filter(|r| *r != Reasoning::Auto)
+                                    {
+                                        if !reasoning_levels
+                                            .iter()
+                                            .any(|o: &HarnessReasoningOption| o.value == val)
+                                        {
+                                            reasoning_levels.push(HarnessReasoningOption {
+                                                value: val,
+                                                description: None,
+                                                model_id_override: None,
+                                            });
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        for m in models {
-                            if let Some(id) = m.get("id").and_then(|s| s.as_str()) {
-                                push_unique(&mut out, id);
+                            let supports_reasoning = if m.get("runtime").is_some() {
+                                Some(!reasoning_levels.is_empty())
+                            } else {
+                                None
+                            };
+
+                            let info = HarnessModelInfo {
+                                id: id.to_string(),
+                                display_name,
+                                context_limit,
+                                disabled,
+                                badge,
+                                supports_reasoning,
+                                reasoning_levels,
+                                default_reasoning,
+                            };
+
+                            match (disabled, section == "main") {
+                                (false, true) => push_unique_model(&mut enabled_main, info),
+                                (false, false) => push_unique_model(&mut enabled_other, info),
+                                (true, true) => push_unique_model(&mut disabled_main, info),
+                                (true, false) => push_unique_model(&mut disabled_other, info),
                             }
                         }
                     }
@@ -560,34 +792,71 @@ fn read_claude_models_from_dir(dir: &Path) -> Vec<String> {
         }
     }
 
+    let mut out: Vec<HarnessModelInfo> = Vec::new();
+    for item in enabled_main
+        .into_iter()
+        .chain(enabled_other)
+        .chain(disabled_main)
+        .chain(disabled_other)
+    {
+        push_unique_model(&mut out, item);
+    }
+
     // 2. Пользовательские настройки `~/.claude/settings.json` (`model` и ключи `modelSettings`)
     if let Ok(raw) = std::fs::read_to_string(dir.join("settings.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(m) = v.get("model").and_then(|s| s.as_str()) {
-                push_unique(&mut out, m);
+            if let Some(m) = v.get("model").and_then(|s| s.as_str()).map(str::trim) {
+                if !m.is_empty() && (!had_catalog || !is_claude_short_alias(m)) {
+                    if preferred_model.is_none() {
+                        preferred_model = Some(m.to_string());
+                    }
+                    if !had_catalog {
+                        push_unique_model(&mut out, HarnessModelInfo::simple(m));
+                    }
+                }
             }
-            if let Some(map) = v.get("modelSettings").and_then(|o| o.as_object()) {
-                for k in map.keys() {
-                    push_unique(&mut out, k);
+            if !had_catalog {
+                if let Some(map) = v.get("modelSettings").and_then(|o| o.as_object()) {
+                    for k in map.keys() {
+                        if !is_claude_short_alias(k) {
+                            push_unique_model(&mut out, HarnessModelInfo::simple(k));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 3. Недавно использованные модели из `~/.claude/stats-cache.json`
-    if let Ok(raw) = std::fs::read_to_string(dir.join("stats-cache.json")) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(map) = v.get("modelUsage").and_then(|o| o.as_object()) {
-                for k in map.keys() {
-                    push_unique(&mut out, k);
+    // 3. Недавно использованные модели из `~/.claude/stats-cache.json` (если каталога нет)
+    if !had_catalog {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("stats-cache.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(map) = v.get("modelUsage").and_then(|o| o.as_object()) {
+                    for k in map.keys() {
+                        if !is_claude_short_alias(k) {
+                            push_unique_model(&mut out, HarnessModelInfo::simple(k));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 4. Короткие алиасы Claude Code (в конце списка, чтобы реальные ID были на первом плане)
-    for alias in ["opus", "sonnet", "haiku", "fable"] {
-        push_unique(&mut out, alias);
+    // Поднимаем текущую активную модель наверх (только если она не disabled)
+    if let Some(pref) = preferred_model {
+        if let Some(pos) = out.iter().position(|m| m.id == pref && !m.disabled) {
+            if pos > 0 {
+                let item = out.remove(pos);
+                out.insert(0, item);
+            }
+        }
+    }
+
+    // 4. Fallback: короткие алиасы только если локального каталога совсем нет
+    if out.is_empty() {
+        for alias in ["sonnet", "opus", "haiku"] {
+            push_unique_model(&mut out, HarnessModelInfo::simple(alias));
+        }
     }
 
     out
@@ -607,7 +876,26 @@ fn read_opencode_default_model() -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn parse_pi_models_output(raw_stdout: &str) -> Vec<String> {
+fn pi_full_reasoning_levels() -> Vec<HarnessReasoningOption> {
+    [
+        Reasoning::Off,
+        Reasoning::Minimal,
+        Reasoning::Low,
+        Reasoning::Medium,
+        Reasoning::High,
+        Reasoning::Xhigh,
+        Reasoning::Max,
+    ]
+    .into_iter()
+    .map(|value| HarnessReasoningOption {
+        value,
+        description: None,
+        model_id_override: None,
+    })
+    .collect()
+}
+
+fn parse_pi_models_output(raw_stdout: &str) -> Vec<HarnessModelInfo> {
     let clean = strip_ansi(raw_stdout);
     let mut models = Vec::new();
     for line in clean.lines() {
@@ -617,7 +905,7 @@ fn parse_pi_models_output(raw_stdout: &str) -> Vec<String> {
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         if cols.len() >= 2 {
-            // Заголовок таблицы `provider  model  context  max-out ...` (в любом регистре)
+            // Заголовок таблицы `provider  model  context  max-out  thinking  images` (в любом регистре)
             if cols[0].eq_ignore_ascii_case("provider") && cols[1].eq_ignore_ascii_case("model") {
                 continue;
             }
@@ -629,16 +917,184 @@ fn parse_pi_models_output(raw_stdout: &str) -> Vec<String> {
             } else {
                 format!("{}/{}", cols[0], cols[1])
             };
-            push_unique(&mut models, &cand);
+            let context_limit = cols.get(2).and_then(|c| parse_compact_token_count(c));
+            let thinking_col = cols.get(4).map(|s| s.to_ascii_lowercase());
+            let (supports_reasoning, reasoning_levels) = match thinking_col.as_deref() {
+                Some("yes" | "true") => (Some(true), pi_full_reasoning_levels()),
+                Some("no" | "false") => (Some(false), Vec::new()),
+                _ => (None, Vec::new()),
+            };
+            push_unique_model(
+                &mut models,
+                HarnessModelInfo {
+                    id: cand,
+                    display_name: None,
+                    context_limit,
+                    disabled: false,
+                    badge: None,
+                    supports_reasoning,
+                    reasoning_levels,
+                    default_reasoning: None,
+                },
+            );
         } else if cols.len() == 1 && cols[0].contains('/') {
-            push_unique(&mut models, cols[0]);
+            push_unique_model(&mut models, HarnessModelInfo::simple(cols[0]));
         }
     }
     models
 }
 
-/// Загружает список доступных моделей для выбранного внешнего harness'а.
-pub async fn list_harness_models(profile: &HarnessProfile) -> Result<Vec<String>, String> {
+fn split_agy_reasoning_suffix(raw_id: &str) -> Option<(&str, Reasoning)> {
+    const SUFFIXES: &[(&str, Reasoning)] = &[
+        ("-minimal", Reasoning::Minimal),
+        ("-medium", Reasoning::Medium),
+        ("-xhigh", Reasoning::Xhigh),
+        ("-ultra", Reasoning::Ultra),
+        ("-high", Reasoning::High),
+        ("-low", Reasoning::Low),
+        ("-max", Reasoning::Max),
+        ("-off", Reasoning::Off),
+    ];
+    let lower = raw_id.to_ascii_lowercase();
+    for (suf, level) in SUFFIXES {
+        if lower.ends_with(suf) && raw_id.len() > suf.len() {
+            return Some((&raw_id[..raw_id.len() - suf.len()], *level));
+        }
+    }
+    None
+}
+
+fn strip_agy_display_reasoning_suffix(raw_display: &str) -> String {
+    let trimmed = raw_display.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') {
+            let inside = trimmed[open + 1..trimmed.len() - 1].trim();
+            if Reasoning::parse_strict(inside).is_some() {
+                return trimmed[..open].trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Парсит вывод `agy models` (формат `<id>   <Display Name (Level)>`),
+/// схлопывая дубликаты одного семейства с суффиксами уровня размышлений (`-low`, `-medium`, `-high`, `-xhigh`)
+/// в единую модель с `reasoning_levels[].model_id_override`.
+fn parse_agy_models_output(raw_stdout: &str) -> Vec<HarnessModelInfo> {
+    let clean = strip_ansi(raw_stdout);
+    let mut models: Vec<HarnessModelInfo> = Vec::new();
+
+    for line in clean.lines() {
+        let l = line.trim();
+        let lower = l.to_ascii_lowercase();
+        if l.is_empty()
+            || lower.starts_with("fetching")
+            || lower.starts_with("available")
+            || lower.starts_with("model")
+            || lower.starts_with("error:")
+            || l.starts_with("---")
+        {
+            continue;
+        }
+        let Some(first_ws) = l.find(char::is_whitespace) else {
+            let tok = l.trim_start_matches(['-', '*', '•']).trim();
+            if !tok.is_empty()
+                && tok.chars().any(|c| c.is_ascii_alphanumeric())
+                && tok.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
+                })
+            {
+                insert_agy_model_row(&mut models, tok, None);
+            }
+            continue;
+        };
+
+        let raw_id = l[..first_ws].trim_start_matches(['-', '*', '•']).trim();
+        let raw_display = l[first_ws..].trim();
+        if raw_id.is_empty()
+            || !raw_id.chars().any(|c| c.is_ascii_alphanumeric())
+            || !raw_id.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
+            })
+        {
+            continue;
+        }
+        let disp = if raw_display.is_empty() {
+            None
+        } else {
+            Some(raw_display)
+        };
+        insert_agy_model_row(&mut models, raw_id, disp);
+    }
+
+    for m in &mut models {
+        if !m.reasoning_levels.is_empty() {
+            m.reasoning_levels.sort_by_key(|o| o.value);
+            m.supports_reasoning = Some(true);
+        }
+    }
+
+    models
+}
+
+fn insert_agy_model_row(
+    models: &mut Vec<HarnessModelInfo>,
+    raw_id: &str,
+    raw_display: Option<&str>,
+) {
+    if let Some((base_id, level)) = split_agy_reasoning_suffix(raw_id) {
+        let clean_name = raw_display
+            .map(strip_agy_display_reasoning_suffix)
+            .filter(|s| !s.is_empty());
+        if let Some(existing) = models.iter_mut().find(|m| m.id == base_id) {
+            if existing.display_name.is_none() && clean_name.is_some() {
+                existing.display_name = clean_name;
+            }
+            if !existing.reasoning_levels.iter().any(|o| o.value == level) {
+                existing.reasoning_levels.push(HarnessReasoningOption {
+                    value: level,
+                    description: None,
+                    model_id_override: Some(raw_id.to_string()),
+                });
+            }
+        } else {
+            models.push(HarnessModelInfo {
+                id: base_id.to_string(),
+                display_name: clean_name,
+                context_limit: None,
+                disabled: false,
+                badge: None,
+                supports_reasoning: Some(true),
+                reasoning_levels: vec![HarnessReasoningOption {
+                    value: level,
+                    description: None,
+                    model_id_override: Some(raw_id.to_string()),
+                }],
+                // `agy models` выводит приоритетный вариант первым (напр. `gemini-4-neon-high`).
+                default_reasoning: Some(level),
+            });
+        }
+    } else {
+        push_unique_model(
+            models,
+            HarnessModelInfo {
+                id: raw_id.to_string(),
+                display_name: raw_display.map(ToString::to_string),
+                context_limit: None,
+                disabled: false,
+                badge: None,
+                supports_reasoning: Some(false),
+                reasoning_levels: Vec::new(),
+                default_reasoning: None,
+            },
+        );
+    }
+}
+
+/// Загружает структурированный список доступных моделей для выбранного внешнего harness'а.
+pub async fn list_harness_models(
+    profile: &HarnessProfile,
+) -> Result<Vec<HarnessModelInfo>, String> {
     let bin = resolve_harness_binary(profile).ok_or_else(|| {
         format!(
             "CLI-бинарник для «{}» не найден в PATH. Укажите путь в Настройках → Внешние Harness'ы.",
@@ -668,7 +1124,7 @@ pub async fn list_harness_models(profile: &HarnessProfile) -> Result<Vec<String>
             let mut primary = Vec::new();
             let mut openrouter = Vec::new();
             if let Some(def) = read_opencode_default_model() {
-                push_unique(&mut primary, &def);
+                push_unique_model(&mut primary, HarnessModelInfo::simple(def));
             }
             for line in text.lines() {
                 let trimmed = line.trim();
@@ -680,13 +1136,13 @@ pub async fn list_harness_models(profile: &HarnessProfile) -> Result<Vec<String>
                     continue;
                 }
                 if trimmed.starts_with("openrouter/") {
-                    push_unique(&mut openrouter, trimmed);
+                    push_unique_model(&mut openrouter, HarnessModelInfo::simple(trimmed));
                 } else {
-                    push_unique(&mut primary, trimmed);
+                    push_unique_model(&mut primary, HarnessModelInfo::simple(trimmed));
                 }
             }
             for m in openrouter {
-                push_unique(&mut primary, &m);
+                push_unique_model(&mut primary, m);
             }
             Ok(primary)
         }
@@ -731,36 +1187,7 @@ pub async fn list_harness_models(profile: &HarnessProfile) -> Result<Vec<String>
                     return Err(msg.to_string());
                 }
             }
-            let mut models = Vec::new();
-            for line in stdout.lines() {
-                let l = line.trim();
-                let lower = l.to_ascii_lowercase();
-                if l.is_empty()
-                    || lower.starts_with("fetching")
-                    || lower.starts_with("available")
-                    || lower.starts_with("model")
-                    || lower.starts_with("error:")
-                    || l.starts_with("---")
-                {
-                    continue;
-                }
-                if let Some(tok) = l
-                    .split_whitespace()
-                    .next()
-                    .map(|s| s.trim_start_matches(['-', '*', '•']).trim())
-                {
-                    if !tok.is_empty()
-                        && tok.chars().any(|c| c.is_ascii_alphanumeric())
-                        && tok.chars().all(|c| {
-                            c.is_ascii_alphanumeric()
-                                || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
-                        })
-                    {
-                        push_unique(&mut models, tok);
-                    }
-                }
-            }
-            Ok(models)
+            Ok(parse_agy_models_output(&stdout))
         }
         "claude_code" => Ok(read_claude_local_models()),
         "codex" => Ok(read_codex_local_models()),
@@ -837,11 +1264,54 @@ mod tests {
             Some(r"node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js")
         );
 
-        let pi_out = "[llama-cpp] failed\nprovider  model                          context\nstrata    qwen4-35b-a3b-gsq-rco-q2_k_xl  262.1K\n";
+        let pi_out = "[llama-cpp] failed\nprovider  model                          context  max-out  thinking  images\nstrata    qwen4-35b-a3b-gsq-rco-q2_k_xl  262.1K   16.4K    yes       yes\nlocal     plain-model                    128K     4K       no        no\n";
+        let pi_models = parse_pi_models_output(pi_out);
+        assert_eq!(pi_models.len(), 2);
+        assert_eq!(pi_models[0].id, "strata/qwen4-35b-a3b-gsq-rco-q2_k_xl");
+        assert_eq!(pi_models[0].context_limit, Some(262_100));
+        assert_eq!(pi_models[0].supports_reasoning, Some(true));
+        assert_eq!(pi_models[0].reasoning_levels.len(), 7);
+        assert_eq!(pi_models[1].id, "local/plain-model");
+        assert_eq!(pi_models[1].supports_reasoning, Some(false));
+        assert!(pi_models[1].reasoning_levels.is_empty());
+
+        let agy_out = "\
+gemini-4-neon-high               Gemini 4 Neon (High)
+gemini-4-neon-xhigh              Gemini 4 Neon (XHigh)
+gemini-4-neon-medium             Gemini 4 Neon (Medium)
+gemini-4-neon-low                Gemini 4 Neon (Low)
+gemini-pro-orchestrator-neon     Orchestrator (Neon)
+gemini-pro-orchestrator          Orchestrator (Carbon)
+claude-opus-5-5-low              Claude Opus 5.5 (Low)
+claude-opus-5-5-high             Claude Opus 5.5 (High)
+";
+        let agy_models = parse_agy_models_output(agy_out);
+        assert_eq!(agy_models.len(), 4);
+        assert_eq!(agy_models[0].id, "gemini-4-neon");
+        assert_eq!(agy_models[0].display_name.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(agy_models[0].default_reasoning, Some(Reasoning::High));
+        let neon_levels: Vec<(Reasoning, Option<&str>)> = agy_models[0]
+            .reasoning_levels
+            .iter()
+            .map(|o| (o.value, o.model_id_override.as_deref()))
+            .collect();
         assert_eq!(
-            parse_pi_models_output(pi_out),
-            vec!["strata/qwen4-35b-a3b-gsq-rco-q2_k_xl"]
+            neon_levels,
+            vec![
+                (Reasoning::Low, Some("gemini-4-neon-low")),
+                (Reasoning::Medium, Some("gemini-4-neon-medium")),
+                (Reasoning::High, Some("gemini-4-neon-high")),
+                (Reasoning::Xhigh, Some("gemini-4-neon-xhigh")),
+            ]
         );
+        assert_eq!(agy_models[1].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(
+            agy_models[1].display_name.as_deref(),
+            Some("Orchestrator (Neon)")
+        );
+        assert_eq!(agy_models[1].supports_reasoning, Some(false));
+        assert_eq!(agy_models[3].id, "claude-opus-5-5");
+        assert_eq!(agy_models[3].reasoning_levels.len(), 2);
 
         let base = std::env::temp_dir().join(format!("retr_harness_test_{}", std::process::id()));
         let codex_tmp = base.join("codex");
@@ -854,27 +1324,38 @@ mod tests {
         .unwrap();
         std::fs::write(
             codex_tmp.join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-6.1-sol","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","context_window":500000,"default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"ultra","description":"Deep"}],"visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-6.1-sol","display_name":"GPT-6.1-Sol","context_window":272000,"visibility":"list"}]}"#,
         )
         .unwrap();
-        assert_eq!(
-            read_codex_models_from_dir(&codex_tmp),
-            vec!["gpt-6.1-sol", "gpt-6.2-sol"]
-        );
+        let codex_models = read_codex_models_from_dir(&codex_tmp);
+        assert_eq!(codex_models.len(), 2);
+        assert_eq!(codex_models[0].id, "gpt-6.1-sol");
+        assert_eq!(codex_models[0].context_limit, Some(272_000));
+        assert_eq!(codex_models[1].id, "gpt-6.2-sol");
+        assert_eq!(codex_models[1].default_reasoning, Some(Reasoning::Low));
+        assert_eq!(codex_models[1].reasoning_levels.len(), 2);
+        assert_eq!(codex_models[1].reasoning_levels[1].value, Reasoning::Ultra);
 
         let claude_tmp = base.join("claude");
         let cat_dir = claude_tmp.join("cache").join("model-catalog");
         std::fs::create_dir_all(&cat_dir).unwrap();
         std::fs::write(
             cat_dir.join("abc-cc.json"),
-            r#"{"catalog":{"state":{"model":"claude-opus-5-5"},"config":{"models":[{"id":"claude-sonnet-5-5","section":"main"},{"id":"claude-haiku-5-5","section":"overflow"}]}}}"#,
+            r#"{"catalog":{"state":{"model":"claude-sonnet-5-5"},"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","disabled":true,"badge":{"message":"Pro"},"runtime":{"max_input_tokens":1000000,"effort_levels":["low","high","max"],"default_effort":"high"}},{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"main","runtime":{"max_input_tokens":1000000,"effort_levels":["low","medium","high","xhigh","max"],"default_effort":"medium"}},{"id":"claude-haiku-4-5","name":"Haiku 4.5","section":"overflow","runtime":{"max_input_tokens":200000}}]}}}"#,
         )
         .unwrap();
         let claude_models = read_claude_models_from_dir(&claude_tmp);
-        assert_eq!(claude_models[0], "claude-opus-5-5");
-        assert_eq!(claude_models[1], "claude-sonnet-5-5");
-        assert_eq!(claude_models[2], "claude-haiku-5-5");
-        assert!(claude_models.contains(&"sonnet".to_string()));
+        assert_eq!(claude_models.len(), 3);
+        assert_eq!(claude_models[0].id, "claude-sonnet-5-5");
+        assert_eq!(claude_models[0].display_name.as_deref(), Some("Sonnet 5.5"));
+        assert!(!claude_models[0].disabled);
+        assert_eq!(claude_models[0].reasoning_levels.len(), 5);
+        assert_eq!(claude_models[1].id, "claude-haiku-4-5");
+        assert_eq!(claude_models[1].supports_reasoning, Some(false));
+        assert_eq!(claude_models[2].id, "claude-opus-5-5");
+        assert!(claude_models[2].disabled);
+        assert_eq!(claude_models[2].badge.as_deref(), Some("Pro"));
+        assert!(!claude_models.iter().any(|m| m.id == "sonnet"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -893,7 +1374,20 @@ mod tests {
                 .unwrap();
             match list_harness_models(&prof).await {
                 Ok(models) => {
-                    let preview: Vec<&str> = models.iter().take(10).map(String::as_str).collect();
+                    let preview: Vec<String> = models
+                        .iter()
+                        .take(10)
+                        .map(|m| {
+                            format!(
+                                "{} (name={:?}, disabled={}, badge={:?}, levels={})",
+                                m.id,
+                                m.display_name,
+                                m.disabled,
+                                m.badge,
+                                m.reasoning_levels.len()
+                            )
+                        })
+                        .collect();
                     println!("  MODELS ({}): {:?}", models.len(), preview);
                 }
                 Err(e) => println!("  MODELS ERR: {e}"),

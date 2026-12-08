@@ -27,6 +27,7 @@ import type {
   EntryRow,
   ExportTlResult,
   GlossaryTermInput,
+  HarnessModelInfo,
   HarnessProfile,
   HarnessesListOk,
   InlineEditResult,
@@ -363,7 +364,7 @@ export const api = {
     call<HarnessesListOk>("retr_harness_upsert", { profile }),
   retrHarnessSetActive: (id: string | null) =>
     call<HarnessesListOk>("retr_harness_set_active", { id }),
-  retrHarnessListModels: (id: string) => call<string[]>("retr_harness_list_models", { id }),
+  retrHarnessListModels: (id: string) => call<HarnessModelInfo[]>("retr_harness_list_models", { id }),
 
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
     call<QaResolveResult>("retr_resolve_qa_issue", {

@@ -1094,11 +1094,14 @@ export function SettingsDrawer() {
                       const loaded = harnessModels[h.id] ?? [];
                       const isLoadingModels = Boolean(harnessModelsLoading[h.id]);
                       const loadErr = harnessModelsError[h.id] ?? null;
-                      const filteredModels = loaded.filter((m) =>
-                        !harnessModelSearch.trim()
-                          ? true
-                          : m.toLowerCase().includes(harnessModelSearch.trim().toLowerCase()),
-                      );
+                      const filteredModels = loaded.filter((m) => {
+                        const q = harnessModelSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          m.id.toLowerCase().includes(q) ||
+                          (m.display_name?.toLowerCase().includes(q) ?? false)
+                        );
+                      });
 
                       return (
                         <div
@@ -1218,19 +1221,55 @@ export function SettingsDrawer() {
                               ) : (
                                 <div className="ep-models-list">
                                   {filteredModels.slice(0, 80).map((m) => {
-                                    const selected = m === h.default_model;
+                                    const selected =
+                                      m.id === h.default_model ||
+                                      (m.reasoning_levels?.some(
+                                        (r) => r.model_id_override === h.default_model,
+                                      ) ?? false);
+                                    const isDisabled = Boolean(m.disabled);
+                                    const pickModelId =
+                                      m.reasoning_levels?.find(
+                                        (r) => r.value === m.default_reasoning && r.model_id_override,
+                                      )?.model_id_override ??
+                                      m.reasoning_levels?.find((r) => r.model_id_override)
+                                        ?.model_id_override ??
+                                      m.id;
                                     return (
                                       <button
-                                        key={m}
+                                        key={m.id}
                                         type="button"
-                                        className={`ep-model-item ${selected ? "active" : ""}`}
+                                        disabled={isDisabled}
+                                        title={
+                                          isDisabled
+                                            ? `${m.id} — недоступно на текущем тарифе${m.badge ? ` (${m.badge})` : ""}`
+                                            : m.id
+                                        }
+                                        className={`ep-model-item ${selected ? "active" : ""} ${isDisabled ? "disabled" : ""}`}
                                         onClick={() => {
-                                          void setHarnessDefaultModel(h.id, m);
+                                          if (isDisabled) return;
+                                          void setHarnessDefaultModel(h.id, pickModelId);
                                           setExpandedModelsHarnessId(null);
                                         }}
                                       >
-                                        <span className="hud-mono">{m}</span>
-                                        {selected && <span className="badge ok">✓</span>}
+                                        <span className={m.display_name ? "" : "hud-mono"}>
+                                          {m.display_name || m.id}
+                                        </span>
+                                        <span
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 5,
+                                          }}
+                                        >
+                                          {m.badge && (
+                                            <span
+                                              className={`mp-plan-tag ${isDisabled ? "locked" : ""}`}
+                                            >
+                                              {m.badge}
+                                            </span>
+                                          )}
+                                          {selected && <span className="badge ok">✓</span>}
+                                        </span>
                                       </button>
                                     );
                                   })}

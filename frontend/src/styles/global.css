@@ -3085,6 +3085,17 @@ button:disabled {
   border-color: color-mix(in srgb, var(--primary) 45%, transparent);
 }
 
+.mp-item.disabled,
+.ep-model-item.disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mp-item.disabled:hover,
+.ep-model-item.disabled:hover {
+  background: transparent;
+}
+
 .mp-item-custom {
   border-style: dashed;
   border-color: var(--outline);
@@ -3174,6 +3185,39 @@ button:disabled {
   border-radius: var(--r-badge);
   background: var(--s-base);
   color: var(--text-var);
+}
+
+.mp-plan-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--r-badge);
+  background: var(--s-base);
+  color: var(--text-var);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-plan-tag.locked {
+  background: color-mix(in srgb, var(--tertiary) 16%, transparent);
+  color: var(--tertiary);
+}
+
+.mp-reason-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mp-default-tag {
+  font-size: 9.5px;
+  font-weight: 500;
+  padding: 0 4px;
+  border-radius: var(--r-badge);
+  background: var(--s-base);
+  color: var(--text-dim);
 }
 
 .mp-check {

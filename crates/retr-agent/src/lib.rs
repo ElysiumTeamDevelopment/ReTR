@@ -17,7 +17,8 @@ pub use batch::{plan_batch_chunks, BatchConfig, BatchEngine};
 pub use builtin_driver::{AgentRunConfig, BuiltinApiDriver, InlineEditRequest};
 pub use harness::{
     default_harness_profiles, detect_harnesses, list_harness_models, merge_with_default_harnesses,
-    ExternalHarnessRunner, HarnessDetectedInfo, HarnessProfile,
+    ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
+    HarnessReasoningOption,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

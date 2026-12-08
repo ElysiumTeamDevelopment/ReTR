@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ApiProtocol, DriverKind, HarnessDetectedInfo, ReasoningMode } from "../../api/types";
+import type {
+  ApiProtocol,
+  DriverKind,
+  HarnessDetectedInfo,
+  HarnessModelInfo,
+  ReasoningMode,
+} from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { buildModelOptions, protocolShortLabel } from "../../utils/endpointModels";
 
@@ -10,21 +16,61 @@ export interface ModelPickerPopoverProps {
   testIdPrefix?: string;
 }
 
-const REASONING_OPTIONS: ReadonlyArray<{
+interface ReasoningMeta {
   value: ReasoningMode;
   label: string;
   shortLabel: string;
   desc: string;
-}> = [
-  { value: "auto", label: "Авто", shortLabel: "Авто", desc: "По умолчанию модели" },
-  { value: "off", label: "Выкл", shortLabel: "Выкл", desc: "Без размышлений, быстро" },
-  { value: "low", label: "Низкий", shortLabel: "Низк.", desc: "Короткое обдумывание" },
-  { value: "medium", label: "Средний", shortLabel: "Сред.", desc: "Баланс качества и скорости" },
-  { value: "high", label: "Высокий", shortLabel: "Высок.", desc: "Глубокий анализ и правки" },
-];
+}
+
+const REASONING_META: Record<ReasoningMode, ReasoningMeta> = {
+  auto: { value: "auto", label: "Авто", shortLabel: "Авто", desc: "По умолчанию модели" },
+  off: { value: "off", label: "Выкл", shortLabel: "Выкл", desc: "Без размышлений, быстро" },
+  minimal: { value: "minimal", label: "Минимальный", shortLabel: "Мин.", desc: "Минимальное обдумывание" },
+  low: { value: "low", label: "Низкий", shortLabel: "Низк.", desc: "Короткое обдумывание" },
+  medium: { value: "medium", label: "Средний", shortLabel: "Сред.", desc: "Баланс качества и скорости" },
+  high: { value: "high", label: "Высокий", shortLabel: "Высок.", desc: "Глубокий анализ и правки" },
+  xhigh: { value: "xhigh", label: "Очень высокий", shortLabel: "XHigh", desc: "Максимальная глубина анализа" },
+  max: { value: "max", label: "Максимум", shortLabel: "Max", desc: "Предельный бюджет размышлений" },
+  ultra: { value: "ultra", label: "Ультра", shortLabel: "Ultra", desc: "Глубокий анализ с делегированием" },
+};
+
+interface DisplayReasoningOption {
+  value: ReasoningMode;
+  label: string;
+  desc: string;
+  isDefault?: boolean;
+  modelIdOverride?: string | null;
+}
 
 export function reasoningShortLabel(mode: ReasoningMode): string {
-  return REASONING_OPTIONS.find((o) => o.value === mode)?.shortLabel ?? "Авто";
+  return REASONING_META[mode]?.shortLabel ?? "Авто";
+}
+
+function protocolReasoningModes(protocol: ApiProtocol): ReasoningMode[] {
+  switch (protocol) {
+    case "gemini_native":
+      return ["auto", "off", "minimal", "low", "medium", "high"];
+    case "anthropic":
+      return ["auto", "off", "low", "medium", "high", "xhigh", "max"];
+    case "open_ai_compat":
+      return ["auto", "off", "minimal", "low", "medium", "high", "xhigh"];
+  }
+}
+
+function defaultDriverReasoningModes(kind: DriverKind): ReasoningMode[] {
+  switch (kind) {
+    case "claude_code":
+      return ["auto", "low", "medium", "high", "xhigh", "max"];
+    case "codex":
+      return ["auto", "low", "medium", "high", "xhigh", "max", "ultra"];
+    case "pi_rpc":
+      return ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    case "acp":
+      return ["auto", "low", "medium", "high", "xhigh"];
+    default:
+      return ["auto", "off", "low", "medium", "high"];
+  }
 }
 
 function protocolReasoningHint(protocol: ApiProtocol): string {
@@ -38,8 +84,11 @@ function protocolReasoningHint(protocol: ApiProtocol): string {
   }
 }
 
-function harnessReasoningHint(kind: DriverKind): string {
-  switch (kind) {
+function harnessReasoningHint(harness: HarnessDetectedInfo, usesVariantId: boolean): string {
+  if (harness.id === "antigravity" || usesVariantId) {
+    return "Antigravity: вариант модели";
+  }
+  switch (harness.driver_kind) {
     case "claude_code":
       return "Claude CLI: --effort";
     case "codex":
@@ -47,7 +96,7 @@ function harnessReasoningHint(kind: DriverKind): string {
     case "pi_rpc":
       return "pi CLI: --thinking";
     case "acp":
-      return "ACP: CLI profile";
+      return "ACP: reasoning_effort";
     default:
       return "CLI default";
   }
@@ -64,6 +113,23 @@ function fmtCtx(limit: number | undefined | null): string | null {
   if (!limit || limit <= 0) return null;
   if (limit >= 1_000_000) return `${(limit / 1_000_000).toFixed(limit % 1_000_000 === 0 ? 0 : 1)}M`;
   return `${Math.round(limit / 1000)}k`;
+}
+
+function findMatchingHarnessModel(
+  models: HarnessModelInfo[],
+  modelId: string,
+): { model: HarnessModelInfo; matchedReasoning: ReasoningMode | null } | null {
+  if (!modelId) return null;
+  for (const m of models) {
+    if (m.id === modelId) {
+      return { model: m, matchedReasoning: null };
+    }
+    const variant = m.reasoning_levels?.find((r) => r.model_id_override === modelId);
+    if (variant) {
+      return { model: m, matchedReasoning: variant.value };
+    }
+  }
+  return null;
 }
 
 export function ModelPickerPopover({
@@ -92,6 +158,7 @@ export function ModelPickerPopover({
   const setSelectedModel = useRetrStore((s) => s.setSelectedModel);
   const setEndpointDefaultModel = useRetrStore((s) => s.setEndpointDefaultModel);
   const setHarnessDefaultModel = useRetrStore((s) => s.setHarnessDefaultModel);
+  const setHarnessModelAndReasoning = useRetrStore((s) => s.setHarnessModelAndReasoning);
   const setSelectedReasoning = useRetrStore((s) => s.setSelectedReasoning);
   const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const fetchHarnessModels = useRetrStore((s) => s.fetchHarnessModels);
@@ -123,36 +190,119 @@ export function ModelPickerPopover({
   const currentReasoning: ReasoningMode =
     selectedReasoning ?? activeHarness?.reasoning ?? activeEp?.reasoning ?? "auto";
 
-  const allModels = useMemo(() => {
-    if (activeHarness) {
-      const seen = new Set<string>();
-      const out: string[] = [];
-      const push = (m: string | undefined) => {
-        const t = m?.trim();
-        if (t && !seen.has(t)) {
-          seen.add(t);
-          out.push(t);
-        }
-      };
-      for (const m of harnessModels[activeHarness.id] ?? []) push(m);
-      push(currentModel);
-      push(activeHarness.default_model);
-      return out;
-    }
-    if (!activeEp) return [];
+  const harnessModelList: HarnessModelInfo[] = useMemo(() => {
+    if (!activeHarness) return [];
+    const base = harnessModels[activeHarness.id] ?? [];
+    const out = [...base];
+    const ensurePresent = (candidate: string | undefined) => {
+      const t = candidate?.trim();
+      if (!t) return;
+      if (findMatchingHarnessModel(out, t)) return;
+      out.push({ id: t });
+    };
+    ensurePresent(currentModel);
+    ensurePresent(activeHarness.default_model);
+    return out;
+  }, [activeHarness, harnessModels, currentModel]);
+
+  const matchedHarness = useMemo(
+    () => (activeHarness ? findMatchingHarnessModel(harnessModelList, currentModel) : null),
+    [activeHarness, harnessModelList, currentModel],
+  );
+
+  const effectiveReasoning: ReasoningMode =
+    matchedHarness?.matchedReasoning ?? currentReasoning;
+
+  const endpointModelList = useMemo(() => {
+    if (activeHarness || !activeEp) return [];
     return buildModelOptions(
       activeEp.protocol,
       endpointModels[activeEp.id],
       currentModel,
       activeEp.default_model,
     );
-  }, [activeHarness, activeEp, harnessModels, endpointModels, currentModel]);
+  }, [activeHarness, activeEp, endpointModels, currentModel]);
 
-  const filteredModels = useMemo(() => {
+  const filteredHarnessModels = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return allModels;
-    return allModels.filter((m) => m.toLowerCase().includes(q));
-  }, [allModels, search]);
+    if (!q) return harnessModelList;
+    return harnessModelList.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.display_name?.toLowerCase().includes(q) ?? false) ||
+        (m.reasoning_levels?.some((r) => r.model_id_override?.toLowerCase().includes(q)) ?? false),
+    );
+  }, [harnessModelList, search]);
+
+  const filteredEndpointModels = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return endpointModelList;
+    return endpointModelList.filter((m) => m.toLowerCase().includes(q));
+  }, [endpointModelList, search]);
+
+  const { reasoningSupported, reasoningOptions, usesVariantId } = useMemo<{
+    reasoningSupported: boolean;
+    reasoningOptions: DisplayReasoningOption[];
+    usesVariantId: boolean;
+  }>(() => {
+    if (activeHarness) {
+      const m = matchedHarness?.model ?? null;
+      if (m?.supports_reasoning === false) {
+        return {
+          reasoningSupported: false,
+          reasoningOptions: [] as DisplayReasoningOption[],
+          usesVariantId: false,
+        };
+      }
+      if (m?.reasoning_levels && m.reasoning_levels.length > 0) {
+        const hasOverrides = m.reasoning_levels.some((r) => Boolean(r.model_id_override));
+        const opts: DisplayReasoningOption[] = [];
+        if (!hasOverrides) {
+          const defLabel = m.default_reasoning
+            ? `По умолчанию (${reasoningShortLabel(m.default_reasoning)})`
+            : REASONING_META.auto.desc;
+          opts.push({ value: "auto", label: REASONING_META.auto.label, desc: defLabel });
+        }
+        for (const lvl of m.reasoning_levels) {
+          const meta = REASONING_META[lvl.value] ?? REASONING_META.medium;
+          opts.push({
+            value: lvl.value,
+            label: meta.label,
+            desc: lvl.description?.trim() || meta.desc,
+            isDefault: m.default_reasoning === lvl.value,
+            modelIdOverride: lvl.model_id_override ?? null,
+          });
+        }
+        return {
+          reasoningSupported: true,
+          reasoningOptions: opts,
+          usesVariantId: hasOverrides,
+        };
+      }
+      const fallbackModes = defaultDriverReasoningModes(activeHarness.driver_kind);
+      return {
+        reasoningSupported: true,
+        reasoningOptions: fallbackModes.map((v) => ({
+          value: v,
+          label: REASONING_META[v].label,
+          desc: REASONING_META[v].desc,
+        })),
+        usesVariantId: false,
+      };
+    }
+    const modes = activeEp
+      ? protocolReasoningModes(activeEp.protocol)
+      : (["auto", "off", "low", "medium", "high"] as ReasoningMode[]);
+    return {
+      reasoningSupported: true,
+      reasoningOptions: modes.map((v) => ({
+        value: v,
+        label: REASONING_META[v].label,
+        desc: REASONING_META[v].desc,
+      })),
+      usesVariantId: false,
+    };
+  }, [activeHarness, matchedHarness, activeEp]);
 
   const updatePosition = useCallback(() => {
     const btn = triggerRef.current;
@@ -160,8 +310,8 @@ export function ModelPickerPopover({
     const rect = btn.getBoundingClientRect();
     const vw = window.innerWidth || 1200;
     const vh = window.innerHeight || 800;
-    const panelW = Math.min(700, Math.max(320, vw - 24));
-    const panelH = Math.min(360, Math.max(240, vh - 48));
+    const panelW = Math.min(720, Math.max(320, vw - 24));
+    const panelH = Math.min(380, Math.max(240, vh - 48));
 
     let left = rect.left;
     if (left + panelW > vw - 12) {
@@ -242,7 +392,7 @@ export function ModelPickerPopover({
     };
   }, [open, updatePosition]);
 
-  const handleSelectModel = (model: string) => {
+  const handleSelectRawModel = (model: string) => {
     const trimmed = model.trim();
     if (activeHarness) {
       setSelectedModel(trimmed);
@@ -252,6 +402,43 @@ export function ModelPickerPopover({
     if (!activeEp || !trimmed) return;
     setSelectedModel(trimmed);
     void setEndpointDefaultModel(activeEp.id, trimmed);
+  };
+
+  const handleSelectHarnessModel = (m: HarnessModelInfo) => {
+    if (!activeHarness || m.disabled) return;
+    const levels = m.reasoning_levels ?? [];
+    const hasOverrides = levels.some((r) => Boolean(r.model_id_override));
+    if (hasOverrides && levels.length > 0) {
+      const preferred =
+        levels.find((r) => r.value === effectiveReasoning) ??
+        levels.find((r) => r.value === m.default_reasoning) ??
+        levels[0];
+      const concreteId = preferred.model_id_override ?? m.id;
+      void setHarnessModelAndReasoning(activeHarness.id, concreteId, preferred.value);
+      return;
+    }
+    if (m.supports_reasoning === false) {
+      void setHarnessModelAndReasoning(activeHarness.id, m.id, "auto");
+      return;
+    }
+    if (
+      levels.length > 0 &&
+      currentReasoning !== "auto" &&
+      !levels.some((r) => r.value === currentReasoning)
+    ) {
+      void setHarnessModelAndReasoning(activeHarness.id, m.id, "auto");
+      return;
+    }
+    setSelectedModel(m.id);
+    void setHarnessDefaultModel(activeHarness.id, m.id);
+  };
+
+  const handleSelectReasoning = (opt: DisplayReasoningOption) => {
+    if (activeHarness && opt.modelIdOverride) {
+      void setHarnessModelAndReasoning(activeHarness.id, opt.modelIdOverride, opt.value);
+      return;
+    }
+    void setSelectedReasoning(opt.value);
   };
 
   if (!activeHarness && !activeEp && !hasAnyHarnessInstalled) {
@@ -282,7 +469,17 @@ export function ModelPickerPopover({
   const trimmedSearch = search.trim();
   const hasExactMatch =
     trimmedSearch.length > 0 &&
-    allModels.some((m) => m.toLowerCase() === trimmedSearch.toLowerCase());
+    (activeHarness
+      ? harnessModelList.some(
+          (m) =>
+            m.id.toLowerCase() === trimmedSearch.toLowerCase() ||
+            (m.reasoning_levels?.some(
+              (r) => r.model_id_override?.toLowerCase() === trimmedSearch.toLowerCase(),
+            ) ?? false),
+        )
+      : endpointModelList.some((m) => m.toLowerCase() === trimmedSearch.toLowerCase()));
+
+  const visibleCount = activeHarness ? filteredHarnessModels.length : filteredEndpointModels.length;
 
   const triggerSourceName = activeHarness
     ? activeHarness.name
@@ -290,10 +487,14 @@ export function ModelPickerPopover({
       ? activeEp.name
       : "Внешний CLI";
   const triggerModelName = activeHarness
-    ? currentModel || "По умолчанию CLI"
+    ? matchedHarness
+      ? matchedHarness.model.display_name || matchedHarness.model.id
+      : currentModel || "По умолчанию CLI"
     : activeEp
       ? currentModel || "Выбрать модель"
       : "Выбрать harness";
+
+  const triggerReasonLabel = reasoningSupported ? reasoningShortLabel(effectiveReasoning) : "—";
 
   return (
     <>
@@ -304,7 +505,7 @@ export function ModelPickerPopover({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="Выбрать источник, модель и уровень размышлений"
-        title={`${triggerSourceName} · ${triggerModelName} · Размышления: ${reasoningShortLabel(currentReasoning)}`}
+        title={`${triggerSourceName} · ${currentModel || triggerModelName} · Размышления: ${triggerReasonLabel}`}
         onClick={() => {
           setOpen((v) => !v);
           setSearch("");
@@ -316,10 +517,10 @@ export function ModelPickerPopover({
         {!compact && <span className="mp-trig-sep">·</span>}
         <span className="mp-trig-model">{triggerModelName}</span>
         <span
-          className={`mp-trig-reason ${currentReasoning !== "auto" ? "custom" : ""}`}
+          className={`mp-trig-reason ${reasoningSupported && effectiveReasoning !== "auto" ? "custom" : ""}`}
           data-testid={`${testIdPrefix}-reasoning-badge`}
         >
-          {reasoningShortLabel(currentReasoning)}
+          {triggerReasonLabel}
         </span>
         <span className="mp-trig-caret" aria-hidden="true">
           {open ? "▴" : "▾"}
@@ -337,7 +538,7 @@ export function ModelPickerPopover({
             style={{
               top: coords?.top ?? 120,
               left: coords?.left ?? 24,
-              width: coords?.width ?? 680,
+              width: coords?.width ?? 700,
             }}
           >
             {/* Left column: API Endpoints + External Harnesses */}
@@ -440,7 +641,7 @@ export function ModelPickerPopover({
             <div className="mp-col mp-col-models">
               <div className="mp-col-head">
                 <span>
-                  Модели <span className="mp-count">({filteredModels.length})</span>
+                  Модели <span className="mp-count">({visibleCount})</span>
                 </span>
                 {activeHarness ? (
                   activeHarness.supports_model_listing && activeHarness.installed ? (
@@ -478,7 +679,16 @@ export function ModelPickerPopover({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && trimmedSearch) {
                       e.preventDefault();
-                      handleSelectModel(filteredModels[0] ?? trimmedSearch);
+                      if (activeHarness) {
+                        const firstEnabled = filteredHarnessModels.find((m) => !m.disabled);
+                        if (firstEnabled) {
+                          handleSelectHarnessModel(firstEnabled);
+                        } else {
+                          handleSelectRawModel(trimmedSearch);
+                        }
+                      } else {
+                        handleSelectRawModel(filteredEndpointModels[0] ?? trimmedSearch);
+                      }
                     }
                   }}
                   data-testid="mp-model-search"
@@ -501,7 +711,7 @@ export function ModelPickerPopover({
                     role="option"
                     aria-selected={!currentModel}
                     className={`mp-item ${!currentModel ? "active" : ""}`}
-                    onClick={() => handleSelectModel("")}
+                    onClick={() => handleSelectRawModel("")}
                     data-testid="mp-model-cli-default"
                   >
                     <span className="mp-item-title">По умолчанию CLI</span>
@@ -514,35 +724,78 @@ export function ModelPickerPopover({
                   <button
                     type="button"
                     className="mp-item mp-item-custom"
-                    onClick={() => handleSelectModel(trimmedSearch)}
+                    onClick={() => handleSelectRawModel(trimmedSearch)}
                     data-testid="mp-model-custom"
                   >
                     <span className="mp-item-title">Использовать «{trimmedSearch}»</span>
                     <span className="mp-item-meta">своя</span>
                   </button>
                 )}
-                {filteredModels.map((m) => {
-                  const isSelected = m === currentModel;
-                  const ctxLabel = fmtCtx(limitsMap[m]);
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`mp-item ${isSelected ? "active" : ""}`}
-                      onClick={() => handleSelectModel(m)}
-                      data-testid={`mp-model-${m}`}
-                    >
-                      <span className="mp-item-title mp-mono">{m}</span>
-                      <span className="mp-item-right">
-                        {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
-                        {isSelected && <span className="mp-check">✓</span>}
-                      </span>
-                    </button>
-                  );
-                })}
-                {filteredModels.length === 0 && !trimmedSearch && !activeHarness && (
+
+                {activeHarness
+                  ? filteredHarnessModels.map((m) => {
+                      const isSelected = matchedHarness?.model.id === m.id;
+                      const ctxLabel = fmtCtx(m.context_limit);
+                      const isDisabled = Boolean(m.disabled);
+                      const label = m.display_name || m.id;
+                      const titleText = isDisabled
+                        ? `${m.id} — недоступно на текущем тарифе${m.badge ? ` (${m.badge})` : ""}`
+                        : m.display_name
+                          ? `${m.display_name} (${m.id})`
+                          : m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          aria-disabled={isDisabled}
+                          disabled={isDisabled}
+                          title={titleText}
+                          className={`mp-item ${isSelected ? "active" : ""} ${isDisabled ? "disabled" : ""}`}
+                          onClick={() => handleSelectHarnessModel(m)}
+                          data-testid={`mp-model-${m.id}`}
+                        >
+                          <span
+                            className={`mp-item-title ${m.display_name ? "" : "mp-mono"}`}
+                          >
+                            {label}
+                          </span>
+                          <span className="mp-item-right">
+                            {m.badge && (
+                              <span className={`mp-plan-tag ${isDisabled ? "locked" : ""}`}>
+                                {m.badge}
+                              </span>
+                            )}
+                            {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
+                            {isSelected && <span className="mp-check">✓</span>}
+                          </span>
+                        </button>
+                      );
+                    })
+                  : filteredEndpointModels.map((m) => {
+                      const isSelected = m === currentModel;
+                      const ctxLabel = fmtCtx(limitsMap[m]);
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`mp-item ${isSelected ? "active" : ""}`}
+                          onClick={() => handleSelectRawModel(m)}
+                          data-testid={`mp-model-${m}`}
+                        >
+                          <span className="mp-item-title mp-mono">{m}</span>
+                          <span className="mp-item-right">
+                            {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
+                            {isSelected && <span className="mp-check">✓</span>}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                {visibleCount === 0 && !trimmedSearch && !activeHarness && (
                   <div className="mp-empty">
                     {activeEp
                       ? "Нажмите ↻, чтобы загрузить модели с API"
@@ -552,36 +805,45 @@ export function ModelPickerPopover({
               </div>
             </div>
 
-            {/* Right column: Reasoning / Thinking level */}
+            {/* Right column: Dynamic per-model Reasoning / Thinking level */}
             <div className="mp-col mp-col-reasoning">
               <div className="mp-col-head">
                 <span>Размышления</span>
               </div>
               <div className="mp-col-list" role="listbox" aria-label="Уровень размышлений">
-                {REASONING_OPTIONS.map((opt) => {
-                  const isSelected = currentReasoning === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`mp-reason-item ${isSelected ? "active" : ""}`}
-                      onClick={() => void setSelectedReasoning(opt.value)}
-                      data-testid={`mp-reasoning-${opt.value}`}
-                    >
-                      <div className="mp-reason-top">
-                        <strong>{opt.label}</strong>
-                        {isSelected && <span className="mp-check">✓</span>}
-                      </div>
-                      <span className="mp-reason-desc">{opt.desc}</span>
-                    </button>
-                  );
-                })}
+                {!reasoningSupported ? (
+                  <div className="mp-empty" data-testid="mp-reasoning-unsupported">
+                    Эта модель не поддерживает выбор уровня размышлений
+                  </div>
+                ) : (
+                  reasoningOptions.map((opt) => {
+                    const isSelected = effectiveReasoning === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`mp-reason-item ${isSelected ? "active" : ""}`}
+                        onClick={() => handleSelectReasoning(opt)}
+                        data-testid={`mp-reasoning-${opt.value}`}
+                      >
+                        <div className="mp-reason-top">
+                          <span className="mp-reason-label-wrap">
+                            <strong>{opt.label}</strong>
+                            {opt.isDefault && <span className="mp-default-tag">по умолч.</span>}
+                          </span>
+                          {isSelected && <span className="mp-check">✓</span>}
+                        </div>
+                        <span className="mp-reason-desc">{opt.desc}</span>
+                      </button>
+                    );
+                  })
+                )}
               </div>
               <div className="mp-proto-hint">
                 {activeHarness
-                  ? harnessReasoningHint(activeHarness.driver_kind)
+                  ? harnessReasoningHint(activeHarness, usesVariantId)
                   : activeEp
                     ? protocolReasoningHint(activeEp.protocol)
                     : "Выберите источник"}

@@ -10,25 +10,51 @@ use thiserror::Error;
 
 use crate::prompt::{ContextLine, PromptMode};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Reasoning {
     #[default]
     Auto,
     Off,
+    Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
+    Ultra,
 }
 
 impl Reasoning {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "off" => Self::Off,
+            "off" | "none" => Self::Off,
+            "minimal" | "min" => Self::Minimal,
             "low" => Self::Low,
-            "medium" => Self::Medium,
+            "medium" | "med" => Self::Medium,
             "high" => Self::High,
+            "xhigh" | "extra_high" | "extra-high" => Self::Xhigh,
+            "max" => Self::Max,
+            "ultra" => Self::Ultra,
             _ => Self::Auto,
+        }
+    }
+
+    /// Строгий парсер (не сводит неизвестные строки к `Auto`).
+    pub fn parse_strict(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
         }
     }
 
@@ -36,9 +62,13 @@ impl Reasoning {
         match self {
             Self::Auto => "auto",
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 }

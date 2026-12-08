@@ -154,6 +154,9 @@ fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_
         Reasoning::Off => {
             body["reasoning_effort"] = serde_json::json!("none");
         }
+        Reasoning::Minimal => {
+            body["reasoning_effort"] = serde_json::json!("minimal");
+        }
         Reasoning::Low => {
             body["reasoning_effort"] = serde_json::json!("low");
         }
@@ -162,6 +165,9 @@ fn chat_body(model: &str, prompt: &RefinePrompt, reasoning: Reasoning) -> serde_
         }
         Reasoning::High => {
             body["reasoning_effort"] = serde_json::json!("high");
+        }
+        Reasoning::Xhigh | Reasoning::Max | Reasoning::Ultra => {
+            body["reasoning_effort"] = serde_json::json!("xhigh");
         }
     }
     body

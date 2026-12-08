@@ -493,6 +493,9 @@ impl EndpointClient {
             Reasoning::Off => {
                 body["reasoning_effort"] = json!("none");
             }
+            Reasoning::Minimal => {
+                body["reasoning_effort"] = json!("minimal");
+            }
             Reasoning::Low => {
                 body["reasoning_effort"] = json!("low");
             }
@@ -501,6 +504,9 @@ impl EndpointClient {
             }
             Reasoning::High => {
                 body["reasoning_effort"] = json!("high");
+            }
+            Reasoning::Xhigh | Reasoning::Max | Reasoning::Ultra => {
+                body["reasoning_effort"] = json!("xhigh");
             }
         }
 
@@ -1218,9 +1224,10 @@ pub fn build_gemini_chat_body_with_reasoning(
                         "MINIMAL"
                     }
                 }
+                Reasoning::Minimal => "MINIMAL",
                 Reasoning::Low => "LOW",
                 Reasoning::Medium => "MEDIUM",
-                Reasoning::High => "HIGH",
+                Reasoning::High | Reasoning::Xhigh | Reasoning::Max | Reasoning::Ultra => "HIGH",
                 Reasoning::Auto => "MEDIUM",
             };
             if include_thoughts {
@@ -1231,9 +1238,10 @@ pub fn build_gemini_chat_body_with_reasoning(
         } else {
             let budget = match reasoning {
                 Reasoning::Off => 0,
+                Reasoning::Minimal => 1024,
                 Reasoning::Low => 2048,
                 Reasoning::Medium => 8192,
-                Reasoning::High => -1,
+                Reasoning::High | Reasoning::Xhigh | Reasoning::Max | Reasoning::Ultra => -1,
                 Reasoning::Auto => -1,
             };
             if include_thoughts {
@@ -1325,9 +1333,12 @@ pub fn build_anthropic_chat_body_with_reasoning(
 
     let thinking_budget: Option<i64> = match reasoning {
         Reasoning::Auto | Reasoning::Off => None,
+        Reasoning::Minimal => Some(1024),
         Reasoning::Low => Some(2048),
         Reasoning::Medium => Some(8192),
         Reasoning::High => Some(16384),
+        Reasoning::Xhigh => Some(24576),
+        Reasoning::Max | Reasoning::Ultra => Some(32768),
     };
     let max_tokens = thinking_budget.map(|b| b + 4096).unwrap_or(4096);
 

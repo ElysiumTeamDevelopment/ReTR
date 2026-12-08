@@ -165,7 +165,16 @@ export interface SessionStateOk {
 
 export type ModeMethod = "auto" | "manual";
 
-export type ReasoningMode = "auto" | "off" | "low" | "medium" | "high";
+export type ReasoningMode =
+  | "auto"
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
 
 export interface WindowSettings {
   w: number;
@@ -684,6 +693,23 @@ export interface HarnessDetectedInfo {
   strict_isolation: boolean;
   binary_override: string | null;
   supports_model_listing: boolean;
+}
+
+export interface HarnessReasoningOption {
+  value: ReasoningMode;
+  description?: string | null;
+  model_id_override?: string | null;
+}
+
+export interface HarnessModelInfo {
+  id: string;
+  display_name?: string | null;
+  context_limit?: number | null;
+  disabled?: boolean;
+  badge?: string | null;
+  supports_reasoning?: boolean | null;
+  reasoning_levels?: HarnessReasoningOption[];
+  default_reasoning?: ReasoningMode | null;
 }
 
 export interface HarnessesListOk {

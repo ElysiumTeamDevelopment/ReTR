@@ -749,36 +749,31 @@ async fn run_acp_turn(
         .await;
     }
 
-    if reasoning != Reasoning::Auto {
-        let effort = match reasoning {
-            Reasoning::Off => "low",
-            Reasoning::Low => "low",
-            Reasoning::Medium => "medium",
-            Reasoning::High => "high",
-            Reasoning::Auto => "medium",
-        };
-        let req_id = next_id;
-        next_id += 1;
-        let set_cfg = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/set_config_option",
-            "params": {
-                "sessionId": acp_session_id,
-                "configId": "reasoning_effort",
-                "value": effort,
-            }
-        });
-        let _ = write_ndjson(&mut stdin, &set_cfg).await;
-        let _ = wait_acp_response(
-            &mut lines,
-            &mut stdin,
-            req_id,
-            profile.strict_isolation,
-            acc,
-            &cancel,
-        )
-        .await;
+    if reasoning != Reasoning::Auto && profile.id != "antigravity" {
+        if let Some(effort) = map_codex_reasoning_effort(reasoning) {
+            let req_id = next_id;
+            next_id += 1;
+            let set_cfg = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": acp_session_id,
+                    "configId": "reasoning_effort",
+                    "value": effort,
+                }
+            });
+            let _ = write_ndjson(&mut stdin, &set_cfg).await;
+            let _ = wait_acp_response(
+                &mut lines,
+                &mut stdin,
+                req_id,
+                profile.strict_isolation,
+                acc,
+                &cancel,
+            )
+            .await;
+        }
     }
 
     // 3. session/prompt (на первом ходе передаём системные инструкции переводчика Ren'Py)
@@ -1108,7 +1103,7 @@ async fn run_claude_turn(
         args.push("--model".to_string());
         args.push(m.to_string());
     }
-    if let Some(eff) = map_reasoning_effort(reasoning) {
+    if let Some(eff) = map_claude_effort(reasoning) {
         args.push("--effort".to_string());
         args.push(eff.to_string());
     }
@@ -1348,7 +1343,7 @@ async fn run_codex_turn(
                 a.push("-m".to_string());
                 a.push(m.to_string());
             }
-            if let Some(eff) = map_reasoning_effort(reasoning) {
+            if let Some(eff) = map_codex_reasoning_effort(reasoning) {
                 a.push("-c".to_string());
                 a.push(format!("model_reasoning_effort=\"{eff}\""));
             }
@@ -1381,7 +1376,7 @@ async fn run_codex_turn(
                 a.push("-m".to_string());
                 a.push(m.to_string());
             }
-            if let Some(eff) = map_reasoning_effort(reasoning) {
+            if let Some(eff) = map_codex_reasoning_effort(reasoning) {
                 a.push("-c".to_string());
                 a.push(format!("model_reasoning_effort=\"{eff}\""));
             }
@@ -1608,9 +1603,12 @@ async fn run_pi_turn(
     if reasoning != Reasoning::Auto {
         let th = match reasoning {
             Reasoning::Off => "off",
+            Reasoning::Minimal => "minimal",
             Reasoning::Low => "low",
             Reasoning::Medium => "medium",
             Reasoning::High => "high",
+            Reasoning::Xhigh => "xhigh",
+            Reasoning::Max | Reasoning::Ultra => "max",
             Reasoning::Auto => "medium",
         };
         args.push("--thinking".to_string());
@@ -1781,12 +1779,26 @@ async fn parse_pi_event(v: &Value, pi_err: &mut Option<String>, acc: &mut TurnAc
     }
 }
 
-fn map_reasoning_effort(reasoning: Reasoning) -> Option<&'static str> {
+fn map_claude_effort(reasoning: Reasoning) -> Option<&'static str> {
     match reasoning {
         Reasoning::Auto | Reasoning::Off => None,
-        Reasoning::Low => Some("low"),
+        Reasoning::Minimal | Reasoning::Low => Some("low"),
         Reasoning::Medium => Some("medium"),
         Reasoning::High => Some("high"),
+        Reasoning::Xhigh => Some("xhigh"),
+        Reasoning::Max | Reasoning::Ultra => Some("max"),
+    }
+}
+
+fn map_codex_reasoning_effort(reasoning: Reasoning) -> Option<&'static str> {
+    match reasoning {
+        Reasoning::Auto | Reasoning::Off => None,
+        Reasoning::Minimal | Reasoning::Low => Some("low"),
+        Reasoning::Medium => Some("medium"),
+        Reasoning::High => Some("high"),
+        Reasoning::Xhigh => Some("xhigh"),
+        Reasoning::Max => Some("max"),
+        Reasoning::Ultra => Some("ultra"),
     }
 }
 

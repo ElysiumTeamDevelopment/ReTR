@@ -230,9 +230,10 @@ fn thinking_budget(reasoning: Reasoning) -> Option<i64> {
     match reasoning {
         Reasoning::Auto => None,
         Reasoning::Off => Some(0),
+        Reasoning::Minimal => Some(1024),
         Reasoning::Low => Some(2048),
         Reasoning::Medium => Some(8192),
-        Reasoning::High => Some(-1),
+        Reasoning::High | Reasoning::Xhigh | Reasoning::Max | Reasoning::Ultra => Some(-1),
     }
 }
 

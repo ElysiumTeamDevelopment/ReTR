@@ -611,7 +611,7 @@ describe("App (Stage 2 Compact M3)", () => {
         extra_args: [],
         strict_isolation: true,
         binary_override: null,
-        supports_model_listing: false,
+        supports_model_listing: true,
       },
       {
         id: "opencode",
@@ -653,7 +653,33 @@ describe("App (Stage 2 Compact M3)", () => {
       );
       return { harnesses, active_harness_id: activeHarnessId };
     });
-    apiMocks.retrHarnessListModels.mockResolvedValue(["anthropic/claude-sonnet-4-5", "openai/gpt-5"]);
+    apiMocks.retrHarnessListModels.mockResolvedValue([
+      {
+        id: "claude-sonnet-5-5",
+        display_name: "Sonnet 5.5",
+        context_limit: 1_000_000,
+        disabled: false,
+        supports_reasoning: true,
+        reasoning_levels: [
+          { value: "low" },
+          { value: "medium" },
+          { value: "high" },
+          { value: "xhigh" },
+          { value: "max" },
+        ],
+        default_reasoning: "medium",
+      },
+      {
+        id: "claude-opus-5-5",
+        display_name: "Opus 5.5",
+        context_limit: 1_000_000,
+        disabled: true,
+        badge: "Pro",
+        supports_reasoning: true,
+        reasoning_levels: [{ value: "low" }, { value: "high" }],
+        default_reasoning: "high",
+      },
+    ]);
 
     render(<App />);
 
@@ -672,13 +698,30 @@ describe("App (Stage 2 Compact M3)", () => {
       expect(apiMocks.retrHarnessSetActive).toHaveBeenCalledWith("claude_code"),
     );
 
-    // Trigger now displays CLI badge + Claude Code + sonnet
+    // Structured models render: enabled Sonnet 5.5 + dimmed disabled Opus 5.5 with Pro badge
     await waitFor(() =>
-      expect(screen.getByTestId("agent-model-picker-trigger").textContent).toContain("Claude Code"),
+      expect(screen.getByTestId("mp-model-claude-sonnet-5-5")).toBeInTheDocument(),
+    );
+    const disabledOpus = screen.getByTestId("mp-model-claude-opus-5-5") as HTMLButtonElement;
+    expect(disabledOpus.disabled).toBe(true);
+    expect(disabledOpus.textContent).toContain("Pro");
+
+    // Select Sonnet 5.5 and verify dynamic per-model reasoning levels (no "off", has "xhigh" & "max")
+    fireEvent.click(screen.getByTestId("mp-model-claude-sonnet-5-5"));
+    await waitFor(() =>
+      expect(screen.getByTestId("mp-reasoning-max")).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("mp-reasoning-off")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("mp-reasoning-xhigh"));
+
+    // Trigger now displays CLI badge + Claude Code + Sonnet 5.5 + XHigh
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-trigger").textContent).toContain("Sonnet 5.5"),
     );
     expect(screen.getByTestId("agent-model-picker-trigger").textContent).toContain("CLI");
+    expect(screen.getByTestId("agent-model-picker-reasoning-badge").textContent).toBe("XHigh");
 
-    // Sending a prompt routes via harnessId (not endpointId)
+    // Sending a prompt routes via harnessId (not endpointId) with selected model & reasoning
     const composer = screen.getByTestId("agent-composer-input");
     fireEvent.change(composer, { target: { value: "Проверь сцену intro" } });
     fireEvent.keyDown(composer, { key: "Enter", shiftKey: false });
@@ -686,7 +729,8 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(apiMocks.retrAgentSend.mock.calls[0]?.[2]).toMatchObject({
       endpointId: null,
       harnessId: "claude_code",
-      model: "sonnet",
+      model: "claude-sonnet-5-5",
+      reasoning: "xhigh",
     });
 
     // Open Settings -> External Harnesses tab, toggle strict isolation and save
