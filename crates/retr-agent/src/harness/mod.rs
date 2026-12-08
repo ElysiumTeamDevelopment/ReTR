@@ -4,9 +4,11 @@
 
 pub mod runner;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use retr_project::ProjectDb;
 use rpy_ai::Reasoning;
@@ -1218,6 +1220,529 @@ pub fn detect_unauthorized_disk_edits(db_path: &Path, tl_dir: &Path) -> Vec<Stri
     db.check_external_modifications(tl_dir).unwrap_or_default()
 }
 
+// ── Лимиты аккаунтов / Квоты и реальное контекстное окно внешних CLI ────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessQuotaInfo {
+    pub harness_id: String,
+    pub harness_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CodexRolloutTelemetry {
+    pub last_context_tokens: Option<i64>,
+    pub model_context_window: Option<i64>,
+    pub quota: Option<HarnessQuotaInfo>,
+}
+
+fn live_quota_cache() -> &'static Mutex<HashMap<String, HarnessQuotaInfo>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, HarnessQuotaInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_live_harness_quota(info: HarnessQuotaInfo) {
+    if let Ok(mut map) = live_quota_cache().lock() {
+        map.insert(info.harness_id.clone(), info);
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Определяет реальный `context_limit` модели внешнего CLI (из локального каталога или безопасного фолбэка).
+pub fn resolve_harness_model_context_limit(
+    profile: &HarnessProfile,
+    model_name: &str,
+) -> Option<i64> {
+    let trimmed = model_name.trim();
+    match profile.id.as_str() {
+        "codex" => {
+            let models = read_codex_local_models();
+            if !trimmed.is_empty() {
+                if let Some(lim) = models
+                    .iter()
+                    .find(|m| m.id == trimmed)
+                    .and_then(|m| m.context_limit)
+                {
+                    return Some(lim);
+                }
+            }
+            if let Some(lim) = models.first().and_then(|m| m.context_limit) {
+                return Some(lim);
+            }
+        }
+        "claude_code" => {
+            let models = read_claude_local_models();
+            if !trimmed.is_empty() {
+                if let Some(lim) = models
+                    .iter()
+                    .find(|m| m.id == trimmed)
+                    .and_then(|m| m.context_limit)
+                {
+                    return Some(lim);
+                }
+            }
+            if let Some(lim) = models
+                .iter()
+                .find(|m| !m.disabled)
+                .and_then(|m| m.context_limit)
+            {
+                return Some(lim);
+            }
+        }
+        _ => {}
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gemini-")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-opus-5")
+        || lower.contains("claude-haiku-5")
+        || lower.contains("claude-fable-5")
+        || lower.contains("claude-sonnet-4-6")
+        || lower.contains("claude-opus-4-")
+    {
+        Some(1_000_000)
+    } else if lower.contains("claude") {
+        Some(200_000)
+    } else if lower.contains("gpt-6.2-sol") || lower.contains("gpt-6.1-terra") {
+        Some(500_000)
+    } else if lower.contains("gpt-6") || lower.contains("gpt-5") {
+        Some(272_000)
+    } else {
+        None
+    }
+}
+
+fn format_window_label(window_minutes: i64) -> String {
+    if window_minutes >= 1440 && window_minutes % 1440 == 0 {
+        format!("{}д", window_minutes / 1440)
+    } else if window_minutes >= 60 && window_minutes % 60 == 0 {
+        format!("{}ч", window_minutes / 60)
+    } else {
+        format!("{window_minutes}м")
+    }
+}
+
+fn title_case_plan(raw: &str) -> String {
+    let mut chars = raw.trim().chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn parse_codex_token_count_line(line: &str, updated_at: i64) -> Option<CodexRolloutTelemetry> {
+    if !line.contains("\"token_count\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let payload = v.get("payload")?;
+    if payload.get("type").and_then(|s| s.as_str()) != Some("token_count") {
+        return None;
+    }
+    let last_context_tokens = payload
+        .pointer("/info/last_token_usage/total_tokens")
+        .and_then(|n| n.as_i64())
+        .or_else(|| {
+            let inp = payload
+                .pointer("/info/last_token_usage/input_tokens")
+                .and_then(|n| n.as_i64())?;
+            let out = payload
+                .pointer("/info/last_token_usage/output_tokens")
+                .and_then(|n| n.as_i64())
+                .unwrap_or(0);
+            Some(inp + out)
+        });
+    let model_context_window = payload
+        .pointer("/info/model_context_window")
+        .and_then(|n| n.as_i64())
+        .filter(|&n| n > 0);
+
+    let quota = payload.get("rate_limits").and_then(|rl| {
+        if rl.is_null() {
+            return None;
+        }
+        let mut windows = Vec::new();
+        for key in ["primary", "secondary"] {
+            if let Some(w) = rl.get(key).filter(|x| x.is_object()) {
+                let used = w.get("used_percent").and_then(|n| n.as_f64());
+                let mins = w
+                    .get("window_minutes")
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(if key == "primary" { 300 } else { 10080 });
+                let resets_at = w.get("resets_at").and_then(|n| n.as_i64());
+                if used.is_some() {
+                    windows.push(QuotaWindow {
+                        label: format!("{} лимит", format_window_label(mins)),
+                        used_percent: used.map(|u| u.clamp(0.0, 100.0)),
+                        resets_at,
+                        detail: None,
+                    });
+                }
+            }
+        }
+        if let Some(cred) = rl.get("credits").filter(|x| x.is_object()) {
+            let unlimited = cred
+                .get("unlimited")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let has_credits = cred
+                .get("has_credits")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let balance = cred
+                .get("balance")
+                .and_then(|s| s.as_str())
+                .unwrap_or("0")
+                .trim();
+            if unlimited {
+                windows.push(QuotaWindow {
+                    label: "Кредиты".into(),
+                    used_percent: None,
+                    resets_at: None,
+                    detail: Some("безлимит".into()),
+                });
+            } else if has_credits && balance != "0" && !balance.is_empty() {
+                windows.push(QuotaWindow {
+                    label: "Кредиты".into(),
+                    used_percent: None,
+                    resets_at: None,
+                    detail: Some(balance.to_string()),
+                });
+            }
+        }
+        let plan = rl
+            .get("plan_type")
+            .and_then(|s| s.as_str())
+            .map(title_case_plan)
+            .filter(|s| !s.is_empty());
+        if windows.is_empty() && plan.is_none() {
+            return None;
+        }
+        Some(HarnessQuotaInfo {
+            harness_id: "codex".into(),
+            harness_name: "OpenAI Codex".into(),
+            plan,
+            windows,
+            note: None,
+            updated_at: Some(updated_at),
+        })
+    });
+
+    Some(CodexRolloutTelemetry {
+        last_context_tokens,
+        model_context_window,
+        quota,
+    })
+}
+
+fn find_codex_rollout_files(dir: &Path, thread_id: Option<&str>) -> Vec<(SystemTime, PathBuf)> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") {
+                continue;
+            }
+            if let Some(tid) = thread_id {
+                if !name.contains(tid) {
+                    continue;
+                }
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            files.push((mtime, path));
+        }
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files
+}
+
+/// Читает локальную телеметрию (последний `token_count` и `rate_limits`) из `~/.codex/sessions/**/rollout-*.jsonl`
+/// без чтения секретов или `auth.json`.
+pub fn read_codex_rollout_telemetry(thread_id: Option<&str>) -> Option<CodexRolloutTelemetry> {
+    let codex_dir = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join(".codex")))?;
+    let sessions_dir = codex_dir.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    read_codex_rollout_telemetry_from_dir(&sessions_dir, thread_id)
+}
+
+fn read_codex_rollout_telemetry_from_dir(
+    sessions_dir: &Path,
+    thread_id: Option<&str>,
+) -> Option<CodexRolloutTelemetry> {
+    let files = find_codex_rollout_files(sessions_dir, thread_id);
+    for (mtime, path) in files.into_iter().take(5) {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let ts = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_else(|_| now_unix_secs());
+        for line in raw.lines().rev() {
+            if let Some(tel) = parse_codex_token_count_line(line, ts) {
+                if tel.quota.is_some() || tel.last_context_tokens.is_some() {
+                    return Some(tel);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_agy_usage_json(raw: &str) -> Option<HarnessQuotaInfo> {
+    let clean = strip_ansi(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let mut windows = Vec::new();
+    let plan = v
+        .get("plan")
+        .or_else(|| v.get("tier"))
+        .or_else(|| v.get("planName"))
+        .and_then(|s| s.as_str())
+        .map(title_case_plan)
+        .filter(|s| !s.is_empty());
+
+    let extract_item = |obj: &serde_json::Map<String, serde_json::Value>,
+                        fallback_label: Option<&str>|
+     -> Option<QuotaWindow> {
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("displayName"))
+            .or_else(|| obj.get("model"))
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("id"))
+            .and_then(|s| s.as_str())
+            .or(fallback_label)?
+            .trim()
+            .to_string();
+        let used_percent = obj
+            .get("usedPercent")
+            .or_else(|| obj.get("used_percent"))
+            .and_then(|n| n.as_f64())
+            .or_else(|| {
+                obj.get("remainingPercent")
+                    .or_else(|| obj.get("remaining_percent"))
+                    .and_then(|n| n.as_f64())
+                    .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
+            })
+            .or_else(|| {
+                obj.get("remainingFraction")
+                    .or_else(|| obj.get("remaining_fraction"))
+                    .and_then(|n| n.as_f64())
+                    .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))
+            })
+            .or_else(|| {
+                obj.get("usedFraction")
+                    .or_else(|| obj.get("used_fraction"))
+                    .and_then(|n| n.as_f64())
+                    .map(|f| (f * 100.0).clamp(0.0, 100.0))
+            });
+        let resets_at = obj
+            .get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .and_then(|n| n.as_i64());
+        let detail = obj
+            .get("resetTime")
+            .or_else(|| obj.get("reset_time"))
+            .or_else(|| obj.get("status"))
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string);
+        if used_percent.is_none() && detail.is_none() {
+            return None;
+        }
+        Some(QuotaWindow {
+            label,
+            used_percent: used_percent.map(|u| u.clamp(0.0, 100.0)),
+            resets_at,
+            detail,
+        })
+    };
+
+    let arr_opt = v
+        .as_array()
+        .or_else(|| v.get("quotas").and_then(|a| a.as_array()))
+        .or_else(|| v.get("models").and_then(|a| a.as_array()))
+        .or_else(|| v.get("buckets").and_then(|a| a.as_array()))
+        .or_else(|| v.get("windows").and_then(|a| a.as_array()));
+
+    if let Some(arr) = arr_opt {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                if let Some(w) = extract_item(obj, None) {
+                    windows.push(w);
+                }
+            }
+        }
+    } else if let Some(map) = v
+        .get("quotas")
+        .or_else(|| v.get("models"))
+        .and_then(|o| o.as_object())
+    {
+        for (k, val) in map {
+            if let Some(obj) = val.as_object() {
+                if let Some(w) = extract_item(obj, Some(k)) {
+                    windows.push(w);
+                }
+            }
+        }
+    }
+
+    if windows.is_empty() && plan.is_none() {
+        return None;
+    }
+    Some(HarnessQuotaInfo {
+        harness_id: "antigravity".into(),
+        harness_name: "Antigravity (agy)".into(),
+        plan,
+        windows,
+        note: None,
+        updated_at: Some(now_unix_secs()),
+    })
+}
+
+fn read_claude_local_usage_summary() -> Option<HarnessQuotaInfo> {
+    if let Ok(cache) = live_quota_cache().lock() {
+        if let Some(live) = cache.get("claude_code") {
+            return Some(live.clone());
+        }
+    }
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join(".claude")))?;
+    let raw = std::fs::read_to_string(claude_dir.join("stats-cache.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let last_day = v
+        .get("dailyModelTokens")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.last())?;
+    let date = last_day
+        .get("date")
+        .and_then(|s| s.as_str())
+        .unwrap_or("последний день");
+    let total_tokens: i64 = last_day
+        .get("tokensByModel")
+        .and_then(|o| o.as_object())
+        .map(|m| m.values().filter_map(|x| x.as_i64()).sum())
+        .unwrap_or(0);
+    let formatted_toks = if total_tokens >= 1_000_000 {
+        format!("{:.1}M ток.", total_tokens as f64 / 1_000_000.0)
+    } else if total_tokens >= 1_000 {
+        format!("{:.1}k ток.", total_tokens as f64 / 1_000.0)
+    } else {
+        format!("{total_tokens} ток.")
+    };
+    Some(HarnessQuotaInfo {
+        harness_id: "claude_code".into(),
+        harness_name: "Claude Code".into(),
+        plan: None,
+        windows: vec![QuotaWindow {
+            label: format!("Активность ({date})"),
+            used_percent: None,
+            resets_at: None,
+            detail: Some(formatted_toks),
+        }],
+        note: Some("Живые % лимита обновятся после хода в Claude Code".into()),
+        updated_at: Some(now_unix_secs()),
+    })
+}
+
+/// Собирает актуальные лимиты аккаунтов / квоты по установленным внешним CLI (без чтения секретов).
+pub async fn fetch_harness_quotas(saved: &[HarnessProfile]) -> Vec<HarnessQuotaInfo> {
+    let profiles = merge_with_default_harnesses(saved);
+    let mut out = Vec::new();
+
+    // 1. Codex — мгновенно из локального rollout-лога (5ч + 7д лимиты + план)
+    if let Some(codex_prof) = profiles.iter().find(|p| p.id == "codex") {
+        if resolve_harness_binary(codex_prof).is_some() {
+            if let Some(tel) = read_codex_rollout_telemetry(None) {
+                if let Some(q) = tel.quota {
+                    out.push(q);
+                }
+            }
+        }
+    }
+
+    // 2. Claude Code — живой rate_limit_event (если был ход) или локальный stats-cache.json
+    if let Some(cc_prof) = profiles.iter().find(|p| p.id == "claude_code") {
+        if resolve_harness_binary(cc_prof).is_some() {
+            if let Some(q) = read_claude_local_usage_summary() {
+                out.push(q);
+            }
+        }
+    }
+
+    // 3. Antigravity — штатная команда `agy usage --json`
+    if let Some(agy_prof) = profiles.iter().find(|p| p.id == "antigravity") {
+        if let Some(bin) = resolve_harness_binary(agy_prof) {
+            let mut cmd = build_cli_command(&bin, &["usage".into(), "--json".into()]);
+            cmd.stdin(Stdio::null());
+            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+                let stdout = String::from_utf8_lossy(&res.stdout);
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                if combined_lower.contains("please sign in") {
+                    out.push(HarnessQuotaInfo {
+                        harness_id: "antigravity".into(),
+                        harness_name: "Antigravity (agy)".into(),
+                        plan: None,
+                        windows: Vec::new(),
+                        note: Some("Требуется вход через `agy` в терминале".into()),
+                        updated_at: Some(now_unix_secs()),
+                    });
+                } else if let Some(q) = parse_agy_usage_json(&stdout) {
+                    out.push(q);
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1881,29 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
         assert!(claude_models[2].disabled);
         assert_eq!(claude_models[2].badge.as_deref(), Some("Pro"));
         assert!(!claude_models.iter().any(|m| m.id == "sonnet"));
+
+        // Парсер локальной телеметрии и квот Codex (из rollout JSONL)
+        let codex_line = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":48366},"model_context_window":828400},"rate_limits":{"plan_type":"plus","primary":{"used_percent":3.0,"window_minutes":300,"resets_at":1796777769},"secondary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1796930336}}}}"#;
+        let tel = parse_codex_token_count_line(codex_line, 1000).unwrap();
+        assert_eq!(tel.last_context_tokens, Some(48_366));
+        assert_eq!(tel.model_context_window, Some(828_400));
+        let q = tel.quota.unwrap();
+        assert_eq!(q.plan.as_deref(), Some("Plus"));
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].label, "5ч лимит");
+        assert_eq!(q.windows[0].used_percent, Some(3.0));
+        assert_eq!(q.windows[1].label, "7д лимит");
+        assert_eq!(q.windows[1].used_percent, Some(12.0));
+
+        // Парсер JSON квот `agy usage --json`
+        let agy_q = parse_agy_usage_json(
+            r#"{"plan":"pro","quotas":[{"label":"Gemini 4 Neon","remainingPercent":82}]}"#,
+        )
+        .unwrap();
+        assert_eq!(agy_q.plan.as_deref(), Some("Pro"));
+        assert_eq!(agy_q.windows.len(), 1);
+        assert_eq!(agy_q.windows[0].used_percent, Some(18.0));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

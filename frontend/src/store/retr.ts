@@ -20,6 +20,7 @@ import type {
   HarnessDetectedInfo,
   HarnessModelInfo,
   HarnessProfile,
+  HarnessQuotaInfo,
   JobFinishedPayload,
   JobProgressPayload,
   MergeScope,
@@ -177,6 +178,8 @@ interface RetrState {
   harnessModels: Record<string, HarnessModelInfo[]>;
   harnessModelsLoading: Record<string, boolean>;
   harnessModelsError: Record<string, string | null>;
+  harnessQuotas: HarnessQuotaInfo[];
+  harnessQuotasLoading: boolean;
   selectedModel: string;
   selectedReasoning: ReasoningMode;
   compactingSessionId: number | null;
@@ -277,6 +280,7 @@ interface RetrState {
   setActiveHarness: (id: string | null) => Promise<void>;
   upsertHarness: (profile: HarnessProfile, opts?: { silent?: boolean }) => Promise<boolean>;
   fetchHarnessModels: (id: string, opts?: { silent?: boolean }) => Promise<HarnessModelInfo[]>;
+  loadHarnessQuotas: () => Promise<void>;
   setHarnessDefaultModel: (id: string, model: string) => Promise<boolean>;
   setHarnessReasoning: (id: string, reasoning: ReasoningMode) => Promise<boolean>;
   setHarnessModelAndReasoning: (
@@ -382,6 +386,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   harnessModels: {},
   harnessModelsLoading: {},
   harnessModelsError: {},
+  harnessQuotas: [],
+  harnessQuotasLoading: false,
   selectedModel: "",
   selectedReasoning: "auto",
   compactingSessionId: null,
@@ -1539,6 +1545,16 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     }
   },
 
+  loadHarnessQuotas: async () => {
+    set({ harnessQuotasLoading: true });
+    try {
+      const quotas = await api.retrHarnessQuotas();
+      set({ harnessQuotas: quotas, harnessQuotasLoading: false });
+    } catch {
+      set({ harnessQuotasLoading: false });
+    }
+  },
+
   setHarnessDefaultModel: async (id, model) => {
     const trimmed = model.trim();
     const h = get().harnesses.find((x) => x.id === id);
@@ -1783,8 +1799,15 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     const chosenModel = activeHarnessId
       ? (get().selectedModel || activeHarness?.default_model || "").trim()
       : get().selectedModel || activeEp?.default_model || "";
+    const matchedHarnessModel = activeHarnessId
+      ? (get().harnessModels[activeHarnessId] ?? []).find(
+          (m) =>
+            m.id === chosenModel ||
+            (m.reasoning_levels?.some((r) => r.model_id_override === chosenModel) ?? false),
+        )
+      : null;
     const resolvedLimit = activeHarnessId
-      ? null
+      ? (matchedHarnessModel?.context_limit ?? null)
       : (activeEp?.context_limit ??
         (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null));
 
@@ -1843,8 +1866,15 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     const chosenModel = activeHarnessId
       ? (get().selectedModel || activeHarness?.default_model || "").trim()
       : get().selectedModel || activeEp?.default_model || "";
+    const matchedHarnessModel = activeHarnessId
+      ? (get().harnessModels[activeHarnessId] ?? []).find(
+          (m) =>
+            m.id === chosenModel ||
+            (m.reasoning_levels?.some((r) => r.model_id_override === chosenModel) ?? false),
+        )
+      : null;
     const resolvedLimit = activeHarnessId
-      ? null
+      ? (matchedHarnessModel?.context_limit ?? null)
       : (activeEp?.context_limit ??
         (activeId ? get().endpointModelLimits[activeId]?.[chosenModel] ?? null : null));
     try {
@@ -2359,6 +2389,9 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         void get().reloadEntries();
         void get().loadBible();
         void get().loadQaRules();
+        if (get().activeHarnessId) {
+          void get().loadHarnessQuotas();
+        }
         break;
       }
       case "error":

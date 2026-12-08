@@ -29,6 +29,7 @@ import type {
   GlossaryTermInput,
   HarnessModelInfo,
   HarnessProfile,
+  HarnessQuotaInfo,
   HarnessesListOk,
   InlineEditResult,
   InsertOk,
@@ -365,6 +366,7 @@ export const api = {
   retrHarnessSetActive: (id: string | null) =>
     call<HarnessesListOk>("retr_harness_set_active", { id }),
   retrHarnessListModels: (id: string) => call<HarnessModelInfo[]>("retr_harness_list_models", { id }),
+  retrHarnessQuotas: () => call<HarnessQuotaInfo[]>("retr_harness_quotas"),
 
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
     call<QaResolveResult>("retr_resolve_qa_issue", {

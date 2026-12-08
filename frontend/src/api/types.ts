@@ -717,6 +717,22 @@ export interface HarnessesListOk {
   active_harness_id: string | null;
 }
 
+export interface QuotaWindow {
+  label: string;
+  used_percent?: number | null;
+  resets_at?: number | null;
+  detail?: string | null;
+}
+
+export interface HarnessQuotaInfo {
+  harness_id: string;
+  harness_name: string;
+  plan?: string | null;
+  windows: QuotaWindow[];
+  note?: string | null;
+  updated_at?: number | null;
+}
+
 export type QaAction = "ignore" | "resolved" | "needs_human_review";
 
 export interface QaResolutionRow {

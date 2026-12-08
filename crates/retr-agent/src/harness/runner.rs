@@ -17,8 +17,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{
-    build_cli_command, detect_unauthorized_disk_edits, prepare_sandbox_dir, resolve_harness_binary,
-    HarnessProfile,
+    build_cli_command, detect_unauthorized_disk_edits, prepare_sandbox_dir,
+    read_codex_rollout_telemetry, record_live_harness_quota, resolve_harness_binary,
+    resolve_harness_model_context_limit, HarnessProfile, HarnessQuotaInfo, QuotaWindow,
 };
 use crate::prompts::SYSTEM_PROMPT_TRANSLATOR;
 use crate::{AgentError, AgentEvent, DriverKind, EntryAttachment};
@@ -32,6 +33,8 @@ pub struct HarnessTurnOutput {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub cache_read_tokens: i64,
+    pub context_used: Option<i64>,
+    pub context_limit: Option<i64>,
     pub duration_ms: u64,
 }
 
@@ -44,6 +47,8 @@ struct TurnAccumulator<'a> {
     tokens_in: i64,
     tokens_out: i64,
     cache_read_tokens: i64,
+    context_used: Option<i64>,
+    context_limit: i64,
 }
 
 impl<'a> TurnAccumulator<'a> {
@@ -57,6 +62,8 @@ impl<'a> TurnAccumulator<'a> {
             tokens_in: 0,
             tokens_out: 0,
             cache_read_tokens: 0,
+            context_used: None,
+            context_limit: 200_000,
         }
     }
 
@@ -173,15 +180,18 @@ impl<'a> TurnAccumulator<'a> {
     }
 
     async fn emit_usage(&self) {
-        if self.tokens_in > 0 || self.tokens_out > 0 {
+        if self.tokens_in > 0 || self.tokens_out > 0 || self.context_used.is_some() {
+            let ctx_used = self
+                .context_used
+                .unwrap_or(self.tokens_in + self.tokens_out);
             let _ = self
                 .events_tx
                 .send(AgentEvent::UsageUpdate {
                     session_id: self.session_id,
                     tokens_in: self.tokens_in,
                     tokens_out: self.tokens_out,
-                    context_used: self.tokens_in + self.tokens_out,
-                    context_limit: 200_000,
+                    context_used: ctx_used,
+                    context_limit: self.context_limit,
                     cache_read_tokens: self.cache_read_tokens,
                 })
                 .await;
@@ -202,6 +212,7 @@ impl ExternalHarnessRunner {
         profile: HarnessProfile,
         model_override: Option<String>,
         reasoning_override: Option<Reasoning>,
+        context_limit_override: Option<i64>,
         session_id: i64,
         user_prompt: String,
         attachments: Vec<EntryAttachment>,
@@ -216,6 +227,9 @@ impl ExternalHarnessRunner {
             .unwrap_or(profile.default_model.trim())
             .to_string();
         let reasoning = reasoning_override.unwrap_or(profile.reasoning);
+        let resolved_ctx_limit = context_limit_override
+            .filter(|&v| v > 0)
+            .or_else(|| resolve_harness_model_context_limit(&profile, &model_name));
 
         let (prompt, atts, run_id, prev_external_sid) = {
             let db = ProjectDb::open(db_path)?;
@@ -398,17 +412,21 @@ impl ExternalHarnessRunner {
                     );
                 }
                 db.finish_agent_run(run_id, "completed", out.tokens_in, out.tokens_out)?;
+                let eff_ctx_used = out.context_used.or_else(|| {
+                    if out.tokens_in > 0 {
+                        Some(out.tokens_in + out.tokens_out)
+                    } else {
+                        None
+                    }
+                });
+                let eff_ctx_limit = out.context_limit.or(resolved_ctx_limit);
                 db.update_chat_session_telemetry(
                     session_id,
                     "idle",
                     out.tokens_in,
                     out.tokens_out,
-                    if out.tokens_in > 0 {
-                        Some(out.tokens_in + out.tokens_out)
-                    } else {
-                        None
-                    },
-                    None,
+                    eff_ctx_used,
+                    eff_ctx_limit,
                 )?;
                 let _ = db.add_session_cache_read_tokens(session_id, out.cache_read_tokens);
                 let _ = events_tx
@@ -472,6 +490,12 @@ impl ExternalHarnessRunner {
 
         let started = Instant::now();
         let mut acc = TurnAccumulator::new(session_id, events_tx);
+        if let Some(lim) = resolve_harness_model_context_limit(
+            profile,
+            model_override.unwrap_or(profile.default_model.as_str()),
+        ) {
+            acc.context_limit = lim;
+        }
 
         let driver_res = match profile.driver_kind {
             DriverKind::Acp => {
@@ -546,6 +570,22 @@ impl ExternalHarnessRunner {
         mcp_handle.shutdown();
         driver_res?;
 
+        // Для Codex подтягиваем точный `last_token_usage` и `model_context_window` из локального rollout-лога,
+        // чтобы контекстное окно показывало реальное заполнение, а не сумму всех промежуточных tool-шагов.
+        if profile.driver_kind == DriverKind::Codex {
+            if let Some(tel) = read_codex_rollout_telemetry(acc.external_session_id.as_deref()) {
+                if let Some(last_ctx) = tel.last_context_tokens {
+                    acc.context_used = Some(last_ctx);
+                }
+                if let Some(win) = tel.model_context_window {
+                    acc.context_limit = win;
+                }
+                if let Some(q) = tel.quota {
+                    record_live_harness_quota(q);
+                }
+            }
+        }
+
         acc.emit_usage().await;
 
         Ok(HarnessTurnOutput {
@@ -555,6 +595,8 @@ impl ExternalHarnessRunner {
             tokens_in: acc.tokens_in,
             tokens_out: acc.tokens_out,
             cache_read_tokens: acc.cache_read_tokens,
+            context_used: acc.context_used,
+            context_limit: Some(acc.context_limit),
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -1277,6 +1319,54 @@ async fn parse_claude_stream_event(
                         .await;
                     }
                 }
+            }
+        }
+        "rate_limit_event" => {
+            if let Some(info) = v.get("rate_limit_info").and_then(|x| x.as_object()) {
+                let status = info
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("allowed");
+                let rl_type = info
+                    .get("rateLimitType")
+                    .or_else(|| info.get("rate_limit_type"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Лимит");
+                let used = info
+                    .get("utilization")
+                    .and_then(|n| n.as_f64())
+                    .map(|u| if u <= 1.0 { u * 100.0 } else { u }.clamp(0.0, 100.0));
+                let resets_at = info
+                    .get("resetsAt")
+                    .or_else(|| info.get("resets_at"))
+                    .and_then(|n| n.as_i64());
+                let label = match rl_type {
+                    "five_hour" => "5ч лимит".to_string(),
+                    "seven_day" => "7д лимит".to_string(),
+                    other => other.replace('_', " "),
+                };
+                record_live_harness_quota(HarnessQuotaInfo {
+                    harness_id: "claude_code".into(),
+                    harness_name: "Claude Code".into(),
+                    plan: None,
+                    windows: vec![QuotaWindow {
+                        label,
+                        used_percent: used,
+                        resets_at,
+                        detail: if used.is_none() {
+                            Some(status.to_string())
+                        } else {
+                            None
+                        },
+                    }],
+                    note: None,
+                    updated_at: Some(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                    ),
+                });
             }
         }
         "result" => {

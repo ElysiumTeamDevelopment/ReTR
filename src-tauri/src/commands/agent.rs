@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
-    detect_harnesses, list_harness_models, merge_with_default_harnesses, AgentEvent,
-    AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver, EntryAttachment,
-    ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
-    InlineEditRequest,
+    detect_harnesses, fetch_harness_quotas, list_harness_models, merge_with_default_harnesses,
+    AgentEvent, AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver,
+    EntryAttachment, ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
+    HarnessQuotaInfo, InlineEditRequest,
 };
 use retr_mcp::McpService;
 use retr_project::{
@@ -434,6 +434,14 @@ pub async fn retr_harness_list_models(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_quotas(
+    state: State<'_, AppState>,
+) -> Result<Vec<HarnessQuotaInfo>, AppError> {
+    let saved = lock(&state.settings).get().external_harnesses.clone();
+    Ok(fetch_harness_quotas(&saved).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn retr_endpoint_key_set(
     state: State<'_, AppState>,
     id: String,
@@ -806,6 +814,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
                     profile,
                     model_override: model,
                     reasoning_override: reasoning,
+                    context_limit: None,
                     attachments: Vec::new(),
                     reuse_user_message_id: Some(message_id),
                 },
@@ -1159,6 +1168,7 @@ struct HarnessTurnArgs {
     profile: HarnessProfile,
     model_override: Option<String>,
     reasoning_override: Option<Reasoning>,
+    context_limit: Option<i64>,
     attachments: Vec<EntryAttachment>,
     reuse_user_message_id: Option<i64>,
 }
@@ -1174,6 +1184,7 @@ fn spawn_harness_chat_turn<R: Runtime>(
         profile,
         model_override,
         reasoning_override,
+        context_limit,
         attachments,
         reuse_user_message_id,
     } = args;
@@ -1258,6 +1269,7 @@ fn spawn_harness_chat_turn<R: Runtime>(
             profile,
             model_override,
             reasoning_override,
+            context_limit,
             session_id,
             prompt,
             attachments,
@@ -1301,6 +1313,7 @@ pub async fn retr_agent_send<R: Runtime>(
                 profile,
                 model_override: model,
                 reasoning_override: reasoning,
+                context_limit,
                 attachments: attachments.unwrap_or_default(),
                 reuse_user_message_id: None,
             },
@@ -1365,6 +1378,7 @@ pub async fn retr_agent_retry<R: Runtime>(
                 profile,
                 model_override: model,
                 reasoning_override: reasoning,
+                context_limit,
                 attachments: Vec::new(),
                 reuse_user_message_id: Some(last_user.id),
             },
@@ -1455,6 +1469,7 @@ pub async fn retr_agent_build_bible<R: Runtime>(
                 profile,
                 model_override: model,
                 reasoning_override: reasoning,
+                context_limit: None,
                 attachments: Vec::new(),
                 reuse_user_message_id: None,
             },

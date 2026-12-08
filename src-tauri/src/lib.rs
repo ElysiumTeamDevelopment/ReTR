@@ -282,6 +282,7 @@ pub fn run() {
             commands::agent::retr_harness_upsert,
             commands::agent::retr_harness_set_active,
             commands::agent::retr_harness_list_models,
+            commands::agent::retr_harness_quotas,
             commands::agent::retr_resolve_qa_issue,
             commands::agent::retr_clear_qa_resolution,
             commands::agent::retr_list_qa_rules,

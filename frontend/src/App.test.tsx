@@ -89,6 +89,7 @@ const apiMocks = vi.hoisted(() => ({
   retrHarnessUpsert: vi.fn(),
   retrHarnessSetActive: vi.fn(),
   retrHarnessListModels: vi.fn(),
+  retrHarnessQuotas: vi.fn(),
   retrListSessions: vi.fn(),
   retrCreateSession: vi.fn(),
   retrRenameSession: vi.fn(),
@@ -184,6 +185,7 @@ beforeEach(() => {
     active_harness_id: null,
   });
   apiMocks.retrHarnessListModels.mockResolvedValue([]);
+  apiMocks.retrHarnessQuotas.mockResolvedValue([]);
   apiMocks.retrAgentSend.mockResolvedValue(undefined);
   apiMocks.retrListSessions.mockResolvedValue([
     {
@@ -295,6 +297,8 @@ beforeEach(() => {
     harnessModels: {},
     harnessModelsLoading: {},
     harnessModelsError: {},
+    harnessQuotas: [],
+    harnessQuotasLoading: false,
     selectedModel: "",
     selectedReasoning: "auto",
     sessions: [],
@@ -844,5 +848,61 @@ describe("App (Stage 2 Compact M3)", () => {
     await waitFor(() => expect(screen.getByTestId("sidebar-batch-job-7")).toBeInTheDocument());
     expect(screen.getByTestId("sidebar-batch-job-7").textContent).toContain("Агент");
     expect(screen.getByTestId("sidebar-batch-worker-20").textContent).toContain("day1.rpy");
+  });
+
+  it("Floating HUD adapts context window to active harness model, shows active CLI source and account quotas", async () => {
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [
+        {
+          id: "codex",
+          name: "OpenAI Codex",
+          driver_kind: "codex",
+          installed: true,
+          binary_path: "C:/scoop/shims/codex.exe",
+          version: "0.174.0",
+          default_model: "gpt-6.2-sol",
+          reasoning: "low",
+          extra_args: [],
+          strict_isolation: true,
+          binary_override: null,
+          supports_model_listing: true,
+        },
+      ],
+      active_harness_id: "codex",
+    });
+    apiMocks.retrHarnessListModels.mockResolvedValue([
+      {
+        id: "gpt-6.2-sol",
+        display_name: "GPT-6.2-Sol",
+        context_limit: 500_000,
+        disabled: false,
+        supports_reasoning: true,
+        reasoning_levels: [{ value: "low" }, { value: "high" }],
+        default_reasoning: "low",
+      },
+    ]);
+    apiMocks.retrHarnessQuotas.mockResolvedValue([
+      {
+        harness_id: "codex",
+        harness_name: "OpenAI Codex",
+        plan: "Plus",
+        windows: [
+          { label: "5ч лимит", used_percent: 3, resets_at: Math.floor(Date.now() / 1000) + 7200 },
+          { label: "7д лимит", used_percent: 12, resets_at: Math.floor(Date.now() / 1000) + 86400 },
+        ],
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("hud-toggle-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("hud-quota-codex")).toBeInTheDocument());
+    expect(screen.getByTestId("hud-active-source").textContent).toContain("OpenAI Codex");
+    expect(screen.getByTestId("hud-active-source").textContent).toContain("GPT-6.2-Sol");
+    expect(screen.getByTestId("hud-ctx-value").textContent).toContain("500k");
+    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("Plus");
+    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("5ч лимит");
+    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("3%");
   });
 });
