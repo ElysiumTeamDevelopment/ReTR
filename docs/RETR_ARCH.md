@@ -622,8 +622,19 @@ ReTR проектируется так, чтобы **минимизироват�
   - `ClaudeCodeDriver` (**Claude Code** `claude -p --output-format stream-json --strict-mcp-config --tools ""` + `--effort` + `--resume`);
   - `CodexDriver` (**OpenAI Codex** `codex exec --json --sandbox read-only` + inline MCP HTTP config + `model_reasoning_effort` + `resume`);
   - `PiRpcDriver` (**pi** `pi -p --mode json --no-builtin-tools --no-context-files` + `.pi/mcp.json` + `--thinking` + `--session-id`);
-  - **`HarnessBatchWorker`** поверх общей очереди `batch_chunks` (переиспользование до 4 чанков на сессию + автоматическая пауза `rate_limited` и возобновление);
-  - автодетект установленных CLI в `PATH`, настройка пути/аргументов/строгой изоляции во вкладке «Внешние Harness'ы» и мгновенное переключение между API Endpoints и внешними Harness'ами в едином 3-колоночном селекторе.
+  - **`BatchEngine v2` (файловые воркеры вместо 1 чата на 35 строк):** ✅
+    - пул параллельных долгоживущих воркеров (**1 воркер = 1 файл** с переиспользованием при *Пауза → Продолжить*);
+    - два режима (`BatchMode`): **Потоковый конвейер (`pipeline`)** с горячим KV-кэшем (статичный `System` + Библия на файл, мульти-ходовая история пачками ~70 строк, скользящее окно с учётом `pending_staged`, мягкий сброс контекста на ~55%) и **Автономный агент на файл (`autonomous_agent`)** поверх ReTR MCP (по умолчанию для внешних CLI);
+    - **бесплатный TM pre-fill** (100%-совпадения из памяти переводов, прошедшие QA, проставляются до вызова LLM);
+    - сгруппированные сворачиваемые карточки **«Батч-задачи»** в сайдбаре (с файловыми воркерами внутри) и поповер настройки запуска батча;
+  - **Автодетект, структурированные каталоги моделей и динамические уровни размышлений:** ✅
+    - автодетект установленных CLI в `PATH` (включая разворачивание npm `.cmd`-шимов `pi.cmd → node.exe + cli.js` на Windows), настройка пути/аргументов/строгой изоляции во вкладке «Внешние Harness'ы»;
+    - структурированный `HarnessModelInfo` и расширенный `Reasoning` (`auto | off | minimal | low | medium | high | xhigh | max | ultra`): реальные `supported_reasoning_levels` / `effort_levels` и контекстные окна для Codex / Claude Code / `pi`, схлопывание дубликатов `agy` по `model_id_override`, приглушённые недоступные по тарифу модели Claude Code с бейджами (`Pro`, `Pro, Max, or Ultra`);
+    - MCP-аннотации инструментов (`readOnlyHint` / `destructiveHint: false` / `openWorldHint: false`) и `approval_policy="never"` для `codex exec` при сохранённом `--sandbox read-only`;
+  - **Живой `FloatingHud` и лимиты аккаунтов (`retr_harness_quotas`):** ✅
+    - контекстное окно в HUD динамически подстраивается под реальный `context_limit` выбранной модели (плюс точный `last_token_usage` и `model_context_window` из локального rollout-лога Codex);
+    - нижняя карточка HUD отражает реально активный CLI Harness или API Endpoint;
+    - блок **«Лимиты аккаунтов»** без чтения секретов: 5ч/7д лимиты и план Codex из локального rollout-лога, `agy usage --json` (`command.data.groups[].buckets[]` с обратным отсчётом до `reset_time`) для Antigravity, перехват `rate_limit_event` и локальная статистика для Claude Code.
 - Полноценная интеграция с **Ren'Py SDK / рантаймом игры** (§3.3): `▶ Run Game` на целевом языке, `Jump to Label`, `Hot Reload` при `Sync to tl/`, запуск штатного `renpy lint` с выводом в панель QA, Tier-2 генерация `tl`.
 - Реализовать вкладку **Fan/Mod Prep**: сканер непереводимого хардкода, безопасная обёртка в `_()` через `rpy-core` с бэкапом, генератор `zz_retr_bootstrap.rpy` (активация языка + кириллические шрифты).
 - **Улучшения агентского рантайма, кэша промптов и контекста:** ✅
