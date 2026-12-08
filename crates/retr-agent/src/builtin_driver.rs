@@ -415,12 +415,13 @@ impl BuiltinApiDriver {
         let client = EndpointClient::new(endpoint.clone(), api_key.clone());
         let tools = tool_definitions();
         let session_key = format!("chat_session:{session_id}");
+        let turn_started = std::time::Instant::now();
         let mut total_in = 0i64;
         let mut total_out = 0i64;
         let mut total_cache_read = 0i64;
         let mut last_context_used = 0i64;
         let mut final_text = String::new();
-        // Хронологические блоки ответа: текст и вызовы инструментов ровно в том порядке, в каком они происходили.
+        // Хронологические блоки ответа: рассуждения, текст и вызовы инструментов ровно в том порядке, в каком они происходили.
         let mut timeline_blocks: Vec<Value> = Vec::new();
         let mut last_call_sig: Option<String> = None;
         let mut repeated_sig_count: usize = 0;
@@ -444,9 +445,10 @@ impl BuiltinApiDriver {
                 }
 
                 let tx_delta = events_tx.clone();
+                let tx_reason = events_tx.clone();
                 let resp = tokio::select! {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                    r = client.chat_stream(
+                    r = client.chat_stream_with_reasoning(
                         Some(&model_name),
                         &llm_messages,
                         &tools,
@@ -454,6 +456,12 @@ impl BuiltinApiDriver {
                             let _ = tx_delta.try_send(AgentEvent::TextDelta {
                                 session_id,
                                 delta: delta.to_string(),
+                            });
+                        },
+                        |reasoning_delta| {
+                            let _ = tx_reason.try_send(AgentEvent::ReasoningDelta {
+                                session_id,
+                                delta: reasoning_delta.to_string(),
                             });
                         },
                     ) => r?,
@@ -475,6 +483,13 @@ impl BuiltinApiDriver {
                         cache_read_tokens: total_cache_read,
                     })
                     .await;
+
+                if !resp.reasoning.trim().is_empty() {
+                    timeline_blocks.push(json!({
+                        "type": "reasoning",
+                        "text": resp.reasoning,
+                    }));
+                }
 
                 if !resp.text.trim().is_empty() {
                     if !final_text.is_empty() && !final_text.ends_with('\n') {
@@ -581,20 +596,19 @@ impl BuiltinApiDriver {
         }
         .await;
 
+        let duration_ms = turn_started.elapsed().as_millis() as u64;
         let db = ProjectDb::open(db_path)?;
         match loop_res {
             Ok(()) => {
-                let tools_json = if timeline_blocks.is_empty() {
-                    None
-                } else {
-                    Some(
-                        serde_json::to_string(&json!({
-                            "version": 2,
-                            "blocks": timeline_blocks,
-                        }))
-                        .unwrap_or_default(),
-                    )
-                };
+                let tools_json = Some(
+                    serde_json::to_string(&json!({
+                        "version": 2,
+                        "duration_ms": duration_ms,
+                        "model": model_name,
+                        "blocks": timeline_blocks,
+                    }))
+                    .unwrap_or_default(),
+                );
                 db.append_chat_message(
                     session_id,
                     Some(run_id),
@@ -645,6 +659,7 @@ impl BuiltinApiDriver {
                         session_id,
                         run_id,
                         final_text: final_text.clone(),
+                        duration_ms,
                     })
                     .await;
                 Ok(final_text)
@@ -796,6 +811,14 @@ fn summarize_tool_result(name: &str, val: &Value) -> String {
         "run_qa" => {
             let n = val["count"].as_u64().unwrap_or(0);
             format!("находок QA: {n}")
+        }
+        "spawn_subagent" => {
+            let model = val["model"].as_str().unwrap_or("subagent");
+            format!("субагент ({model})")
+        }
+        "start_batch_translate" => {
+            let chunks = val["total_chunks"].as_u64().unwrap_or(0);
+            format!("батч: {chunks} чанков")
         }
         _ => "ok".to_string(),
     }

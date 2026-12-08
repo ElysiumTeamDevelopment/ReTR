@@ -41,6 +41,17 @@ pub struct RecentProjectEntry {
     pub last_opened_at: i64,
 }
 
+/// Профиль маршрутизации модели для субагентов и батча (`fast` / `strong`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSlot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Reasoning>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -86,6 +97,12 @@ pub struct Settings {
     pub api_endpoints: Vec<ApiEndpoint>,
     /// ID активного API Endpoint для чата и батч-перевода.
     pub active_endpoint_id: Option<String>,
+    /// Слот быстрой/экономичной модели для `spawn_subagent(profile="fast")` и `start_batch_translate`.
+    pub subagent_fast_slot: ModelSlot,
+    /// Слот сильной модели для `spawn_subagent(profile="strong")`.
+    pub subagent_strong_slot: ModelSlot,
+    /// Разрешать ли агенту явно указывать произвольный настроенный `endpoint_id`/`model` при вызове субагента/батча.
+    pub subagent_allow_model_override: bool,
     pub window: WindowSettings,
 }
 
@@ -121,6 +138,9 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             api_endpoints: Vec::new(),
             active_endpoint_id: None,
+            subagent_fast_slot: ModelSlot::default(),
+            subagent_strong_slot: ModelSlot::default(),
+            subagent_allow_model_override: false,
             window: WindowSettings::default(),
         }
     }

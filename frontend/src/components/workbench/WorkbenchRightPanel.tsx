@@ -4,7 +4,7 @@ import { useRetrStore } from "../../store/retr";
 import {
   AgentTimeline,
   groupStreamBlocks,
-  parseMessageSegments,
+  parseMessageTimeline,
 } from "../agent/AgentTimelineBlocks";
 import { MarkdownMessage } from "../agent/MarkdownMessage";
 import { ModelPickerPopover } from "../agent/ModelPickerPopover";
@@ -444,10 +444,17 @@ export function WorkbenchRightPanel({
                   );
                 }
 
-                const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
+                const parsed = parseMessageTimeline(msg.content, msg.tool_calls_json);
                 return (
                   <div key={msg.id} className="msg-agent compact">
-                    <AgentTimeline segments={segments} compact />
+                    <AgentTimeline
+                      segments={parsed.segments}
+                      compact
+                      durationMs={parsed.durationMs}
+                      createdAt={msg.created_at}
+                      model={parsed.model}
+                      copyText={parsed.copyText}
+                    />
                   </div>
                 );
               })
@@ -458,6 +465,7 @@ export function WorkbenchRightPanel({
                 <AgentTimeline
                   segments={groupStreamBlocks(liveStream.blocks)}
                   compact
+                  isStreaming
                   streamingFallback="Агент работает…"
                 />
               </div>

@@ -7,7 +7,7 @@ import { IconBook, IconCheck, IconFolder, IconSync } from "../common/Icons";
 import {
   AgentTimeline,
   groupStreamBlocks,
-  parseMessageSegments,
+  parseMessageTimeline,
 } from "./AgentTimelineBlocks";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { ModelPickerPopover } from "./ModelPickerPopover";
@@ -712,10 +712,16 @@ export function AgentView() {
                 );
               }
 
-              const segments = parseMessageSegments(msg.content, msg.tool_calls_json);
+              const parsed = parseMessageTimeline(msg.content, msg.tool_calls_json);
               return (
                 <div key={msg.id} className="msg-agent">
-                  <AgentTimeline segments={segments} />
+                  <AgentTimeline
+                    segments={parsed.segments}
+                    durationMs={parsed.durationMs}
+                    createdAt={msg.created_at}
+                    model={parsed.model}
+                    copyText={parsed.copyText}
+                  />
                 </div>
               );
             })}
@@ -724,6 +730,7 @@ export function AgentView() {
               <div className="msg-agent" data-testid="agent-live-stream">
                 <AgentTimeline
                   segments={groupStreamBlocks(liveStream.blocks)}
+                  isStreaming
                   streamingFallback="Агент работает…"
                 />
               </div>

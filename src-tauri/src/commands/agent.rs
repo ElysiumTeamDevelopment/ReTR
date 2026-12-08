@@ -100,6 +100,119 @@ fn resolve_endpoint_and_key(
     Ok((ep, key))
 }
 
+struct RoutedEndpoint {
+    endpoint: ApiEndpoint,
+    api_key: Option<String>,
+    model_override: Option<String>,
+    note: Option<String>,
+}
+
+fn resolve_routed_endpoint(
+    state: &AppState,
+    parent_ep: &ApiEndpoint,
+    parent_key: Option<String>,
+    parent_model: Option<String>,
+    profile: Option<&str>,
+    req_endpoint_id: Option<&str>,
+    req_model: Option<&str>,
+) -> Result<RoutedEndpoint, AppError> {
+    let settings = lock(&state.settings).get().clone();
+    let clean_ep_id = req_endpoint_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_model = req_model.map(str::trim).filter(|s| !s.is_empty());
+    let mut note: Option<String> = None;
+
+    if clean_ep_id.is_some() || clean_model.is_some() {
+        if settings.subagent_allow_model_override {
+            let (endpoint, api_key) = if let Some(eid) = clean_ep_id {
+                resolve_endpoint_and_key(state, Some(eid))?
+            } else {
+                (parent_ep.clone(), parent_key)
+            };
+            let model_override = clean_model
+                .map(ToString::to_string)
+                .or_else(|| Some(endpoint.default_model.clone()));
+            return Ok(RoutedEndpoint {
+                endpoint,
+                api_key,
+                model_override,
+                note: None,
+            });
+        }
+        note = Some(
+            "Явный выбор endpoint_id/model отключён в Настройках — использован настроенный профиль."
+                .to_string(),
+        );
+    }
+
+    let slot = match profile
+        .map(str::trim)
+        .unwrap_or("same")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fast" => Some(&settings.subagent_fast_slot),
+        "strong" => Some(&settings.subagent_strong_slot),
+        _ => None,
+    };
+
+    if let Some(slot) = slot {
+        let slot_ep_id = slot
+            .endpoint_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let slot_model = slot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(eid) = slot_ep_id {
+            if let Ok((mut endpoint, api_key)) = resolve_endpoint_and_key(state, Some(eid)) {
+                if let Some(r) = slot.reasoning {
+                    endpoint.reasoning = r;
+                }
+                let model_override = slot_model
+                    .map(ToString::to_string)
+                    .or_else(|| Some(endpoint.default_model.clone()));
+                return Ok(RoutedEndpoint {
+                    endpoint,
+                    api_key,
+                    model_override,
+                    note,
+                });
+            }
+        } else if let Some(m) = slot_model {
+            let mut endpoint = parent_ep.clone();
+            if let Some(r) = slot.reasoning {
+                endpoint.reasoning = r;
+            }
+            return Ok(RoutedEndpoint {
+                endpoint,
+                api_key: parent_key,
+                model_override: Some(m.to_string()),
+                note,
+            });
+        } else if let Some(r) = slot.reasoning {
+            let mut endpoint = parent_ep.clone();
+            endpoint.reasoning = r;
+            return Ok(RoutedEndpoint {
+                endpoint,
+                api_key: parent_key,
+                model_override: parent_model,
+                note,
+            });
+        }
+    }
+
+    Ok(RoutedEndpoint {
+        endpoint: parent_ep.clone(),
+        api_key: parent_key,
+        model_override: parent_model,
+        note,
+    })
+}
+
 fn build_endpoints_list(state: &AppState) -> Result<EndpointsListOk, AppError> {
     let s = lock(&state.settings).get().clone();
     let mut out = Vec::with_capacity(s.api_endpoints.len());
@@ -645,6 +758,22 @@ fn spawn_chat_turn<R: Runtime>(
     let model_batch = model_override.clone();
     let db_batch = db_path.clone();
     let trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
+        let st = app_batch.state::<AppState>();
+        let RoutedEndpoint {
+            endpoint: target_ep,
+            api_key: target_key,
+            model_override: target_model,
+            note,
+        } = resolve_routed_endpoint(
+            &st,
+            &ep_batch,
+            key_batch.clone(),
+            model_batch.clone(),
+            req.profile.as_deref().or(Some("fast")),
+            req.endpoint_id.as_deref(),
+            req.model.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
         let cfg = BatchConfig {
             file_ids: req.file_ids,
@@ -652,29 +781,134 @@ fn spawn_chat_turn<R: Runtime>(
             only_untranslated: req.only_untranslated,
             ..Default::default()
         };
+        let effective_model = target_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&target_ep.default_model)
+            .to_string();
         let job = BatchEngine::create_job(
             &mut db,
             "builtin_api",
-            Some(&ep_batch.id),
-            model_batch.as_deref().or(Some(&ep_batch.default_model)),
+            Some(&target_ep.id),
+            Some(&effective_model),
             &cfg,
         )
         .map_err(|e| e.to_string())?;
-        let st = app_batch.state::<AppState>();
         spawn_batch_job_runner(
             &app_batch,
             &st,
             db_batch.clone(),
             job.id,
             Some(session_id),
-            ep_batch.clone(),
-            key_batch.clone(),
-            model_batch.clone(),
+            target_ep,
+            target_key,
+            target_model,
         );
-        serde_json::to_value(&job).map_err(|e| e.to_string())
+        let mut out = serde_json::to_value(&job).map_err(|e| e.to_string())?;
+        if let Some(n) = note {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("note".into(), serde_json::json!(n));
+            }
+        }
+        Ok(out)
     });
 
-    let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(trigger));
+    // Подключаем триггер `spawn_subagent` (без вложенных субагентов, с маршрутизацией по профилям fast/strong/same).
+    let app_sub = app.clone();
+    let ep_sub = endpoint.clone();
+    let key_sub = api_key.clone();
+    let model_sub = model_override.clone();
+    let db_sub = db_path.clone();
+    let cancel_sub = cancel.child_token();
+    let tx_sub = tx.clone();
+    let run_cfg_sub = run_cfg.clone();
+    let subagent_trigger = Arc::new(move |req: retr_mcp::SubagentTriggerRequest| {
+        let st = app_sub.state::<AppState>();
+        let RoutedEndpoint {
+            endpoint: target_ep,
+            api_key: target_key,
+            model_override: target_model,
+            note,
+        } = resolve_routed_endpoint(
+            &st,
+            &ep_sub,
+            key_sub.clone(),
+            model_sub.clone(),
+            req.profile.as_deref().or(Some("fast")),
+            req.endpoint_id.as_deref(),
+            req.model.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let effective_model = target_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&target_ep.default_model)
+            .to_string();
+
+        let child_session = {
+            let db = ProjectDb::open(&db_sub).map_err(|e| e.to_string())?;
+            db.create_chat_session(
+                req.title.trim(),
+                "subagent",
+                Some(session_id),
+                None,
+                None,
+                Some("builtin_api"),
+                Some(&target_ep.id),
+                Some(&effective_model),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let _ = tx_sub.try_send(AgentEvent::SubagentCreated {
+            parent_session_id: Some(session_id),
+            child_session_id: child_session.id,
+            title: child_session.title.clone(),
+        });
+
+        let child_mcp = Arc::new(McpService::from_db_path(db_sub.clone()));
+        let child_cfg = AgentRunConfig {
+            max_tool_turns: run_cfg_sub.max_tool_turns.min(60),
+            context_limit: target_ep.context_limit,
+            auto_compact_enabled: false,
+            auto_compact_threshold_pct: run_cfg_sub.auto_compact_threshold_pct,
+        };
+
+        let handle = tokio::runtime::Handle::current();
+        let child_result = handle
+            .block_on(BuiltinApiDriver::run_chat_turn_with_config(
+                &db_sub,
+                child_mcp,
+                target_ep.clone(),
+                target_key,
+                Some(effective_model.clone()),
+                child_session.id,
+                req.task,
+                Vec::new(),
+                None,
+                child_cfg,
+                tx_sub.clone(),
+                cancel_sub.clone(),
+            ))
+            .map_err(|e| e.to_string())?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "session_id": child_session.id,
+            "title": child_session.title,
+            "endpoint_id": target_ep.id,
+            "model": effective_model,
+            "result": child_result,
+            "note": note,
+        }))
+    });
+
+    let mcp = Arc::new(
+        McpService::from_db_path(db_path.clone())
+            .with_batch_trigger(trigger)
+            .with_subagent_trigger(subagent_trigger),
+    );
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = BuiltinApiDriver::run_chat_turn_with_config(

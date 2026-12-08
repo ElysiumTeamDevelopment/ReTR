@@ -5,6 +5,7 @@ import type {
   ApiEndpoint,
   ApiEndpointInfo,
   ApiProtocol,
+  ModelSlot,
   ReasoningMode,
 } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
@@ -699,10 +700,130 @@ export function SettingsDrawer() {
                   </div>
                 </div>
 
+                <div className="set-section-title" style={{ marginTop: 10 }}>
+                  Субагенты (`spawn_subagent`) и маршрутизация моделей
+                </div>
+                {(
+                  [
+                    {
+                      key: "subagent_fast_slot" as const,
+                      title: "Быстрая модель (profile: fast)",
+                      desc: "Используется для рутинных субагентов и фонового батч-перевода.",
+                    },
+                    {
+                      key: "subagent_strong_slot" as const,
+                      title: "Сильная модель (profile: strong)",
+                      desc: "Используется для сложных сцен, аудита Библии и QA-вычитки.",
+                    },
+                  ] as const
+                ).map((slotDef) => {
+                  const slot: ModelSlot = settings[slotDef.key] ?? {};
+                  const slotEp =
+                    endpoints.find((e) => e.id === slot.endpoint_id) ?? null;
+                  const slotModels = slotEp
+                    ? buildModelOptions(
+                        slotEp.protocol,
+                        endpointModels[slotEp.id],
+                        slot.model ?? "",
+                        slotEp.default_model,
+                      )
+                    : [];
+                  const updateSlot = (patch: Partial<ModelSlot>) => {
+                    const next: ModelSlot = { ...slot, ...patch };
+                    void setPatch({ [slotDef.key]: next });
+                  };
+                  return (
+                    <div
+                      key={slotDef.key}
+                      className="slot-card"
+                      data-testid={`settings-${slotDef.key}`}
+                    >
+                      <div className="slot-card-head">
+                        <strong>{slotDef.title}</strong>
+                        <span className="hud-muted">{slotDef.desc}</span>
+                      </div>
+                      <div className="slot-grid">
+                        <select
+                          className="m3-select"
+                          value={slot.endpoint_id ?? ""}
+                          onChange={(e) => {
+                            const nextId = e.target.value || null;
+                            const nextEp = endpoints.find((x) => x.id === nextId) ?? null;
+                            updateSlot({
+                              endpoint_id: nextId,
+                              model: nextEp ? nextEp.default_model : null,
+                            });
+                          }}
+                          aria-label={`${slotDef.title} — эндпоинт`}
+                        >
+                          <option value="">Как в основном чате</option>
+                          {endpoints.map((ep) => (
+                            <option key={ep.id} value={ep.id}>
+                              {ep.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          className="m3-select"
+                          disabled={!slotEp}
+                          value={slot.model ?? slotEp?.default_model ?? ""}
+                          onChange={(e) => updateSlot({ model: e.target.value || null })}
+                          aria-label={`${slotDef.title} — модель`}
+                        >
+                          {!slotEp ? (
+                            <option value="">— наследовать модель —</option>
+                          ) : (
+                            slotModels.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                        <select
+                          className="m3-select"
+                          value={slot.reasoning ?? ""}
+                          onChange={(e) =>
+                            updateSlot({
+                              reasoning: (e.target.value || null) as ReasoningMode | null,
+                            })
+                          }
+                          aria-label={`${slotDef.title} — уровень размышлений`}
+                        >
+                          <option value="">Размышл.: по эндпоинту</option>
+                          <option value="auto">Авто</option>
+                          <option value="off">Выкл</option>
+                          <option value="low">Низкий</option>
+                          <option value="medium">Средний</option>
+                          <option value="high">Высокий</option>
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <label className="set-row">
+                  <div>
+                    <div>Разрешить агенту выбирать модель из настроенных эндпоинтов</div>
+                    <div className="hud-muted">
+                      По умолчанию выключено, чтобы агент не мог случайно выбрать дорогую модель
+                      в обход профилей выше.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.subagent_allow_model_override ?? false}
+                    onChange={(e) =>
+                      void setPatch({ subagent_allow_model_override: e.target.checked })
+                    }
+                    data-testid="subagent-allow-override-checkbox"
+                  />
+                </label>
+
                 <div className="bible-card">
                   <strong>Защита Prompt Cache (KV-кэша)</strong>
                   <div className="hud-muted" style={{ lineHeight: 1.5 }}>
-                    Системный промпт статичен, порядок 13 MCP-инструментов детерминирован, а ответы
+                    Системный промпт статичен, порядок 14 MCP-инструментов детерминирован, а ответы
                     инструментов внутри хода не переписываются на лету. Правила стиля Библии
                     передаются внутри <code>read_scene</code>, а сжатие истории происходит только в
                     момент <code>/compact</code> или при достижении порога выше.

@@ -25,6 +25,24 @@ pub struct BatchTriggerRequest {
     pub scene_labels: Vec<String>,
     #[serde(default = "default_true")]
     pub only_untranslated: bool,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubagentTriggerRequest {
+    pub title: String,
+    pub task: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -32,17 +50,20 @@ fn default_true() -> bool {
 }
 
 pub type BatchTriggerFn = Arc<dyn Fn(BatchTriggerRequest) -> Result<Value, String> + Send + Sync>;
+pub type SubagentTriggerFn =
+    Arc<dyn Fn(SubagentTriggerRequest) -> Result<Value, String> + Send + Sync>;
 
 enum DbBackend {
     Shared(Arc<Mutex<ProjectDb>>),
     FilePath(PathBuf),
 }
 
-/// Сервис исполнения 13 инструментов ReTR MCP.
+/// Сервис исполнения 14 инструментов ReTR MCP.
 pub struct McpService {
     backend: DbBackend,
     last_read_rev: Mutex<HashMap<(String, i64), i64>>,
     batch_trigger: Option<BatchTriggerFn>,
+    subagent_trigger: Option<SubagentTriggerFn>,
 }
 
 impl McpService {
@@ -52,6 +73,7 @@ impl McpService {
             backend: DbBackend::Shared(db),
             last_read_rev: Mutex::new(HashMap::new()),
             batch_trigger: None,
+            subagent_trigger: None,
         }
     }
 
@@ -61,11 +83,17 @@ impl McpService {
             backend: DbBackend::FilePath(db_path),
             last_read_rev: Mutex::new(HashMap::new()),
             batch_trigger: None,
+            subagent_trigger: None,
         }
     }
 
     pub fn with_batch_trigger(mut self, trigger: BatchTriggerFn) -> Self {
         self.batch_trigger = Some(trigger);
+        self
+    }
+
+    pub fn with_subagent_trigger(mut self, trigger: SubagentTriggerFn) -> Self {
+        self.subagent_trigger = Some(trigger);
         self
     }
 
@@ -116,6 +144,7 @@ impl McpService {
             "resolve_qa_issue" => self.tool_resolve_qa_issue(run_id, &args),
             "upsert_qa_rule" => self.tool_upsert_qa_rule(run_id, &args),
             "start_batch_translate" => self.tool_start_batch_translate(&args),
+            "spawn_subagent" => self.tool_spawn_subagent(&args),
             other => Err(format!("unknown MCP tool: `{other}`")),
         }
     }
@@ -638,6 +667,9 @@ impl McpService {
                 file_ids: Vec::new(),
                 scene_labels: Vec::new(),
                 only_untranslated: true,
+                profile: None,
+                endpoint_id: None,
+                model: None,
             });
         if let Some(ref trigger) = self.batch_trigger {
             trigger(req)
@@ -645,6 +677,22 @@ impl McpService {
             Ok(json!({
                 "ok": false,
                 "message": "BatchEngine trigger is not attached in this MCP context"
+            }))
+        }
+    }
+
+    fn tool_spawn_subagent(&self, args: &Value) -> Result<Value, String> {
+        let req: SubagentTriggerRequest = serde_json::from_value(args.clone())
+            .map_err(|e| format!("invalid spawn_subagent args: {e}"))?;
+        if req.title.trim().is_empty() || req.task.trim().is_empty() {
+            return Err("spawn_subagent requires non-empty `title` and `task`".to_string());
+        }
+        if let Some(ref trigger) = self.subagent_trigger {
+            trigger(req)
+        } else {
+            Ok(json!({
+                "ok": false,
+                "message": "Subagent spawning is not available in this context (nested subagents are disabled)"
             }))
         }
     }
@@ -800,7 +848,7 @@ mod tests {
         }
 
         let tools = crate::tool_definitions();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         let body = rpy_ai::endpoint::build_gemini_chat_body(
             &[rpy_ai::LlmMessage::User {
                 content: "Собери Библию".into(),
@@ -810,7 +858,7 @@ mod tests {
         let decls = body["tools"][0]["functionDeclarations"]
             .as_array()
             .expect("functionDeclarations array");
-        assert_eq!(decls.len(), 13);
+        assert_eq!(decls.len(), 14);
         for decl in decls {
             let name = decl["name"].as_str().unwrap();
             if let Some(params) = decl.get("parameters") {

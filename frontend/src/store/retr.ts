@@ -75,6 +75,7 @@ export interface StreamToolState {
 }
 
 export type StreamBlock =
+  | { type: "reasoning"; text: string }
   | { type: "text"; text: string }
   | { type: "tool"; id: string; name: string; ok?: boolean; summary?: string };
 
@@ -1957,6 +1958,24 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
             streamingBySession: {
               ...s.streamingBySession,
               [ev.session_id]: { ...cur, text: cur.text + ev.delta, blocks },
+            },
+          };
+        });
+        break;
+      case "reasoning_delta":
+        set((s) => {
+          const cur = s.streamingBySession[ev.session_id] ?? { text: "", tools: [], blocks: [] };
+          const blocks = [...cur.blocks];
+          const last = blocks[blocks.length - 1];
+          if (last && last.type === "reasoning") {
+            blocks[blocks.length - 1] = { type: "reasoning", text: last.text + ev.delta };
+          } else {
+            blocks.push({ type: "reasoning", text: ev.delta });
+          }
+          return {
+            streamingBySession: {
+              ...s.streamingBySession,
+              [ev.session_id]: { ...cur, blocks },
             },
           };
         });

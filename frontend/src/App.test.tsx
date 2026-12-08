@@ -502,7 +502,13 @@ describe("App (Stage 2 Compact M3)", () => {
     );
   });
 
-  it("renders Markdown + safe HTML, interleaved tool steps, and '/' slash-command menu", async () => {
+  it("renders collapsible reasoning/tool steps, final Markdown+HTML reply, copy button, duration, and '/' menu", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
     apiMocks.retrListMessages.mockResolvedValue([
       {
         id: 20,
@@ -512,29 +518,51 @@ describe("App (Stage 2 Compact M3)", () => {
         content: "Сначала читаю сцену.\nГотово!",
         tool_calls_json: JSON.stringify({
           version: 2,
+          duration_ms: 2400,
+          model: "google/gemma-4-31b",
           blocks: [
+            { type: "reasoning", text: "Проверяю контекст сцены и глоссарий..." },
             { type: "text", text: "**Шаг 1**: читаю сцену <script>alert(1)</script>" },
             { type: "tool", id: "t1", name: "read_scene", ok: true, summary: "20 строк" },
             { type: "text", text: "<details open><summary>Итог</summary>Готово!</details>" },
           ],
         }),
         attachments_json: null,
-        created_at: 1005,
+        created_at: 1733680000,
       },
     ]);
 
     const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByText("read_scene")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("agent-steps-collapse")).toBeInTheDocument());
 
     // Active chat pins composer to the bottom below agent-active-feed
     expect(screen.getByTestId("agent-active-feed")).toBeInTheDocument();
     expect(screen.getByTestId("agent-bottom-composer")).toBeInTheDocument();
     expect(screen.queryByTestId("agent-empty-stage")).toBeNull();
 
-    // Markdown strong & safe <details> rendered, <script> stripped
+    // Intermediate reasoning + tool + intermediate text are grouped inside collapsible row
+    const stepsDetails = screen.getByTestId("agent-steps-collapse") as HTMLDetailsElement;
+    expect(stepsDetails.open).toBe(false);
+    expect(screen.getByTestId("agent-steps-summary").textContent).toContain("Рассуждение");
+    expect(screen.getByTestId("agent-steps-summary").textContent).toContain("1 действие");
+    expect(screen.getByTestId("agent-reasoning-block").textContent).toContain(
+      "Проверяю контекст сцены",
+    );
+    expect(screen.getByText("read_scene")).toBeInTheDocument();
+
+    // Final reply Markdown & safe <details> rendered, <script> stripped
     expect(container.querySelector("strong")).toBeInTheDocument();
-    expect(container.querySelector("details summary")?.textContent).toBe("Итог");
+    expect(container.querySelector(".agent-text details summary")?.textContent).toBe("Итог");
     expect(container.querySelector("script")).toBeNull();
+
+    // Reply footer shows duration & copy button copies final reply
+    expect(screen.getByTestId("msg-duration").textContent).toContain("2.4 с");
+    fireEvent.click(screen.getByTestId("msg-copy-btn"));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "<details open><summary>Итог</summary>Готово!</details>",
+      ),
+    );
 
     // Typing "/" opens slash-command autocomplete popup
     const composer = screen.getByTestId("agent-composer-input");

@@ -182,6 +182,12 @@ export interface RecentProjectEntry {
   last_opened_at: number;
 }
 
+export interface ModelSlot {
+  endpoint_id?: string | null;
+  model?: string | null;
+  reasoning?: ReasoningMode | null;
+}
+
 export interface Settings {
   schema_version: number;
   mode_selection_method: ModeMethod | null;
@@ -206,6 +212,9 @@ export interface Settings {
   agent_max_tool_turns?: number;
   auto_compact_enabled?: boolean;
   auto_compact_threshold_pct?: number;
+  subagent_fast_slot?: ModelSlot;
+  subagent_strong_slot?: ModelSlot;
+  subagent_allow_model_override?: boolean;
   check_updates_on_start: boolean;
   crash_reports: boolean;
   recent_projects: RecentProjectEntry[];
@@ -790,6 +799,7 @@ export interface MessageRewindResult {
 
 export type AgentEvent =
   | { type: "text_delta"; session_id: number; delta: string }
+  | { type: "reasoning_delta"; session_id: number; delta: string }
   | {
       type: "tool_call_start";
       session_id: number;
@@ -830,5 +840,5 @@ export type AgentEvent =
       failed_chunks: number;
       current_label: string | null;
     }
-  | { type: "done"; session_id: number; run_id: number; final_text: string }
+  | { type: "done"; session_id: number; run_id: number; final_text: string; duration_ms?: number }
   | { type: "error"; session_id: number; code: string; message: string };

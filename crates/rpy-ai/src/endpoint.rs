@@ -108,6 +108,8 @@ pub struct TokenUsage {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub text: String,
+    #[serde(default)]
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
 }
@@ -359,6 +361,23 @@ impl EndpointClient {
     where
         F: FnMut(&str) + Send,
     {
+        self.chat_stream_with_reasoning(model_override, messages, tools, on_delta, |_| {})
+            .await
+    }
+
+    /// Унифицированный чат с tool calling и SSE-стримингом текста и блоков рассуждения (`thinking`/`reasoning`).
+    pub async fn chat_stream_with_reasoning<F, R>(
+        &self,
+        model_override: Option<&str>,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        on_delta: F,
+        on_reasoning: R,
+    ) -> Result<LlmResponse, AiError>
+    where
+        F: FnMut(&str) + Send,
+        R: FnMut(&str) + Send,
+    {
         let model = model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -377,21 +396,32 @@ impl EndpointClient {
         }
 
         match self.endpoint.protocol {
-            ApiProtocol::OpenAiCompat => self.chat_openai(model, messages, tools, on_delta).await,
-            ApiProtocol::GeminiNative => self.chat_gemini(model, messages, tools, on_delta).await,
-            ApiProtocol::Anthropic => self.chat_anthropic(model, messages, tools, on_delta).await,
+            ApiProtocol::OpenAiCompat => {
+                self.chat_openai(model, messages, tools, on_delta, on_reasoning)
+                    .await
+            }
+            ApiProtocol::GeminiNative => {
+                self.chat_gemini(model, messages, tools, on_delta, on_reasoning)
+                    .await
+            }
+            ApiProtocol::Anthropic => {
+                self.chat_anthropic(model, messages, tools, on_delta, on_reasoning)
+                    .await
+            }
         }
     }
 
-    async fn chat_openai<F>(
+    async fn chat_openai<F, R>(
         &self,
         model: &str,
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         mut on_delta: F,
+        mut on_reasoning: R,
     ) -> Result<LlmResponse, AiError>
     where
         F: FnMut(&str) + Send,
+        R: FnMut(&str) + Send,
     {
         let base = normalize_base_url(&self.endpoint.base_url);
         let url = format!("{base}/v1/chat/completions");
@@ -501,10 +531,11 @@ impl EndpointClient {
             let raw = resp.text().await.map_err(classify_body_error)?;
             let parsed: Value = serde_json::from_str(&raw)
                 .map_err(|e| AiError::Other(format!("invalid openai response: {e}")))?;
-            return parse_openai_non_stream(&parsed, &mut on_delta);
+            return parse_openai_non_stream(&parsed, &mut on_delta, &mut on_reasoning);
         }
 
         let mut full_text = String::new();
+        let mut full_reasoning = String::new();
         let mut usage = TokenUsage::default();
         let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut buf = String::new();
@@ -545,6 +576,12 @@ impl EndpointClient {
                     .and_then(|a| a.first())
                     .and_then(|c| c.get("delta"))
                 {
+                    if let Some(rt) = extract_openai_reasoning_text(delta) {
+                        if !rt.is_empty() {
+                            full_reasoning.push_str(&rt);
+                            on_reasoning(&rt);
+                        }
+                    }
                     if let Some(txt) = delta.get("content").and_then(|x| x.as_str()) {
                         if !txt.is_empty() {
                             full_text.push_str(txt);
@@ -593,20 +630,23 @@ impl EndpointClient {
 
         Ok(LlmResponse {
             text: full_text,
+            reasoning: full_reasoning,
             tool_calls,
             usage,
         })
     }
 
-    async fn chat_gemini<F>(
+    async fn chat_gemini<F, R>(
         &self,
         model: &str,
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         mut on_delta: F,
+        mut on_reasoning: R,
     ) -> Result<LlmResponse, AiError>
     where
         F: FnMut(&str) + Send,
+        R: FnMut(&str) + Send,
     {
         let base = normalize_gemini_base_url(&self.endpoint.base_url);
         let key = self
@@ -638,6 +678,7 @@ impl EndpointClient {
         }
 
         let mut full_text = String::new();
+        let mut full_reasoning = String::new();
         let mut tool_calls = Vec::new();
         let mut usage = TokenUsage::default();
         let mut buf = String::new();
@@ -676,6 +717,12 @@ impl EndpointClient {
                 {
                     for p in parts {
                         if p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false) {
+                            if let Some(txt) = p.get("text").and_then(|t| t.as_str()) {
+                                if !txt.is_empty() {
+                                    full_reasoning.push_str(txt);
+                                    on_reasoning(txt);
+                                }
+                            }
                             continue;
                         }
                         if let Some(txt) = p.get("text").and_then(|t| t.as_str()) {
@@ -708,20 +755,23 @@ impl EndpointClient {
 
         Ok(LlmResponse {
             text: full_text,
+            reasoning: full_reasoning,
             tool_calls,
             usage,
         })
     }
 
-    async fn chat_anthropic<F>(
+    async fn chat_anthropic<F, R>(
         &self,
         model: &str,
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         mut on_delta: F,
+        mut on_reasoning: R,
     ) -> Result<LlmResponse, AiError>
     where
         F: FnMut(&str) + Send,
+        R: FnMut(&str) + Send,
     {
         let base = self.endpoint.base_url.trim_end_matches('/');
         let base = if base.is_empty() {
@@ -763,6 +813,7 @@ impl EndpointClient {
         }
 
         let mut full_text = String::new();
+        let mut full_reasoning = String::new();
         let mut usage = TokenUsage::default();
         let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut buf = String::new();
@@ -821,6 +872,16 @@ impl EndpointClient {
                         let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                         if let Some(delta) = v.get("delta") {
                             match delta.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                "thinking_delta" => {
+                                    if let Some(txt) =
+                                        delta.get("thinking").and_then(|t| t.as_str())
+                                    {
+                                        if !txt.is_empty() {
+                                            full_reasoning.push_str(txt);
+                                            on_reasoning(txt);
+                                        }
+                                    }
+                                }
                                 "text_delta" => {
                                     if let Some(txt) = delta.get("text").and_then(|t| t.as_str()) {
                                         if !txt.is_empty() {
@@ -867,15 +928,49 @@ impl EndpointClient {
 
         Ok(LlmResponse {
             text: full_text,
+            reasoning: full_reasoning,
             tool_calls,
             usage,
         })
     }
 }
 
-fn parse_openai_non_stream<F>(parsed: &Value, on_delta: &mut F) -> Result<LlmResponse, AiError>
+fn extract_openai_reasoning_text(obj: &Value) -> Option<String> {
+    if let Some(s) = obj
+        .get("reasoning_content")
+        .or_else(|| obj.get("reasoning"))
+        .and_then(|v| v.as_str())
+    {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(arr) = obj.get("reasoning_details").and_then(|v| v.as_array()) {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item
+                .get("text")
+                .or_else(|| item.get("summary"))
+                .and_then(|v| v.as_str())
+            {
+                combined.push_str(t);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn parse_openai_non_stream<F, R>(
+    parsed: &Value,
+    on_delta: &mut F,
+    on_reasoning: &mut R,
+) -> Result<LlmResponse, AiError>
 where
     F: FnMut(&str),
+    R: FnMut(&str),
 {
     let mut usage = TokenUsage::default();
     if let Some(u) = parsed.get("usage") {
@@ -890,6 +985,12 @@ where
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
         .and_then(|c| c.get("message"));
+    let reasoning = msg
+        .and_then(extract_openai_reasoning_text)
+        .unwrap_or_default();
+    if !reasoning.is_empty() {
+        on_reasoning(&reasoning);
+    }
     let text = msg
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str())
@@ -927,6 +1028,7 @@ where
 
     Ok(LlmResponse {
         text,
+        reasoning,
         tool_calls,
         usage,
     })
@@ -1106,6 +1208,7 @@ pub fn build_gemini_chat_body_with_reasoning(
     }
     if reasoning != Reasoning::Auto {
         let lower_model = model.trim().to_ascii_lowercase();
+        let include_thoughts = reasoning != Reasoning::Off;
         let thinking_cfg = if lower_model.starts_with("gemini-3") {
             let level = match reasoning {
                 Reasoning::Off => {
@@ -1120,7 +1223,11 @@ pub fn build_gemini_chat_body_with_reasoning(
                 Reasoning::High => "HIGH",
                 Reasoning::Auto => "MEDIUM",
             };
-            json!({ "thinkingLevel": level })
+            if include_thoughts {
+                json!({ "thinkingLevel": level, "includeThoughts": true })
+            } else {
+                json!({ "thinkingLevel": level })
+            }
         } else {
             let budget = match reasoning {
                 Reasoning::Off => 0,
@@ -1129,7 +1236,11 @@ pub fn build_gemini_chat_body_with_reasoning(
                 Reasoning::High => -1,
                 Reasoning::Auto => -1,
             };
-            json!({ "thinkingBudget": budget })
+            if include_thoughts {
+                json!({ "thinkingBudget": budget, "includeThoughts": true })
+            } else {
+                json!({ "thinkingBudget": budget })
+            }
         };
         body["generationConfig"] = json!({ "thinkingConfig": thinking_cfg });
     }
@@ -1288,6 +1399,7 @@ mod tests {
     #[tokio::test]
     async fn openai_compat_streams_text_tool_calls_and_usage() {
         let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Думаю... \"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Привет, \"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"мир!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_scene\",\"arguments\":\"{\\\"file_id\\\":1}\"}}]}}]}\n\n",
             "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":35},\"choices\":[]}\n\n",
@@ -1307,19 +1419,23 @@ mod tests {
         };
         let client = EndpointClient::new(ep, None);
         let mut streamed = String::new();
+        let mut reasoned = String::new();
         let res = client
-            .chat_stream(
+            .chat_stream_with_reasoning(
                 None,
                 &[LlmMessage::User {
                     content: "Hi".into(),
                 }],
                 &[],
                 |d| streamed.push_str(d),
+                |r| reasoned.push_str(r),
             )
             .await
             .unwrap();
         assert_eq!(res.text, "Привет, мир!");
         assert_eq!(streamed, "Привет, мир!");
+        assert_eq!(res.reasoning, "Думаю... ");
+        assert_eq!(reasoned, "Думаю... ");
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0].name, "read_scene");
         assert_eq!(res.tool_calls[0].arguments["file_id"], 1);
@@ -1346,18 +1462,22 @@ mod tests {
             context_limit: None,
         };
         let client = EndpointClient::new(ep, Some("test-key".into()));
+        let mut thoughts = String::new();
         let res = client
-            .chat_stream(
+            .chat_stream_with_reasoning(
                 None,
                 &[LlmMessage::User {
                     content: "status".into(),
                 }],
                 &[],
                 |_| {},
+                |r| thoughts.push_str(r),
             )
             .await
             .unwrap();
         assert_eq!(res.text, "Готово!");
+        assert_eq!(res.reasoning, "thinking...");
+        assert_eq!(thoughts, "thinking...");
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0].name, "project_overview");
         assert_eq!(res.usage.input_tokens, 50);
@@ -1367,9 +1487,10 @@ mod tests {
     async fn anthropic_streams_text_and_tool_use() {
         let sse = concat!(
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":88}}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Анализирую сцену.\"}}\n\n",
-            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_bible\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"section\\\":\\\"all\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"План: открыть Библию.\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Анализирую сцену.\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_bible\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"section\\\":\\\"all\\\"}\"}}\n\n",
             "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":21}}\n\n"
         );
         let url = spawn_mock_sse(sse).await;
@@ -1385,18 +1506,22 @@ mod tests {
             context_limit: None,
         };
         let client = EndpointClient::new(ep, Some("sk-ant-test".into()));
+        let mut anth_think = String::new();
         let res = client
-            .chat_stream(
+            .chat_stream_with_reasoning(
                 None,
                 &[LlmMessage::User {
                     content: "bible".into(),
                 }],
                 &[],
                 |_| {},
+                |r| anth_think.push_str(r),
             )
             .await
             .unwrap();
         assert_eq!(res.text, "Анализирую сцену.");
+        assert_eq!(res.reasoning, "План: открыть Библию.");
+        assert_eq!(anth_think, "План: открыть Библию.");
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0].name, "get_bible");
         assert_eq!(res.tool_calls[0].arguments["section"], "all");

@@ -53,6 +53,10 @@ pub enum AgentEvent {
         session_id: i64,
         delta: String,
     },
+    ReasoningDelta {
+        session_id: i64,
+        delta: String,
+    },
     ToolCallStart {
         session_id: i64,
         call_id: String,
@@ -97,6 +101,8 @@ pub enum AgentEvent {
         session_id: i64,
         run_id: i64,
         final_text: String,
+        #[serde(default)]
+        duration_ms: u64,
     },
     Error {
         session_id: i64,

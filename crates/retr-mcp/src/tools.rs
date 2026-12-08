@@ -1,9 +1,9 @@
-//! JSON Schema определения 13 предметных MCP-инструментов ReTR (RETR_ARCH §6.1).
+//! JSON Schema определения 14 предметных MCP-инструментов ReTR (RETR_ARCH §6.1).
 
 use rpy_ai::ToolDefinition;
 use serde_json::json;
 
-/// Полный набор из 13 инструментов ReTR MCP Server.
+/// Полный набор из 14 инструментов ReTR MCP Server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -178,14 +178,40 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "start_batch_translate".into(),
-            description: "Запускает фоновый возобновляемый BatchEngine по выбранным файлам/сценам, чтобы не раздувать контекст чата на сотнях строк.".into(),
+            description: "Запускает фоновый возобновляемый BatchEngine по выбранным файлам/сценам, чтобы не раздувать контекст чата на сотнях строк. Можно указать профиль модели (fast / strong / same).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "file_ids": { "type": "array", "items": { "type": "integer" } },
                     "scene_labels": { "type": "array", "items": { "type": "string" } },
-                    "only_untranslated": { "type": "boolean", "default": true }
+                    "only_untranslated": { "type": "boolean", "default": true },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["same", "fast", "strong"],
+                        "description": "Профиль модели из настроек ReTR (по умолчанию fast или модель чата)"
+                    },
+                    "endpoint_id": { "type": "string", "description": "ID настроенного эндпоинта (если разрешено в Настройках)" },
+                    "model": { "type": "string", "description": "ID модели в выбранном эндпоинте (если разрешено в Настройках)" }
                 }
+            }),
+        },
+        ToolDefinition {
+            name: "spawn_subagent".into(),
+            description: "Запускает изолированного субагента в дочерней сессии с полным доступом к MCP-инструментам перевода/Библии/QA и возвращает его отчёт. Удобно для делегирования отдельной сцены, QA-вычитки или поиска терминов на быструю или сильную модель.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Короткий заголовок задачи субагента (напр. «Перевод сцены day1»)" },
+                    "task": { "type": "string", "description": "Чёткое задание для субагента (file_id, scene_label, требования и ожидаемый отчёт)" },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["same", "fast", "strong"],
+                        "description": "Профиль модели из настроек ReTR: fast (быстрая), strong (сильная) или same (как в текущем чате)"
+                    },
+                    "endpoint_id": { "type": "string", "description": "ID настроенного эндпоинта (если разрешено пользователем в Настройках)" },
+                    "model": { "type": "string", "description": "ID модели (если разрешено пользователем в Настройках)" }
+                },
+                "required": ["title", "task"]
             }),
         },
     ]
