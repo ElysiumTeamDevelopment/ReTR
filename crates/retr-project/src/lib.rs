@@ -408,6 +408,38 @@ impl ProjectDb {
         Ok(())
     }
 
+    /// Возвращает одну строку по `id` вместе с её `pending_staged` кандидатами.
+    pub fn get_entry(&self, entry_id: i64) -> Result<EntryRow> {
+        let mut entry = self
+            .conn
+            .query_row(
+                "SELECT e.id, e.file_id, e.order_index, e.tl_id, e.block_kind, e.scene_label,
+                        e.speaker_tag, e.original_text, e.current_text, e.rev, e.context_json,
+                        e.review_status, e.qa_status, e.qa_json, e.bookmarked, e.updated_at
+                 FROM entries e
+                 WHERE e.id = ?1",
+                [entry_id],
+                map_entry_row,
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("entry {entry_id}")))?;
+        self.attach_pending_staged(std::slice::from_mut(&mut entry))?;
+        Ok(entry)
+    }
+
+    /// Явно меняет `review_status` строки без правки текста (например, переключение `draft` ↔ `approved`).
+    pub fn set_entry_review_status(&mut self, entry_id: i64, status: ReviewStatus) -> Result<()> {
+        let now = now_ts();
+        let n = self.conn.execute(
+            "UPDATE entries SET review_status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), now, entry_id],
+        )?;
+        if n == 0 {
+            return Err(ProjectError::NotFound(format!("entry {entry_id}")));
+        }
+        Ok(())
+    }
+
     /// Поиск точного совпадения в Translation Memory (`tm_entries`).
     pub fn find_tm_exact(&self, original_text: &str) -> Result<Option<TmMatch>> {
         let norm = normalize_tm_key(original_text);

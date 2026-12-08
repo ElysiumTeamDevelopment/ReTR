@@ -64,6 +64,36 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::project::project_open,
             commands::project::project_prepare,
             commands::project::project_tree,
+            commands::retr::retr_list_recent_projects,
+            commands::retr::retr_remove_recent_project,
+            commands::retr::retr_detect_languages,
+            commands::retr::retr_open_project,
+            commands::retr::retr_prepare_project,
+            commands::retr::retr_project_state,
+            commands::retr::retr_list_scenes,
+            commands::retr::retr_query_entries,
+            commands::retr::retr_search_entries,
+            commands::retr::retr_update_entry,
+            commands::retr::retr_set_bookmarked,
+            commands::retr::retr_set_review_status,
+            commands::retr::retr_approve_entries,
+            commands::retr::retr_stage_edits,
+            commands::retr::retr_accept_single,
+            commands::retr::retr_accept_scope,
+            commands::retr::retr_reject_scope,
+            commands::retr::retr_list_checkpoints,
+            commands::retr::retr_rollback_checkpoint,
+            commands::retr::retr_get_bible,
+            commands::retr::retr_update_style_rules,
+            commands::retr::retr_set_bible_write_policy,
+            commands::retr::retr_upsert_character,
+            commands::retr::retr_delete_character,
+            commands::retr::retr_upsert_glossary_term,
+            commands::retr::retr_delete_glossary_term,
+            commands::retr::retr_recompute_qa,
+            commands::retr::retr_export_tl,
+            commands::retr::retr_find_tm_exact,
+            commands::retr::retr_open_in_explorer,
             commands::app::app_about,
         ])
         .build(mock_context(noop_assets()))
@@ -1339,6 +1369,244 @@ fn manual_mode_reparse_preserves_path_and_allows_save() {
     // Сохранение после смены режима должно успешно писать в тот же файл.
     let saved: Value = invoke_ok(&webview, "doc_save", json!({ "doc_id": doc_id }));
     assert!(saved["changed_lines"].is_u64());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_settings_defaults_graphite_and_d6_logo() {
+    let dir = temp_dir("retr-settings-defaults");
+    let (_app, webview) = build_app(Some(dir.clone()));
+
+    let s: Value = invoke_ok(&webview, "settings_get", Value::Null);
+    assert_eq!(s["settings"]["theme"], "graphite");
+    assert_eq!(s["settings"]["logo_variant"], "d6");
+    assert_eq!(s["settings"]["default_tl_language"], "russian");
+
+    let patched: Value = invoke_ok(
+        &webview,
+        "settings_set",
+        json!({ "patch": { "theme": "obsidian", "logo_variant": "d3" } }),
+    );
+    assert_eq!(patched["settings"]["theme"], "obsidian");
+    assert_eq!(patched["settings"]["logo_variant"], "d3");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_stage2_full_ipc_review_merge_bible_rollback_export() {
+    let dir = temp_dir("retr-stage2-ipc");
+    let game_root = dir.join("my_vn");
+    let tl_dir = game_root.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    let tl_file = tl_dir.join("script.rpy");
+    std::fs::write(
+        &tl_file,
+        r#"# script.rpy:10
+translate russian start_11111111:
+
+    # s "Good morning, [player]!"
+    s ""
+
+# script.rpy:14
+translate russian start_22222222:
+
+    # "Welcome to the Literature Club."
+    ""
+
+translate russian strings:
+
+    # script.rpy:30
+    old "Start Game"
+    new ""
+"#,
+    )
+    .unwrap();
+
+    let (_app, webview) = build_app(Some(dir.join("cfg")));
+
+    // 1. Автодетект языков и открытие проекта.
+    let detected: Value = invoke_ok(
+        &webview,
+        "retr_detect_languages",
+        json!({ "game_root": game_root.to_string_lossy() }),
+    );
+    assert_eq!(detected["languages"], json!(["russian"]));
+    assert_eq!(detected["recommended_lang"], "russian");
+
+    let opened: Value = invoke_ok(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": "russian" }),
+    );
+    assert_eq!(opened["name"], "my_vn");
+    assert_eq!(opened["overview"]["total_entries"], 3);
+    assert_eq!(opened["files"].as_array().unwrap().len(), 1);
+    let file_id = opened["files"][0]["id"].as_i64().unwrap();
+
+    // Проект появился в списке недавних с живой сводкой.
+    let recents: Value = invoke_ok(&webview, "retr_list_recent_projects", Value::Null);
+    assert_eq!(recents.as_array().unwrap().len(), 1);
+    assert_eq!(recents[0]["overview"]["total_entries"], 3);
+
+    // 2. Выборка строк и FTS5 поиск.
+    let entries: Value = invoke_ok(
+        &webview,
+        "retr_query_entries",
+        json!({ "filter": { "file_id": file_id, "only_staged": false, "only_conflicts": false, "only_qa_issues": false, "only_bookmarked": false } }),
+    );
+    let rows = entries.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let e0 = rows[0]["id"].as_i64().unwrap();
+    let e1 = rows[1]["id"].as_i64().unwrap();
+    let e2 = rows[2]["id"].as_i64().unwrap();
+
+    let fts: Value = invoke_ok(
+        &webview,
+        "retr_search_entries",
+        json!({ "query": "Literature", "limit": 20 }),
+    );
+    assert_eq!(fts.as_array().unwrap().len(), 1);
+    assert_eq!(fts[0]["id"].as_i64().unwrap(), e1);
+
+    // 3. Staging: e0 — с QA-ошибкой (потерян [player]), e1 — чистая, e2 — чистая.
+    let staged: Value = invoke_ok(
+        &webview,
+        "retr_stage_edits",
+        json!({
+            "edits": [
+                { "entry_id": e0, "proposed_text": "Доброе утро!", "expected_rev": 1, "reason": "draft" },
+                { "entry_id": e1, "proposed_text": "Добро пожаловать в Литературный клуб.", "expected_rev": 1, "reason": "ok" },
+                { "entry_id": e2, "proposed_text": "Начать игру", "expected_rev": 1, "reason": "ui" }
+            ],
+            "driver_kind": "builtin_api",
+            "model": "test-model",
+            "summary": "stage test"
+        }),
+    );
+    assert_eq!(staged["error_count"], 1);
+
+    // Accept Clean → Draft пропускает e0 (QA error), принимает e1 и e2 строго в `draft`.
+    let merged: Value = invoke_ok(
+        &webview,
+        "retr_accept_scope",
+        json!({ "scope": { "kind": "all" }, "clean_only": true }),
+    );
+    assert_eq!(merged["report"]["accepted_count"], 2);
+    assert_eq!(merged["report"]["skipped_qa"], 1);
+    assert_eq!(merged["overview"]["draft_count"], 2);
+    assert_eq!(merged["overview"]["approved_count"], 0);
+    let cp_merge = merged["report"]["checkpoint_id"].as_i64().unwrap();
+
+    // Ручная правка e0 + закладка + approve.
+    let upd: Value = invoke_ok(
+        &webview,
+        "retr_update_entry",
+        json!({ "entry_id": e0, "new_text": "Доброе утро, [player]!", "review_status": null }),
+    );
+    assert_eq!(upd["entry"]["qa_status"], "ok");
+    let bm: Value = invoke_ok(
+        &webview,
+        "retr_set_bookmarked",
+        json!({ "entry_id": e0, "bookmarked": true }),
+    );
+    assert_eq!(bm["bookmarked"], true);
+    let ov_app: Value = invoke_ok(
+        &webview,
+        "retr_approve_entries",
+        json!({ "entry_ids": [e0] }),
+    );
+    assert_eq!(ov_app["approved_count"], 1);
+
+    // 4. Библия: правила, персонажи, глоссарий, удаление и откат.
+    let b1: Value = invoke_ok(
+        &webview,
+        "retr_update_style_rules",
+        json!({ "rules_md": "Используйте букву ё." }),
+    );
+    assert_eq!(b1["bible"]["style_rules_md"], "Используйте букву ё.");
+
+    let b2: Value = invoke_ok(
+        &webview,
+        "retr_upsert_character",
+        json!({
+            "card": {
+                "tag": "s",
+                "original_name": "Sayori",
+                "translated_name": "Сайори",
+                "gender": "f",
+                "speech_style": "живая",
+                "addressing": { "mc": "ты" },
+                "notes": null
+            }
+        }),
+    );
+    assert_eq!(b2["bible"]["characters"].as_array().unwrap().len(), 1);
+
+    let b3: Value = invoke_ok(
+        &webview,
+        "retr_upsert_glossary_term",
+        json!({
+            "term": {
+                "source_term": "Literature Club",
+                "target_term": "Литературный клуб",
+                "case_sensitive": false,
+                "forbidden": ["Клуб литературы"],
+                "notes": null
+            }
+        }),
+    );
+    assert_eq!(b3["bible"]["glossary"].as_array().unwrap().len(), 1);
+
+    let b_del: Value = invoke_ok(&webview, "retr_delete_character", json!({ "tag": "s" }));
+    assert!(b_del["bible"]["characters"].as_array().unwrap().is_empty());
+    let cp_del_char = b_del["checkpoint_id"].as_i64().unwrap();
+    // Откат удаления восстанавливает персонажа!
+    invoke_ok::<Value>(
+        &webview,
+        "retr_rollback_checkpoint",
+        json!({ "checkpoint_id": cp_del_char }),
+    );
+    let bible_after_rb: Value = invoke_ok(&webview, "retr_get_bible", Value::Null);
+    assert_eq!(bible_after_rb["characters"].as_array().unwrap().len(), 1);
+
+    // 5. Экспорт в tl/ и tripwire внешней модификации.
+    let exp: Value = invoke_ok(
+        &webview,
+        "retr_export_tl",
+        json!({ "force_overwrite_external": false }),
+    );
+    assert_eq!(exp["report"]["files_exported"], 1);
+    assert_eq!(exp["overview"]["dirty_files_count"], 0);
+    let disk = std::fs::read_to_string(&tl_file).unwrap();
+    assert!(disk.contains("s \"Доброе утро, [player]!\""));
+    assert!(disk.contains("\"Добро пожаловать в Литературный клуб.\""));
+
+    // Откат мерджа e1/e2.
+    let rb: Value = invoke_ok(
+        &webview,
+        "retr_rollback_checkpoint",
+        json!({ "checkpoint_id": cp_merge }),
+    );
+    assert_eq!(rb["restored_count"], 2);
+
+    // TM lookup на e0.
+    let tm: Value = invoke_ok(
+        &webview,
+        "retr_find_tm_exact",
+        json!({ "original_text": "Good morning, [player]!" }),
+    );
+    assert_eq!(tm["translated_text"], "Доброе утро, [player]!");
+
+    // Tripwire: правим файл снаружи → экспорт возвращает E_CONFLICT без force.
+    std::fs::write(&tl_file, format!("{disk}\n# external edit\n")).unwrap();
+    let err = invoke_err(
+        &webview,
+        "retr_export_tl",
+        json!({ "force_overwrite_external": false }),
+    );
+    assert_eq!(err["code"], "E_CONFLICT");
 
     std::fs::remove_dir_all(&dir).ok();
 }

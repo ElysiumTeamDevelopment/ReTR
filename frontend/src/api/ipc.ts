@@ -4,36 +4,61 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AboutOk,
   ApiKeyStatusOk,
+  BibleMutationResult,
+  BibleSnapshot,
+  BibleWritePolicy,
+  CharacterCard,
+  CheckpointRow,
   ClearMarkersOk,
   CloseOk,
   DeleteLinesOk,
+  DetectedLanguages,
   DocMeta,
   EditOk,
+  EntryFilter,
+  EntryRow,
+  ExportTlResult,
+  GlossaryTermInput,
   InsertOk,
   LanguagesOk,
   MarkerOk,
+  MergeActionResult,
+  MergeScope,
   ModeHint,
   ModelsOk,
   NextItemOk,
   OpenOk,
+  PrepareJobStarted,
   ProjectOpenOk,
+  ProjectOverview,
   ProjectPrepareOk,
   ProvidersOk,
   ProviderId,
   ReasoningMode,
+  RecentProjectEntry,
+  RecentProjectSummary,
   RefineOk,
+  RejectTarget,
   ReplaceAllOk,
   ReplaceOneOk,
+  RetrProjectState,
+  ReviewStatus,
   RevertOk,
+  RollbackResult,
   SaveAllEntry,
   SaveReport,
+  SceneSummary,
   SessionStateOk,
   SetMarkersOk,
   Settings,
   SettingsOk,
   SnapshotOk,
+  StageEditInput,
+  StageEditsReport,
+  TmMatch,
   TreeEntry,
   UndoOk,
+  UpdateEntryResult,
 } from "./types";
 
 /** Ошибка бэкенда: `{ code, message }` (коды ARCH §5). */
@@ -190,6 +215,89 @@ export const api = {
     call<Record<string, never>>("apikey_delete", { provider }),
 
   appAbout: () => call<AboutOk>("app_about"),
+
+  // --- Stage 2: ReTR Project DB, Review/Merge, Bible & QA ---
+  retrListRecentProjects: () => call<RecentProjectSummary[]>("retr_list_recent_projects"),
+  retrRemoveRecentProject: (gameRoot: string) =>
+    call<RecentProjectEntry[]>("retr_remove_recent_project", { game_root: gameRoot }),
+  retrDetectLanguages: (gameRoot: string) =>
+    call<DetectedLanguages>("retr_detect_languages", { game_root: gameRoot }),
+  retrOpenProject: (gameRoot: string, targetLang?: string | null) =>
+    call<RetrProjectState>("retr_open_project", {
+      game_root: gameRoot,
+      target_lang: targetLang ?? null,
+    }),
+  retrPrepareProject: (gameRoot: string, targetLang?: string | null, force = false) =>
+    call<PrepareJobStarted>("retr_prepare_project", {
+      game_root: gameRoot,
+      target_lang: targetLang ?? null,
+      force,
+    }),
+  retrProjectState: () => call<RetrProjectState | null>("retr_project_state"),
+  retrListScenes: (fileId?: number | null) =>
+    call<SceneSummary[]>("retr_list_scenes", { file_id: fileId ?? null }),
+  retrQueryEntries: (filter: EntryFilter) => call<EntryRow[]>("retr_query_entries", { filter }),
+  retrSearchEntries: (query: string, limit = 200) =>
+    call<EntryRow[]>("retr_search_entries", { query, limit }),
+  retrUpdateEntry: (entryId: number, newText: string, reviewStatus?: ReviewStatus | null) =>
+    call<UpdateEntryResult>("retr_update_entry", {
+      entry_id: entryId,
+      new_text: newText,
+      review_status: reviewStatus ?? null,
+    }),
+  retrSetBookmarked: (entryId: number, bookmarked: boolean) =>
+    call<EntryRow>("retr_set_bookmarked", { entry_id: entryId, bookmarked }),
+  retrSetReviewStatus: (entryId: number, reviewStatus: ReviewStatus) =>
+    call<UpdateEntryResult>("retr_set_review_status", {
+      entry_id: entryId,
+      review_status: reviewStatus,
+    }),
+  retrApproveEntries: (entryIds: number[]) =>
+    call<ProjectOverview>("retr_approve_entries", { entry_ids: entryIds }),
+  retrStageEdits: (
+    edits: StageEditInput[],
+    meta?: { driverKind?: string; model?: string; summary?: string },
+  ) =>
+    call<StageEditsReport>("retr_stage_edits", {
+      edits,
+      driver_kind: meta?.driverKind ?? null,
+      model: meta?.model ?? null,
+      summary: meta?.summary ?? null,
+    }),
+  retrAcceptSingle: (stagedId: number, overrideText?: string | null, markApproved = false) =>
+    call<MergeActionResult>("retr_accept_single", {
+      staged_id: stagedId,
+      override_text: overrideText ?? null,
+      mark_approved: markApproved,
+    }),
+  retrAcceptScope: (scope: MergeScope, cleanOnly: boolean) =>
+    call<MergeActionResult>("retr_accept_scope", { scope, clean_only: cleanOnly }),
+  retrRejectScope: (target: RejectTarget) => call<number>("retr_reject_scope", { target }),
+  retrListCheckpoints: (limit = 40) => call<CheckpointRow[]>("retr_list_checkpoints", { limit }),
+  retrRollbackCheckpoint: (checkpointId: number) =>
+    call<RollbackResult>("retr_rollback_checkpoint", { checkpoint_id: checkpointId }),
+  retrGetBible: () => call<BibleSnapshot>("retr_get_bible"),
+  retrUpdateStyleRules: (rulesMd: string) =>
+    call<BibleMutationResult>("retr_update_style_rules", { rules_md: rulesMd }),
+  retrSetBibleWritePolicy: (policy: BibleWritePolicy) =>
+    call<BibleSnapshot>("retr_set_bible_write_policy", { policy }),
+  retrUpsertCharacter: (card: CharacterCard) =>
+    call<BibleMutationResult>("retr_upsert_character", { card }),
+  retrDeleteCharacter: (tag: string) =>
+    call<BibleMutationResult>("retr_delete_character", { tag }),
+  retrUpsertGlossaryTerm: (term: GlossaryTermInput) =>
+    call<BibleMutationResult>("retr_upsert_glossary_term", { term }),
+  retrDeleteGlossaryTerm: (sourceTerm: string) =>
+    call<BibleMutationResult>("retr_delete_glossary_term", { source_term: sourceTerm }),
+  retrRecomputeQa: () => call<ProjectOverview>("retr_recompute_qa"),
+  retrExportTl: (forceOverwriteExternal = false) =>
+    call<ExportTlResult>("retr_export_tl", {
+      force_overwrite_external: forceOverwriteExternal,
+    }),
+  retrFindTmExact: (originalText: string) =>
+    call<TmMatch | null>("retr_find_tm_exact", { original_text: originalText }),
+  retrOpenInExplorer: (path?: string | null) =>
+    call<void>("retr_open_in_explorer", { path: path ?? null }),
 };
 
 export type DocMetaEvent = { doc_id: number; meta: DocMeta };

@@ -23,9 +23,6 @@ export const useSettingsStore = create<SettingsState>()((set) => ({
       set({ settings: res.settings });
       applyUiLanguage(res.settings.ui_language);
       applyTheme(res.settings.theme);
-      if (res.settings.mode_selection_method === null) {
-        useUiStore.getState().setWelcomeOpen(true);
-      }
     } catch (e) {
       const msg = e instanceof IpcError ? e.message : String(e);
       useUiStore.getState().pushToast("error", msg);
@@ -38,6 +35,12 @@ export const useSettingsStore = create<SettingsState>()((set) => ({
     try {
       const res = await api.settingsSet(patch);
       set({ settings: res.settings });
+      if (patch.theme !== undefined) {
+        applyTheme(res.settings.theme);
+      }
+      if (patch.ui_language !== undefined) {
+        applyUiLanguage(res.settings.ui_language);
+      }
       return true;
     } catch (e) {
       const msg = e instanceof IpcError ? e.message : String(e);

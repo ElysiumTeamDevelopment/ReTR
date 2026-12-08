@@ -173,25 +173,38 @@ export interface WindowSettings {
   maximized: boolean;
 }
 
+export type LogoVariant = "d1" | "d2" | "d3" | "d4" | "d5" | "d6";
+
+export interface RecentProjectEntry {
+  game_root: string;
+  name: string;
+  target_lang: string;
+  last_opened_at: number;
+}
+
 export interface Settings {
   schema_version: number;
   mode_selection_method: ModeMethod | null;
   default_source_language: string;
   default_target_language: string;
+  default_tl_language: string;
   default_provider: string | null;
   default_model: string;
   default_reasoning: ReasoningMode;
   openai_base_url: string | null;
   use_detected_target_lang: boolean;
   auto_prepare_project: boolean;
+  auto_export_on_merge: boolean;
   context_lines: number;
   request_delay_ms: number;
   batch_delay_ms: number;
   allow_empty_strings: boolean;
   theme: string;
+  logo_variant: string;
   ui_language: string;
   check_updates_on_start: boolean;
   crash_reports: boolean;
+  recent_projects: RecentProjectEntry[];
   window: WindowSettings;
 }
 
@@ -254,7 +267,7 @@ export interface JobProgressPayload {
 export interface JobFinishedPayload {
   job_id: number;
   cancelled: boolean;
-  report: PrepReport | null;
+  report: PrepReport | TlPrepReport | { error: string; code?: string } | null;
 }
 
 // --- ИИ (провайдеры, модели, языки) ---
@@ -293,4 +306,308 @@ export interface LanguagesOk {
 export interface ApiKeyStatusOk {
   present: boolean;
   masked_tail: string | null;
+}
+
+// --- Stage 2: ReTR Project DB (SQLite WAL + FTS5) & QA ---
+
+export type BlockKind = "dialogue" | "narration" | "string" | "choice";
+export type ReviewStatus = "untranslated" | "draft" | "ai_reviewed" | "approved";
+export type QaStatus = "ok" | "warning" | "error";
+export type QaSeverity = "warning" | "error";
+export type BibleWritePolicy = "checkpoint" | "read_only";
+
+export interface QaIssue {
+  code: string;
+  severity: QaSeverity;
+  message: string;
+}
+
+export interface EntryContext {
+  source_file: string | null;
+  line: number | null;
+  scene_label: string | null;
+  block_kind: string | null;
+  speaker_tag: string | null;
+  speaker_attrs: string[];
+  stage_directions: string[];
+}
+
+export interface ProjectOverview {
+  source_lang: string;
+  target_lang: string;
+  files_count: number;
+  dirty_files_count: number;
+  total_entries: number;
+  untranslated_count: number;
+  draft_count: number;
+  ai_reviewed_count: number;
+  approved_count: number;
+  pending_staged_count: number;
+  conflict_staged_count: number;
+  qa_warning_count: number;
+  qa_error_count: number;
+  characters_count: number;
+  glossary_count: number;
+}
+
+export interface FileSummary {
+  id: number;
+  rel_tl_path: string;
+  source_rpy_path: string | null;
+  disk_sha256: string;
+  dirty_export: boolean;
+  total_entries: number;
+  untranslated_count: number;
+  pending_staged_count: number;
+  qa_issue_count: number;
+}
+
+export interface SceneSummary {
+  file_id: number;
+  rel_tl_path: string;
+  scene_label: string | null;
+  total_entries: number;
+  untranslated_count: number;
+  pending_staged_count: number;
+  qa_issue_count: number;
+}
+
+export interface StagedEditRow {
+  id: number;
+  entry_id: number;
+  run_id: number | null;
+  base_rev: number;
+  is_stale: boolean;
+  proposed_text: string;
+  reason: string | null;
+  qa_status: QaStatus;
+  qa_issues: QaIssue[];
+  state: string;
+  created_at: number;
+}
+
+export interface EntryRow {
+  id: number;
+  file_id: number;
+  order_index: number;
+  tl_id: string | null;
+  block_kind: BlockKind;
+  scene_label: string | null;
+  speaker_tag: string | null;
+  original_text: string;
+  current_text: string;
+  rev: number;
+  context: EntryContext | null;
+  review_status: ReviewStatus;
+  qa_status: QaStatus;
+  qa_issues: QaIssue[];
+  bookmarked: boolean;
+  updated_at: number;
+  pending_staged: StagedEditRow[];
+}
+
+export interface EntryFilter {
+  file_id?: number | null;
+  scene_label?: string | null;
+  speaker_tag?: string | null;
+  review_status?: ReviewStatus | null;
+  only_staged: boolean;
+  only_conflicts: boolean;
+  only_qa_issues: boolean;
+  only_bookmarked: boolean;
+  offset?: number | null;
+  limit?: number | null;
+}
+
+export interface StageEditInput {
+  entry_id: number;
+  proposed_text: string;
+  expected_rev?: number | null;
+  reason?: string | null;
+}
+
+export interface StageEditOutcome {
+  staged_id: number;
+  entry_id: number;
+  base_rev: number;
+  current_rev: number;
+  is_stale: boolean;
+  superseded_previous: number;
+  qa_status: QaStatus;
+  qa_issues: QaIssue[];
+}
+
+export interface StageEditsReport {
+  outcomes: StageEditOutcome[];
+  error_count: number;
+  warning_count: number;
+  stale_count: number;
+}
+
+export type MergeScope =
+  | { kind: "all" }
+  | { kind: "file"; file_id: number }
+  | { kind: "scene"; file_id: number; scene_label: string | null };
+
+export type RejectTarget =
+  | { kind: "staged_id"; staged_id: number }
+  | { kind: "entry"; entry_id: number }
+  | { kind: "scene"; file_id: number; scene_label: string | null }
+  | { kind: "file"; file_id: number }
+  | { kind: "all" };
+
+export interface MergeReport {
+  checkpoint_id: number | null;
+  accepted_count: number;
+  skipped_conflicts: number;
+  skipped_competing: number;
+  skipped_qa: number;
+}
+
+export interface CheckpointRow {
+  id: number;
+  kind: "entries" | "bible" | string;
+  label: string;
+  run_id: number | null;
+  items_count: number;
+  created_at: number;
+}
+
+export interface CharacterCard {
+  tag: string;
+  original_name: string;
+  translated_name: string;
+  gender: string | null;
+  speech_style: string | null;
+  addressing: Record<string, string>;
+  notes: string | null;
+}
+
+export interface GlossaryTermInput {
+  source_term: string;
+  target_term: string;
+  case_sensitive: boolean;
+  forbidden: string[];
+  notes: string | null;
+}
+
+export interface GlossaryEntry {
+  id: number;
+  source_term: string;
+  target_term: string;
+  case_sensitive: boolean;
+  forbidden: string[];
+  notes: string | null;
+}
+
+export interface BibleSnapshot {
+  style_rules_md: string;
+  write_policy: BibleWritePolicy;
+  characters: CharacterCard[];
+  glossary: GlossaryEntry[];
+}
+
+export interface TmMatch {
+  original_text: string;
+  translated_text: string;
+  hits: number;
+}
+
+export interface ImportReport {
+  files_scanned: number;
+  files_updated: number;
+  entries_inserted: number;
+  entries_updated: number;
+  characters_seeded: number;
+}
+
+export interface TlPrepReport {
+  rpa_processed: number;
+  rpa_skipped: number;
+  rpa_errors: number;
+  rpyc_processed: number;
+  rpyc_skipped: number;
+  rpyc_errors: number;
+  dialogues_added: number;
+  strings_added: number;
+  import_report: ImportReport;
+  overview: ProjectOverview;
+  errors: string[];
+  duration_ms: number;
+}
+
+export interface ExportReport {
+  files_exported: number;
+  entries_written: number;
+}
+
+export interface RetrProjectState {
+  game_root: string;
+  name: string;
+  target_lang: string;
+  available_langs: string[];
+  has_game_dir: boolean;
+  needs_prepare: boolean;
+  overview: ProjectOverview;
+  files: FileSummary[];
+  checkpoints: CheckpointRow[];
+  external_modified: string[];
+}
+
+export interface RecentProjectSummary {
+  game_root: string;
+  name: string;
+  target_lang: string;
+  last_opened_at: number;
+  exists: boolean;
+  overview: ProjectOverview | null;
+}
+
+export interface DetectedLanguages {
+  game_root: string;
+  name: string;
+  has_game_dir: boolean;
+  has_db: boolean;
+  languages: string[];
+  recommended_lang: string;
+}
+
+export interface PrepareJobStarted {
+  job_id: number;
+  game_root: string;
+  target_lang: string;
+}
+
+export interface UpdateEntryResult {
+  entry: EntryRow;
+  overview: ProjectOverview;
+}
+
+export interface MergeActionResult {
+  report: MergeReport;
+  overview: ProjectOverview;
+  files: FileSummary[];
+  checkpoints: CheckpointRow[];
+  auto_exported: boolean;
+}
+
+export interface RollbackResult {
+  restored_count: number;
+  overview: ProjectOverview;
+  files: FileSummary[];
+  checkpoints: CheckpointRow[];
+}
+
+export interface BibleMutationResult {
+  checkpoint_id: number;
+  bible: BibleSnapshot;
+  overview: ProjectOverview;
+  checkpoints: CheckpointRow[];
+}
+
+export interface ExportTlResult {
+  report: ExportReport;
+  overview: ProjectOverview;
+  files: FileSummary[];
+  external_modified: string[];
 }

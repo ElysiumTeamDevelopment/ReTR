@@ -320,6 +320,108 @@ impl ProjectDb {
         Ok(cp_id)
     }
 
+    /// Удаляет карточку персонажа с записью чекпоинта для отката.
+    pub fn delete_character(
+        &mut self,
+        tag: &str,
+        by_agent: bool,
+        run_id: Option<i64>,
+    ) -> Result<i64> {
+        self.ensure_bible_writable(by_agent)?;
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        let before: CharacterCard = tx
+            .query_row(
+                "SELECT tag, original_name, translated_name, gender, speech_style, addressing_json, notes
+                 FROM characters WHERE tag = ?1",
+                [tag],
+                |r| {
+                    let addr_json: String = r.get(5)?;
+                    let addressing = serde_json::from_str(&addr_json).unwrap_or_default();
+                    Ok(CharacterCard {
+                        tag: r.get(0)?,
+                        original_name: r.get(1)?,
+                        translated_name: r.get(2)?,
+                        gender: r.get(3)?,
+                        speech_style: r.get(4)?,
+                        addressing,
+                        notes: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("character `{tag}`")))?;
+
+        tx.execute("DELETE FROM characters WHERE tag = ?1", [tag])?;
+        let label = format!(
+            "{}удалён персонаж `{tag}`",
+            if by_agent { "Agent: " } else { "" }
+        );
+        tx.execute(
+            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
+            params![label, run_id, now],
+        )?;
+        let cp_id = tx.last_insert_rowid();
+        let before_json = Some(serde_json::to_string(&before)?);
+        tx.execute(
+            "INSERT INTO bible_revisions (checkpoint_id, section, item_key, before_json, after_json, created_at)
+             VALUES (?1, 'character', ?2, ?3, NULL, ?4)",
+            params![cp_id, tag, before_json, now],
+        )?;
+        tx.commit()?;
+        Ok(cp_id)
+    }
+
+    /// Удаляет термин глоссария с записью чекпоинта для отката.
+    pub fn delete_glossary_term(
+        &mut self,
+        source_term: &str,
+        by_agent: bool,
+        run_id: Option<i64>,
+    ) -> Result<i64> {
+        self.ensure_bible_writable(by_agent)?;
+        let now = now_ts();
+        let tx = self.conn.transaction()?;
+        let before: GlossaryEntry = tx
+            .query_row(
+                "SELECT id, source_term, target_term, case_sensitive, forbidden_json, notes
+                 FROM glossary WHERE source_term = ?1",
+                [source_term],
+                |r| {
+                    let fjson: String = r.get(4)?;
+                    Ok(GlossaryEntry {
+                        id: r.get(0)?,
+                        source_term: r.get(1)?,
+                        target_term: r.get(2)?,
+                        case_sensitive: r.get::<_, i64>(3)? != 0,
+                        forbidden: serde_json::from_str(&fjson).unwrap_or_default(),
+                        notes: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(format!("glossary `{source_term}`")))?;
+
+        tx.execute("DELETE FROM glossary WHERE source_term = ?1", [source_term])?;
+        let label = format!(
+            "{}удалён термин `{source_term}`",
+            if by_agent { "Agent: " } else { "" }
+        );
+        tx.execute(
+            "INSERT INTO checkpoints (kind, label, run_id, created_at) VALUES ('bible', ?1, ?2, ?3)",
+            params![label, run_id, now],
+        )?;
+        let cp_id = tx.last_insert_rowid();
+        let before_json = Some(serde_json::to_string(&before)?);
+        tx.execute(
+            "INSERT INTO bible_revisions (checkpoint_id, section, item_key, before_json, after_json, created_at)
+             VALUES (?1, 'glossary', ?2, ?3, NULL, ?4)",
+            params![cp_id, source_term, before_json, now],
+        )?;
+        tx.commit()?;
+        Ok(cp_id)
+    }
+
     /// Пересчитывает QA по всем `entries` и всем `pending` `staged_edits` (например, после правки глоссария).
     pub fn recompute_all_qa(&mut self) -> Result<usize> {
         let glossary: Vec<GlossaryTerm> = self

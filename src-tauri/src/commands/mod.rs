@@ -2,6 +2,7 @@ pub mod ai;
 pub mod app;
 pub mod doc;
 pub mod project;
+pub mod retr;
 pub mod session;
 pub mod settings;
 

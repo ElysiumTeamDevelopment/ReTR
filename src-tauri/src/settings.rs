@@ -32,6 +32,15 @@ impl Default for WindowSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub game_root: String,
+    pub name: String,
+    pub target_lang: String,
+    #[serde(default)]
+    pub last_opened_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -40,22 +49,31 @@ pub struct Settings {
     pub mode_selection_method: Option<ModeMethod>,
     pub default_source_language: String,
     pub default_target_language: String,
+    /// Имя папки целевого языка Ren'Py в `game/tl/<lang>/` (напр. `"russian"`).
+    pub default_tl_language: String,
     pub default_provider: Option<String>,
     pub default_model: String,
     pub default_reasoning: Reasoning,
     pub openai_base_url: Option<String>,
     pub use_detected_target_lang: bool,
     pub auto_prepare_project: bool,
+    /// Автоматически синхронизировать dirty-файлы в `game/tl/` после Merge.
+    pub auto_export_on_merge: bool,
     pub context_lines: u32,
     pub request_delay_ms: u32,
     pub batch_delay_ms: u32,
     pub allow_empty_strings: bool,
+    /// Тема интерфейса: `"graphite"` (по умолчанию), `"obsidian"`, `"light"`, `"system"`.
     pub theme: String,
+    /// Вариант расцветки логотипа Concept D: `"d1"`..`"d6"` (по умолчанию `"d6"`).
+    pub logo_variant: String,
     pub ui_language: String,
     /// Проверять обновления при старте (Tauri updater, Фаза 5).
     pub check_updates_on_start: bool,
     /// Opt-in локальный crash-лог при панике (без сети).
     pub crash_reports: bool,
+    /// Недавние проекты переводов для боковой панели Agent Focus.
+    pub recent_projects: Vec<RecentProjectEntry>,
     pub window: WindowSettings,
 }
 
@@ -67,20 +85,24 @@ impl Default for Settings {
             mode_selection_method: None,
             default_source_language: "en".into(),
             default_target_language: "ru".into(),
+            default_tl_language: "russian".into(),
             default_provider: Some("gemini".into()),
             default_model: "gemini-2.0-flash".into(),
             default_reasoning: Reasoning::Auto,
             openai_base_url: None,
             use_detected_target_lang: true,
             auto_prepare_project: true,
+            auto_export_on_merge: false,
             context_lines: 15,
             request_delay_ms: 1000,
             batch_delay_ms: 100,
             allow_empty_strings: true,
-            theme: "system".into(),
+            theme: "graphite".into(),
+            logo_variant: "d6".into(),
             ui_language: "system".into(),
             check_updates_on_start: true,
             crash_reports: false,
+            recent_projects: Vec::new(),
             window: WindowSettings::default(),
         }
     }

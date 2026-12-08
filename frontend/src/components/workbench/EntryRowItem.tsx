@@ -1,0 +1,267 @@
+import { memo, useState } from "react";
+import type { EntryRow } from "../../api/types";
+import { useRetrStore } from "../../store/retr";
+import { computeWordDiff, renderRenpyTokens } from "../../utils/tokens";
+import { IconCheck, IconClose, IconDoubleCheck, IconStar } from "../common/Icons";
+
+interface EntryRowItemProps {
+  entry: EntryRow;
+  showStageStrip: boolean;
+  isSelected: boolean;
+}
+
+export const EntryRowItem = memo(function EntryRowItem({
+  entry,
+  showStageStrip,
+  isSelected,
+}: EntryRowItemProps) {
+  const draft = useRetrStore((s) => s.drafts[entry.id]);
+  const candIdxRaw = useRetrStore((s) => s.candidateIndex[entry.id] ?? 0);
+  const selectEntry = useRetrStore((s) => s.selectEntry);
+  const setDraft = useRetrStore((s) => s.setDraft);
+  const clearDraft = useRetrStore((s) => s.clearDraft);
+  const commitDraft = useRetrStore((s) => s.commitDraft);
+  const cycleCandidate = useRetrStore((s) => s.cycleCandidate);
+  const toggleBookmark = useRetrStore((s) => s.toggleBookmark);
+  const setReviewStatus = useRetrStore((s) => s.setReviewStatus);
+  const acceptSingle = useRetrStore((s) => s.acceptSingle);
+  const rejectScope = useRetrStore((s) => s.rejectScope);
+
+  const [editing, setEditing] = useState(false);
+
+  const hasDraft = draft !== undefined;
+  const isEditing = editing || hasDraft;
+  const editValue = hasDraft ? draft : entry.current_text;
+
+  const stagedList = entry.pending_staged;
+  const hasStaged = stagedList.length > 0;
+  const candIdx = hasStaged ? candIdxRaw % stagedList.length : 0;
+  const activeCand = hasStaged ? stagedList[candIdx] : null;
+  const diffChunks = activeCand
+    ? computeWordDiff(entry.current_text, activeCand.proposed_text)
+    : [];
+
+  const rowClasses = [
+    "entry-row",
+    isSelected ? "selected" : "",
+    hasStaged ? "has-staged" : "",
+    entry.qa_status === "error" ? "has-err" : "",
+    entry.review_status === "approved" && !hasStaged && entry.qa_status !== "error"
+      ? "is-approved"
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const dirs = entry.context?.stage_directions ?? [];
+
+  return (
+    <div>
+      {showStageStrip && dirs.length > 0 && (
+        <div className="stage-strip">
+          {dirs.map((d, i) => (
+            <span key={i}>
+              {i > 0 && <span style={{ opacity: 0.4, marginRight: 8 }}>·</span>}
+              {d}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div
+        className={rowClasses}
+        onClick={() => void selectEntry(entry.id)}
+        data-entry-id={entry.id}
+      >
+        {/* Column 1: Speaker + index + bookmark */}
+        <div className="entry-meta-col">
+          <span className="entry-spk" title={entry.speaker_tag ?? entry.block_kind}>
+            {entry.speaker_tag ?? (entry.block_kind === "string" ? "UI" : "—")}
+          </span>
+          <span className="entry-num">#{entry.order_index + 1}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 20, height: 20, color: entry.bookmarked ? "var(--warning)" : undefined }}
+            title={entry.bookmarked ? "Снять закладку" : "Добавить закладку"}
+            aria-label="Закладка"
+            onClick={(e) => {
+              e.stopPropagation();
+              void toggleBookmark(entry.id, !entry.bookmarked);
+            }}
+          >
+            <IconStar size={12} filled={entry.bookmarked} />
+          </button>
+        </div>
+
+        {/* Column 2: Original with [var] and {tag} chips */}
+        <div className="entry-orig">{renderRenpyTokens(entry.original_text)}</div>
+
+        {/* Column 3: Inline Diff (if staged) + Editable Translation + Status/QA */}
+        <div className="entry-trans-col">
+          {activeCand && (
+            <div className="diff-box" data-testid={`staged-diff-${entry.id}`}>
+              <div className="diff-line">
+                {diffChunks.map((ch, idx) =>
+                  ch.kind === "del" ? (
+                    <span key={idx} className="diff-del">
+                      {ch.text}
+                    </span>
+                  ) : ch.kind === "add" ? (
+                    <span key={idx} className="diff-add">
+                      {renderRenpyTokens(ch.text)}
+                    </span>
+                  ) : (
+                    <span key={idx}>{renderRenpyTokens(ch.text)}</span>
+                  ),
+                )}
+              </div>
+
+              {activeCand.qa_issues.length > 0 && (
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                  {activeCand.qa_issues.map((iss, i) => (
+                    <span
+                      key={i}
+                      className={`badge ${iss.severity === "error" ? "err" : "warn"}`}
+                      title={iss.message}
+                    >
+                      {iss.code}: {iss.message}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="diff-meta">
+                <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                  {activeCand.is_stale && (
+                    <span className="badge warn" title="Строка изменилась вручную после генерации этой правки">
+                      stale (rev {activeCand.base_rev} → {entry.rev})
+                    </span>
+                  )}
+                  <span>{activeCand.reason ?? "Предложение агента"}</span>
+                </div>
+
+                <div className="mini-acts" onClick={(e) => e.stopPropagation()}>
+                  {stagedList.length > 1 && (
+                    <button
+                      type="button"
+                      className="mini-act"
+                      title="Переключить кандидата"
+                      onClick={() => cycleCandidate(entry.id, stagedList.length)}
+                    >
+                      {candIdx + 1}/{stagedList.length}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="mini-act ok"
+                    title="Принять в черновик (Draft)"
+                    onClick={() => void acceptSingle(activeCand.id, null, false)}
+                  >
+                    <IconCheck size={11} /> Draft
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-act ok"
+                    title="Принять и утвердить (Approved)"
+                    onClick={() => void acceptSingle(activeCand.id, null, true)}
+                  >
+                    <IconDoubleCheck size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-act no"
+                    title="Отклонить вариант"
+                    onClick={() =>
+                      void rejectScope({ kind: "staged_id", staged_id: activeCand.id })
+                    }
+                  >
+                    <IconClose size={10} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isEditing ? (
+            <textarea
+              className={`entry-edit-input ${hasDraft ? "dirty-draft" : ""}`}
+              rows={Math.min(5, Math.max(1, Math.ceil(editValue.length / 56)))}
+              value={editValue}
+              autoFocus={editing}
+              placeholder="Введите перевод… (Ctrl+Enter сохранить, Esc отменить)"
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setDraft(entry.id, e.target.value)}
+              onBlur={() => {
+                setEditing(false);
+                if (hasDraft) void commitDraft(entry.id);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  setEditing(false);
+                  void commitDraft(entry.id);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                  clearDraft(entry.id);
+                }
+              }}
+            />
+          ) : (
+            <div
+              className={`entry-read-box ${!entry.current_text ? "placeholder" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void selectEntry(entry.id);
+                setDraft(entry.id, entry.current_text);
+                setEditing(true);
+              }}
+              title="Кликните для редактирования"
+            >
+              {entry.current_text ? renderRenpyTokens(entry.current_text) : "Нет перевода…"}
+            </div>
+          )}
+
+          {/* Footer: Review status, QA badges, manual approve */}
+          <div className="entry-foot">
+            <div className="entry-foot-left">
+              {entry.review_status === "approved" && <span className="badge ok">Approved</span>}
+              {entry.review_status === "draft" && <span className="badge">Draft</span>}
+              {entry.review_status === "untranslated" && (
+                <span className="badge">Не переведено</span>
+              )}
+              {entry.qa_issues.map((iss, idx) => (
+                <span
+                  key={idx}
+                  className={`badge ${iss.severity === "error" ? "err" : "warn"}`}
+                  title={iss.message}
+                >
+                  {iss.code}
+                </span>
+              ))}
+            </div>
+
+            <div className="entry-foot-right" onClick={(e) => e.stopPropagation()}>
+              {entry.current_text.trim() !== "" && (
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  style={{ padding: "1px 6px", fontSize: 10.5 }}
+                  onClick={() =>
+                    void setReviewStatus(
+                      entry.id,
+                      entry.review_status === "approved" ? "draft" : "approved",
+                    )
+                  }
+                >
+                  {entry.review_status === "approved" ? "Снять Approved" : "✓✓ Approve"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});

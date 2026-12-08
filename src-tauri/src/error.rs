@@ -14,6 +14,8 @@ pub enum AppError {
     #[error("{0}")]
     Validation(String),
     #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
     Network(String),
     #[error("{0}")]
     Auth(String),
@@ -39,6 +41,7 @@ impl AppError {
             Self::Parse(_) => "E_PARSE",
             Self::NotFound(_) => "E_NOT_FOUND",
             Self::Validation(_) => "E_VALIDATION",
+            Self::Conflict(_) => "E_CONFLICT",
             Self::Network(_) => "E_NETWORK",
             Self::Auth(_) => "E_AUTH",
             Self::RateLimit(_) => "E_RATE_LIMIT",
@@ -81,6 +84,22 @@ impl From<rpy_core::Error> for AppError {
             rpy_core::Error::InvalidRegex(s) => Self::Validation(s),
             rpy_core::Error::CarriageReturnInText => Self::Validation(e.to_string()),
             rpy_core::Error::LineOutOfRange(_) => Self::Validation(e.to_string()),
+        }
+    }
+}
+
+impl From<retr_project::ProjectError> for AppError {
+    fn from(e: retr_project::ProjectError) -> Self {
+        match e {
+            retr_project::ProjectError::Io(io) => Self::Io(io),
+            retr_project::ProjectError::NotFound(s) => Self::NotFound(s),
+            retr_project::ProjectError::InvalidArgument(s) => Self::Validation(s),
+            retr_project::ProjectError::BibleReadOnly => Self::Blocked(e.to_string()),
+            retr_project::ProjectError::ExternalFileModified { .. } => {
+                Self::Conflict(e.to_string())
+            }
+            retr_project::ProjectError::Core(c) => Self::from(c),
+            other => Self::Internal(other.to_string()),
         }
     }
 }

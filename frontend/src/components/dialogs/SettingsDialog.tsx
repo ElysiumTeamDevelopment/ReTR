@@ -153,9 +153,11 @@ export function SettingsDialog() {
               <option key={th} value={th}>
                 {th === "system"
                   ? t("dialogs.settings.themeSystem")
-                  : th === "dark"
-                    ? t("dialogs.settings.themeDark")
-                    : t("dialogs.settings.themeLight")}
+                  : th === "graphite"
+                    ? "Graphite"
+                    : th === "obsidian"
+                      ? "Obsidian"
+                      : t("dialogs.settings.themeLight")}
               </option>
             ))}
           </select>

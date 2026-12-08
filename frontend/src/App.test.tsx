@@ -1,59 +1,87 @@
-import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
+import type { RetrProjectState, Settings } from "./api/types";
+import { useRetrStore } from "./store/retr";
+import { useSettingsStore } from "./store/settings";
 
-const fixtures = vi.hoisted(() => {
-  const meta = {
-    path: "/game/script.rpy",
-    output_path: "/game/script.rpy",
-    mode: "direct",
-    modified: true,
-    item_count: 1,
-    markers_count: 0,
-    detected_lang: null,
-    target_lang: null,
-    source_lang: "en",
-    can_undo: false,
-    can_redo: false,
-  };
-  const item = {
-    id: 1,
-    kind: "dialogue",
-    line_idx: 3,
-    text: "Hello world",
-    initial_text: "Hello world",
-    span: { line: 3, start: 4, end: 17, quoted: true },
-    char_tag: "e",
-    variable_name: null,
-    var_keyword: null,
-    context: { label: "start", screen: null, translate_lang: null, translate_id: null },
-    original: null,
-    has_marker: false,
-    modified: false,
-  };
-  const settings = {
-    schema_version: 3,
-    mode_selection_method: "auto",
-    default_source_language: "en",
-    default_target_language: "ru",
-    default_provider: null,
-    default_model: "",
-    default_reasoning: "auto",
-    openai_base_url: null,
-    use_detected_target_lang: true,
-    auto_prepare_project: true,
-    context_lines: 15,
-    request_delay_ms: 1000,
-    batch_delay_ms: 100,
-    allow_empty_strings: true,
-    theme: "system",
-    ui_language: "system",
-    check_updates_on_start: false,
-    crash_reports: false,
-    window: { w: 1200, h: 800, maximized: false },
-  };
-  return { meta, item, settings };
-});
+const defaultSettings: Settings = {
+  schema_version: 4,
+  mode_selection_method: "auto",
+  default_source_language: "en",
+  default_target_language: "ru",
+  default_tl_language: "russian",
+  default_provider: null,
+  default_model: "",
+  default_reasoning: "auto",
+  openai_base_url: null,
+  use_detected_target_lang: true,
+  auto_prepare_project: true,
+  auto_export_on_merge: false,
+  context_lines: 15,
+  request_delay_ms: 1000,
+  batch_delay_ms: 100,
+  allow_empty_strings: true,
+  theme: "graphite",
+  logo_variant: "d6",
+  ui_language: "ru",
+  check_updates_on_start: false,
+  crash_reports: false,
+  recent_projects: [],
+  window: { w: 1240, h: 820, maximized: false },
+};
+
+const sampleProject: RetrProjectState = {
+  game_root: "C:/games/DDU-dev",
+  name: "DDU-dev",
+  target_lang: "Russian",
+  available_langs: ["Russian"],
+  has_game_dir: true,
+  needs_prepare: false,
+  overview: {
+    source_lang: "english",
+    target_lang: "Russian",
+    files_count: 1,
+    dirty_files_count: 1,
+    total_entries: 10,
+    untranslated_count: 4,
+    draft_count: 5,
+    ai_reviewed_count: 0,
+    approved_count: 1,
+    pending_staged_count: 2,
+    conflict_staged_count: 0,
+    qa_warning_count: 1,
+    qa_error_count: 0,
+    characters_count: 3,
+    glossary_count: 1,
+  },
+  files: [
+    {
+      id: 1,
+      rel_tl_path: "script.rpy",
+      source_rpy_path: "script.rpy",
+      disk_sha256: "abc",
+      dirty_export: true,
+      total_entries: 10,
+      untranslated_count: 4,
+      pending_staged_count: 2,
+      qa_issue_count: 1,
+    },
+  ],
+  checkpoints: [],
+  external_modified: [],
+};
+
+const apiMocks = vi.hoisted(() => ({
+  settingsGet: vi.fn(),
+  settingsSet: vi.fn(),
+  retrListRecentProjects: vi.fn(),
+  retrProjectState: vi.fn(),
+  retrListScenes: vi.fn(),
+  retrQueryEntries: vi.fn(),
+  retrGetBible: vi.fn(),
+  appAbout: vi.fn(),
+}));
 
 vi.mock("./api/ipc", () => ({
   IpcError: class IpcError extends Error {
@@ -64,17 +92,7 @@ vi.mock("./api/ipc", () => ({
       this.code = code;
     }
   },
-  api: {
-    sessionState: vi.fn(async () => ({
-      tabs: [{ doc_id: 1, title: "script.rpy", path: "/game/script.rpy", modified: true }],
-      active: 1,
-    })),
-    docGet: vi.fn(async () => ({ meta: fixtures.meta, items: [fixtures.item] })),
-    settingsGet: vi.fn(async () => ({ settings: fixtures.settings })),
-    aiLanguages: vi.fn(async () => ({ languages: [] })),
-    aiProviders: vi.fn(async () => ({ providers: [] })),
-    aiListModels: vi.fn(async () => ({ models: [] })),
-  },
+  api: apiMocks,
 }));
 
 vi.mock("./api/events", () => ({
@@ -90,14 +108,84 @@ vi.mock("./api/dialogs", () => ({
   pickProjectFolder: vi.fn(async () => null),
 }));
 
-describe("App", () => {
-  it("renders shell: tab with modified marker, table header, status bar", async () => {
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("script.rpy")).toBeInTheDocument());
-    expect(screen.getByText("*")).toBeInTheDocument();
-    expect(screen.getByText("Mode: direct")).toBeInTheDocument();
-    expect(screen.getByText("File: script.rpy *")).toBeInTheDocument();
-    expect(screen.getByText("Items: 1")).toBeInTheDocument();
-    expect(screen.getByText("Editable")).toBeInTheDocument();
+beforeEach(() => {
+  vi.clearAllMocks();
+  let liveSettings = { ...defaultSettings };
+  apiMocks.settingsGet.mockImplementation(async () => ({ settings: liveSettings }));
+  apiMocks.settingsSet.mockImplementation(async (patch: Partial<Settings>) => {
+    liveSettings = { ...liveSettings, ...patch };
+    return { settings: liveSettings };
+  });
+  apiMocks.retrListRecentProjects.mockResolvedValue([
+    {
+      game_root: sampleProject.game_root,
+      name: sampleProject.name,
+      target_lang: sampleProject.target_lang,
+      last_opened_at: 1000,
+      exists: true,
+      overview: sampleProject.overview,
+    },
+  ]);
+  apiMocks.retrProjectState.mockResolvedValue(sampleProject);
+  apiMocks.retrListScenes.mockResolvedValue([]);
+  apiMocks.retrQueryEntries.mockResolvedValue([]);
+  apiMocks.retrGetBible.mockResolvedValue({
+    style_rules_md: "",
+    write_policy: "checkpoint",
+    characters: [],
+    glossary: [],
+  });
+  apiMocks.appAbout.mockResolvedValue({
+    name: "ReTR",
+    version: "0.99.0",
+    log_dir: null,
+    config_dir: null,
+    unrpyc_available: true,
+  });
+
+  useSettingsStore.setState({ settings: null, loading: false });
+  useRetrStore.setState({
+    uiMode: "agent",
+    hudOpen: false,
+    bibleDrawerOpen: false,
+    settingsOpen: false,
+    project: null,
+    recentProjects: [],
+    entries: [],
+    stagedPreview: [],
+    activityFeed: [],
+  });
+});
+
+describe("App (Stage 2 Compact M3)", () => {
+  it("applies Graphite theme & D6 logo by default and switches Agent <-> Workbench via Floating HUD", async () => {
+    const { container } = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId("agent-staged-card")).toBeInTheDocument());
+    expect(document.documentElement.dataset.theme).toBe("graphite");
+    expect(container.querySelector('[data-logo-variant="d6"]')).not.toBeNull();
+
+    // Open Floating HUD and switch to Workbench
+    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+    expect(screen.getByTestId("floating-hud")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Workbench" }));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+  });
+
+  it("lets the user pick logo colorway D1-D6 and theme Obsidian in SettingsDrawer", async () => {
+    const { container } = render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    expect(screen.getByTestId("settings-drawer")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("logo-opt-d3"));
+    await waitFor(() =>
+      expect(container.querySelector('header [data-logo-variant="d3"]')).not.toBeNull(),
+    );
+
+    fireEvent.click(screen.getByTestId("theme-opt-obsidian"));
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe("obsidian"));
   });
 });

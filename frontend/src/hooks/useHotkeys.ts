@@ -1,93 +1,48 @@
 import { useEffect } from "react";
-import {
-  closeActiveTab,
-  navigateRows,
-  openFilesDialog,
-  requestExit,
-  saveActiveDoc,
-  saveAllDocs,
-} from "../actions";
-import { useSessionStore } from "../store/session";
+import { useRetrStore } from "../store/retr";
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  return (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement
-  );
-}
-
-/** Совпадение по физической клавише (работает в любой раскладке) либо по e.key. */
-function keyMatches(e: KeyboardEvent, code: string, key: string): boolean {
-  return e.code === code || e.key.toLowerCase() === key;
-}
-
-/** Глобальные хоткеи (PLAN §5.2.16, маппинг legacy: F2 — next marker, F3 — toggle marker). */
+/** Глобальные горячие клавиши ReTR (Этап 2). */
 export function useHotkeys(): void {
   useEffect(() => {
-    function onKeyDown(e: KeyboardEvent): void {
+    const onKeyDown = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key;
-      const inField = isEditableTarget(e.target);
+      if (!ctrl) return;
+      const key = e.key.toLowerCase();
 
-      if (ctrl && !e.shiftKey && !e.altKey && keyMatches(e, "KeyO", "o")) {
+      // Ctrl+Shift+E — переключить Agent ↔ Workbench
+      if (e.shiftKey && key === "e") {
         e.preventDefault();
-        void openFilesDialog();
+        useRetrStore.getState().toggleUiMode();
         return;
       }
-      if (ctrl && e.shiftKey && keyMatches(e, "KeyS", "s")) {
-        e.preventDefault();
-        void saveAllDocs();
-        return;
-      }
-      if (ctrl && !e.shiftKey && !e.altKey && keyMatches(e, "KeyS", "s")) {
-        e.preventDefault();
-        void saveActiveDoc();
-        return;
-      }
-      if (ctrl && !e.shiftKey && !e.altKey && keyMatches(e, "KeyW", "w")) {
-        e.preventDefault();
-        closeActiveTab();
-        return;
-      }
-      if (ctrl && !e.shiftKey && !e.altKey && keyMatches(e, "KeyQ", "q")) {
-        e.preventDefault();
-        void requestExit();
-        return;
-      }
-      if (ctrl && key === "ArrowUp") {
-        e.preventDefault();
-        navigateRows(-1);
-        return;
-      }
-      if (ctrl && key === "ArrowDown") {
-        e.preventDefault();
-        navigateRows(1);
-        return;
-      }
-      if (key === "F2") {
-        e.preventDefault();
-        void useSessionStore.getState().nextMarker();
-        return;
-      }
-      if (key === "F3" && !inField) {
-        e.preventDefault();
-        const s = useSessionStore.getState();
-        if (s.selectedIds.length > 0) void s.toggleMarkers(s.selectedIds);
-        return;
-      }
-      if (ctrl && e.shiftKey && keyMatches(e, "KeyZ", "z") && !inField) {
-        e.preventDefault();
-        void useSessionStore.getState().redo();
-        return;
-      }
-      if (ctrl && !e.shiftKey && keyMatches(e, "KeyZ", "z") && !inField) {
-        e.preventDefault();
-        void useSessionStore.getState().undo();
-        return;
-      }
-    }
 
+      // Ctrl+S — Sync dirty-файлов в game/tl/
+      if (!e.shiftKey && key === "s") {
+        const st = useRetrStore.getState();
+        if (st.project) {
+          e.preventDefault();
+          void st.exportTl(false);
+        }
+        return;
+      }
+
+      // Ctrl+B — открыть/закрыть Библию
+      if (!e.shiftKey && key === "b") {
+        const st = useRetrStore.getState();
+        if (st.project) {
+          e.preventDefault();
+          st.setBibleDrawerOpen(!st.bibleDrawerOpen);
+        }
+        return;
+      }
+
+      // Ctrl+, — открыть/закрыть Настройки
+      if (!e.shiftKey && key === ",") {
+        e.preventDefault();
+        const st = useRetrStore.getState();
+        st.setSettingsOpen(!st.settingsOpen);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);

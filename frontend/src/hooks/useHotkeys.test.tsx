@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@testing-library/react";
-import type { DocMeta, Item } from "../api/types";
-import { useSessionStore } from "../store/session";
+import { useRetrStore } from "../store/retr";
 import { useHotkeys } from "./useHotkeys";
 
 vi.mock("../api/ipc", () => ({
@@ -14,54 +13,17 @@ vi.mock("../api/ipc", () => ({
     }
   },
   api: {
-    docGet: vi.fn(),
-    docUndo: vi.fn(),
-    docRedo: vi.fn(),
+    retrExportTl: vi.fn(),
+    retrGetBible: vi.fn(async () => ({
+      style_rules_md: "",
+      write_policy: "checkpoint",
+      characters: [],
+      glossary: [],
+    })),
   },
 }));
 
-vi.mock("../api/dialogs", () => ({
-  pickRpyFiles: vi.fn(async () => []),
-  pickSavePath: vi.fn(async () => null),
-  pickProjectFolder: vi.fn(async () => null),
-}));
-
 import { api } from "../api/ipc";
-
-function makeMeta(over: Partial<DocMeta> = {}): DocMeta {
-  return {
-    path: "/game/a.rpy",
-    output_path: "/game/a.rpy",
-    mode: "direct",
-    modified: false,
-    item_count: 1,
-    markers_count: 0,
-    detected_lang: null,
-    target_lang: null,
-    source_lang: null,
-    can_undo: true,
-    can_redo: false,
-    ...over,
-  };
-}
-
-function makeItem(): Item {
-  return {
-    id: 10,
-    kind: "dialogue",
-    line_idx: 1,
-    text: "hello",
-    initial_text: "hello",
-    span: { line: 1, start: 0, end: 5, quoted: true },
-    char_tag: "e",
-    variable_name: null,
-    var_keyword: null,
-    context: { label: null, screen: null, translate_lang: null, translate_id: null },
-    original: null,
-    has_marker: false,
-    modified: false,
-  };
-}
 
 function Harness() {
   useHotkeys();
@@ -72,52 +34,69 @@ function pressKey(init: KeyboardEventInit): void {
   window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
 }
 
-describe("useHotkeys", () => {
+describe("useHotkeys (Stage 2)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useSessionStore.setState({
-      tabs: [{ doc_id: 1, title: "a.rpy", path: "/game/a.rpy", modified: false }],
-      activeDocId: 1,
-      docs: { 1: { meta: makeMeta(), items: [makeItem()], total: 1 } },
-      selectedIds: [],
-      busy: false,
+    useRetrStore.setState({
+      uiMode: "agent",
+      bibleDrawerOpen: false,
+      settingsOpen: false,
+      project: {
+        game_root: "/game",
+        name: "Demo",
+        target_lang: "russian",
+        available_langs: ["russian"],
+        has_game_dir: true,
+        needs_prepare: false,
+        overview: {
+          source_lang: "english",
+          target_lang: "russian",
+          files_count: 1,
+          dirty_files_count: 1,
+          total_entries: 1,
+          untranslated_count: 0,
+          draft_count: 1,
+          ai_reviewed_count: 0,
+          approved_count: 0,
+          pending_staged_count: 0,
+          conflict_staged_count: 0,
+          qa_warning_count: 0,
+          qa_error_count: 0,
+          characters_count: 0,
+          glossary_count: 0,
+        },
+        files: [],
+        checkpoints: [],
+        external_modified: [],
+      },
     });
   });
 
-  it("Ctrl+Z triggers undo on the active document", async () => {
-    vi.mocked(api.docUndo).mockResolvedValue({ applied: "edit_text", items_changed: [10] });
-    vi.mocked(api.docGet).mockResolvedValue({ meta: makeMeta(), items: [makeItem()] });
+  it("Ctrl+Shift+E toggles Agent <-> Workbench", () => {
     render(<Harness />);
-    pressKey({ ctrlKey: true, key: "z", code: "KeyZ" });
-    await vi.waitFor(() => expect(api.docUndo).toHaveBeenCalledWith(1));
+    pressKey({ ctrlKey: true, shiftKey: true, key: "E" });
+    expect(useRetrStore.getState().uiMode).toBe("workbench");
+    pressKey({ ctrlKey: true, shiftKey: true, key: "e" });
+    expect(useRetrStore.getState().uiMode).toBe("agent");
   });
 
-  it("Ctrl+Z works on non-Latin layouts (matched by physical key code)", async () => {
-    vi.mocked(api.docUndo).mockResolvedValue({ applied: "delete_line", items_changed: [10] });
-    vi.mocked(api.docGet).mockResolvedValue({ meta: makeMeta(), items: [makeItem()] });
+  it("Ctrl+S exports dirty files to game/tl/", async () => {
+    vi.mocked(api.retrExportTl).mockResolvedValue({
+      report: { files_exported: 1, entries_written: 1 },
+      overview: useRetrStore.getState().project!.overview,
+      files: [],
+      external_modified: [],
+    });
     render(<Harness />);
-    // Русская раскладка: физическая Z даёт e.key === "я".
-    pressKey({ ctrlKey: true, key: "я", code: "KeyZ" });
-    await vi.waitFor(() => expect(api.docUndo).toHaveBeenCalledWith(1));
+    pressKey({ ctrlKey: true, key: "s" });
+    await vi.waitFor(() => expect(api.retrExportTl).toHaveBeenCalledWith(false));
   });
 
-  it("Ctrl+Shift+Z triggers redo", async () => {
-    vi.mocked(api.docRedo).mockResolvedValue({ applied: "insert_line", items_changed: [10] });
-    vi.mocked(api.docGet).mockResolvedValue({ meta: makeMeta(), items: [makeItem()] });
+  it("Ctrl+, toggles Settings drawer and Ctrl+B toggles Bible drawer", () => {
     render(<Harness />);
-    pressKey({ ctrlKey: true, shiftKey: true, key: "Z", code: "KeyZ" });
-    await vi.waitFor(() => expect(api.docRedo).toHaveBeenCalledWith(1));
-  });
-
-  it("Ctrl+Z is ignored while typing in a field", () => {
-    render(<Harness />);
-    const textarea = document.createElement("textarea");
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.dispatchEvent(
-      new KeyboardEvent("keydown", { ctrlKey: true, key: "z", code: "KeyZ", bubbles: true }),
-    );
-    expect(api.docUndo).not.toHaveBeenCalled();
-    textarea.remove();
+    pressKey({ ctrlKey: true, key: "," });
+    expect(useRetrStore.getState().settingsOpen).toBe(true);
+    pressKey({ ctrlKey: true, key: "b" });
+    expect(useRetrStore.getState().bibleDrawerOpen).toBe(true);
   });
 });
