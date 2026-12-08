@@ -36,6 +36,20 @@ export function useHotkeys(): void {
         return;
       }
 
+      // Ctrl+L — показать/скрыть правую панель чата агента в Workbench (как в Cursor)
+      if (!e.shiftKey && key === "l") {
+        const st = useRetrStore.getState();
+        if (st.uiMode === "workbench") {
+          e.preventDefault();
+          if (st.inspectorOpen && st.rightPanelTab === "chat") {
+            st.setInspectorOpen(false);
+          } else {
+            st.setRightPanelTab("chat");
+          }
+        }
+        return;
+      }
+
       // Ctrl+, — открыть/закрыть Настройки
       if (!e.shiftKey && key === ",") {
         e.preventDefault();

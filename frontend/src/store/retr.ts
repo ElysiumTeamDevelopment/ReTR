@@ -24,6 +24,7 @@ import { useUiStore } from "./ui";
 
 export type UiMode = "agent" | "workbench";
 export type WorkbenchTab = "files" | "bible" | "qa" | "checkpoints";
+export type RightPanelTab = "chat" | "inspector";
 export type FilterPreset =
   | "all"
   | "untranslated"
@@ -113,6 +114,7 @@ interface RetrState {
   entriesLoading: boolean;
   selectedEntryId: number | null;
   inspectorOpen: boolean;
+  rightPanelTab: RightPanelTab;
   tmMatch: TmMatch | null;
 
   /** Черновики активного редактирования по `entry_id` — не теряются при скролле таблицы! */
@@ -133,6 +135,7 @@ interface RetrState {
   setSettingsOpen: (open: boolean) => void;
   setWorkbenchTab: (tab: WorkbenchTab) => void;
   setInspectorOpen: (open: boolean) => void;
+  setRightPanelTab: (tab: RightPanelTab) => void;
 
   loadRecentProjects: () => Promise<void>;
   removeRecentProject: (gameRoot: string) => Promise<void>;
@@ -211,7 +214,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   qaEntries: [],
   entriesLoading: false,
   selectedEntryId: null,
-  inspectorOpen: false,
+  inspectorOpen: true,
+  rightPanelTab: "chat",
   tmMatch: null,
 
   drafts: {},
@@ -252,6 +256,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   },
 
   setInspectorOpen: (open) => set({ inspectorOpen: open }),
+  setRightPanelTab: (tab) => set({ rightPanelTab: tab, inspectorOpen: true }),
 
   loadRecentProjects: async () => {
     try {

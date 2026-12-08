@@ -171,6 +171,12 @@ describe("App (Stage 2 Compact M3)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Workbench" }));
     await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    expect(screen.getByTestId("workbench-right-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("workbench-chat-tab")).toBeInTheDocument();
+
+    // Switch right panel to Inspector tab and back
+    fireEvent.click(screen.getByRole("tab", { name: "Инспектор" }));
+    expect(screen.getByTestId("workbench-inspector-tab")).toBeInTheDocument();
   });
 
   it("lets the user pick logo colorway D1-D6 and theme Obsidian in SettingsDrawer", async () => {

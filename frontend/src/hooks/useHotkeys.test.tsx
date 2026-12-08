@@ -99,4 +99,14 @@ describe("useHotkeys (Stage 2)", () => {
     pressKey({ ctrlKey: true, key: "b" });
     expect(useRetrStore.getState().bibleDrawerOpen).toBe(true);
   });
+
+  it("Ctrl+L toggles the Workbench right chat panel", () => {
+    useRetrStore.setState({ uiMode: "workbench", inspectorOpen: true, rightPanelTab: "chat" });
+    render(<Harness />);
+    pressKey({ ctrlKey: true, key: "l" });
+    expect(useRetrStore.getState().inspectorOpen).toBe(false);
+    pressKey({ ctrlKey: true, key: "l" });
+    expect(useRetrStore.getState().inspectorOpen).toBe(true);
+    expect(useRetrStore.getState().rightPanelTab).toBe("chat");
+  });
 });

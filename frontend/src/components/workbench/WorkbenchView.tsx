@@ -4,6 +4,7 @@ import type { MergeScope, RejectTarget } from "../../api/types";
 import { type FilterPreset, useRetrStore } from "../../store/retr";
 import { IconCheck, IconClose, IconPanelRight, IconSearch } from "../common/Icons";
 import { EntryRowItem } from "./EntryRowItem";
+import { WorkbenchRightPanel } from "./WorkbenchRightPanel";
 import { WorkbenchSidebar } from "./WorkbenchSidebar";
 
 export function WorkbenchView() {
@@ -16,7 +17,6 @@ export function WorkbenchView() {
   const searchQuery = useRetrStore((s) => s.searchQuery);
   const selectedEntryId = useRetrStore((s) => s.selectedEntryId);
   const inspectorOpen = useRetrStore((s) => s.inspectorOpen);
-  const tmMatch = useRetrStore((s) => s.tmMatch);
 
   const setFilterPreset = useRetrStore((s) => s.setFilterPreset);
   const setSearchQuery = useRetrStore((s) => s.setSearchQuery);
@@ -24,8 +24,6 @@ export function WorkbenchView() {
   const acceptScope = useRetrStore((s) => s.acceptScope);
   const rejectScope = useRetrStore((s) => s.rejectScope);
   const exportTl = useRetrStore((s) => s.exportTl);
-  const setDraft = useRetrStore((s) => s.setDraft);
-  const commitDraft = useRetrStore((s) => s.commitDraft);
 
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const parentRef = useRef<HTMLDivElement>(null);
@@ -180,7 +178,8 @@ export function WorkbenchView() {
             <button
               type="button"
               className={`icon-btn ${inspectorOpen ? "active" : ""}`}
-              title="Инспектор контекста и Translation Memory"
+              title="Панель чата и инспектора (Ctrl+L)"
+              aria-label="Панель чата и инспектора"
               onClick={() => setInspectorOpen(!inspectorOpen)}
             >
               <IconPanelRight size={14} />
@@ -257,92 +256,9 @@ export function WorkbenchView() {
         </div>
       </section>
 
-      {/* Collapsible Right Inspector (Context + TM + Metadata) */}
+      {/* Collapsible Cursor-style Right Panel (Agent Chat + Context/TM Inspector) */}
       {inspectorOpen && (
-        <aside className="wb-inspector" aria-label="Инспектор строки">
-          <div className="wb-side-head">
-            <span className="sb-title">Инспектор</span>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setInspectorOpen(false)}
-              aria-label="Скрыть инспектор"
-            >
-              <IconClose size={12} />
-            </button>
-          </div>
-          <div className="insp-body">
-            {!selectedEntry ? (
-              <div className="hud-muted">Выберите строку, чтобы увидеть контекст и TM.</div>
-            ) : (
-              <>
-                <div className="insp-card">
-                  <span className="sb-title">Метаданные</span>
-                  <div className="hud-row">
-                    <span className="hud-muted">ID / rev</span>
-                    <span className="hud-mono">
-                      #{selectedEntry.id} · r{selectedEntry.rev}
-                    </span>
-                  </div>
-                  {selectedEntry.tl_id && (
-                    <div className="hud-row">
-                      <span className="hud-muted">tl_id</span>
-                      <span className="hud-mono">{selectedEntry.tl_id}</span>
-                    </div>
-                  )}
-                  <div className="hud-row">
-                    <span className="hud-muted">Сцена</span>
-                    <span className="hud-mono">{selectedEntry.scene_label ?? "—"}</span>
-                  </div>
-                  {selectedEntry.context?.source_file && (
-                    <div className="hud-row">
-                      <span className="hud-muted">Источник</span>
-                      <span className="hud-mono">
-                        {selectedEntry.context.source_file}
-                        {selectedEntry.context.line ? `:${selectedEntry.context.line}` : ""}
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                {selectedEntry.context && selectedEntry.context.stage_directions.length > 0 && (
-                  <div className="insp-card">
-                    <span className="sb-title">Ремарки сцены (AST)</span>
-                    {selectedEntry.context.stage_directions.map((d, i) => (
-                      <div key={i} className="hud-mono">
-                        {d}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="insp-card">
-                  <span className="sb-title">Translation Memory</span>
-                  {tmMatch ? (
-                    <>
-                      <div>{tmMatch.translated_text}</div>
-                      <div className="hud-row">
-                        <span className="hud-muted">Использований: {tmMatch.hits}</span>
-                        <button
-                          type="button"
-                          className="m3-btn tonal sm"
-                          onClick={() => {
-                            setDraft(selectedEntry.id, tmMatch.translated_text);
-                            void commitDraft(selectedEntry.id);
-                          }}
-                        >
-                          Применить
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <span className="hud-muted">Точных совпадений в TM нет</span>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        </aside>
+        <WorkbenchRightPanel selectedEntry={selectedEntry} currentScope={currentScope} />
       )}
     </div>
   );
