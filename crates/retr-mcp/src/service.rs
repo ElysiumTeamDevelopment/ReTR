@@ -26,6 +26,14 @@ pub struct BatchTriggerRequest {
     #[serde(default = "default_true")]
     pub only_untranslated: bool,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    #[serde(default = "default_true")]
+    pub prefill_tm: bool,
+    #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
     pub endpoint_id: Option<String>,
@@ -670,6 +678,10 @@ impl McpService {
                 file_ids: Vec::new(),
                 scene_labels: Vec::new(),
                 only_untranslated: true,
+                mode: None,
+                chunk_size: None,
+                concurrency: None,
+                prefill_tm: true,
                 profile: None,
                 endpoint_id: None,
                 model: None,

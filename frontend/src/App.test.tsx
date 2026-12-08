@@ -100,6 +100,7 @@ const apiMocks = vi.hoisted(() => ({
   retrAgentRetry: vi.fn(),
   retrListQaRules: vi.fn(),
   retrBatchList: vi.fn(),
+  retrBatchStart: vi.fn(),
   appAbout: vi.fn(),
 }));
 
@@ -748,5 +749,100 @@ describe("App (Stage 2 Compact M3)", () => {
     await waitFor(() => expect(apiMocks.retrHarnessUpsert).toHaveBeenCalled());
     const savedProfile = apiMocks.retrHarnessUpsert.mock.calls.at(-1)?.[0];
     expect(savedProfile?.strict_isolation).toBe(false);
+  });
+
+  it("opens Batch v2 popover with mode selection and groups file workers under one sidebar batch card", async () => {
+    apiMocks.retrEndpointsList.mockResolvedValue({
+      endpoints: [
+        {
+          id: "ep1",
+          name: "OpenAI",
+          protocol: "open_ai_compat",
+          base_url: "https://api.openai.com/v1",
+          default_model: "gpt-4o-mini",
+          reasoning: "auto",
+          max_concurrency: 2,
+          request_delay_ms: 0,
+          key_present: true,
+          masked_tail: "...1234",
+        },
+      ],
+      active_endpoint_id: "ep1",
+    });
+    apiMocks.retrListSessions.mockResolvedValue([
+      {
+        id: 1,
+        title: "Основная сессия",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: "ep1",
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 128000,
+        created_at: 1,
+        updated_at: 1,
+      },
+      {
+        id: 20,
+        title: "day1.rpy",
+        kind: "batch_worker",
+        parent_session_id: 1,
+        batch_job_id: 7,
+        batch_chunk_id: 100,
+        driver_kind: "builtin_api",
+        profile_id: "ep1",
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "running",
+        tokens_in: 120,
+        tokens_out: 40,
+        context_used: 160,
+        context_limit: 128000,
+        created_at: 2,
+        updated_at: 2,
+      },
+    ]);
+    apiMocks.retrBatchStart.mockResolvedValue({
+      id: 7,
+      driver_kind: "builtin_api",
+      profile_id: "ep1",
+      model: "gpt-4o-mini",
+      status: "running",
+      config_json: JSON.stringify({ mode: "autonomous_agent", chunk_size: 70, prefill_tm: true }),
+      total_chunks: 3,
+      done_chunks: 1,
+      running_chunks: 1,
+      failed_chunks: 0,
+      created_at: 2,
+      updated_at: 2,
+    });
+
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId("batch-menu-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("batch-menu-btn"));
+    expect(screen.getByTestId("batch-launch-popover")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("batch-mode-autonomous_agent"));
+    fireEvent.click(screen.getByTestId("batch-launch-submit-btn"));
+
+    await waitFor(() => expect(apiMocks.retrBatchStart).toHaveBeenCalled());
+    expect(apiMocks.retrBatchStart.mock.calls[0]?.[0]).toMatchObject({
+      mode: "autonomous_agent",
+      chunk_size: 70,
+      prefill_tm: true,
+    });
+
+    // Grouped batch card appears in sidebar with file-level worker `day1.rpy` nested inside it
+    await waitFor(() => expect(screen.getByTestId("sidebar-batch-job-7")).toBeInTheDocument());
+    expect(screen.getByTestId("sidebar-batch-job-7").textContent).toContain("Агент");
+    expect(screen.getByTestId("sidebar-batch-worker-20").textContent).toContain("day1.rpy");
   });
 });

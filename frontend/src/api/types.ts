@@ -817,12 +817,17 @@ export interface EntryAttachment {
   scene_label?: string | null;
 }
 
+export type BatchMode = "auto" | "pipeline" | "autonomous_agent";
+
 export interface BatchConfig {
   file_ids: number[];
   scene_labels: string[];
   only_untranslated: boolean;
   chunk_size: number;
   max_qa_retries: number;
+  mode?: BatchMode;
+  concurrency?: number;
+  prefill_tm?: boolean;
 }
 
 export interface BatchJobSummary {

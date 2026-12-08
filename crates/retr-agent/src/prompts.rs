@@ -194,6 +194,199 @@ pub fn build_batch_chunk_prompt(
     out
 }
 
+/// Статичный System-промпт на целый файл для Потокового конвейера (BatchMode::Pipeline).
+/// Закрепляется в `messages[0]` на все ходы файла, чтобы провайдер попадал в Prompt Cache (KV-кэш).
+pub fn build_pipeline_file_system_prompt(
+    target_lang: &str,
+    file_label: &str,
+    bible: &BibleSnapshot,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Ты — профессиональный локализатор визуальных новелл Ren'Py. Переводи реплики файла `{file_label}` на язык `{target_lang}`.\n\
+         На каждый запрос пользователя возвращай ТОЛЬКО валидный JSON-массив объектов формата `[{{\"id\": <entry_id>, \"text\": \"<перевод>\"}}]` без пояснений и без markdown-блоков.\n\
+         КРИТИЧЕСКИ ВАЖНО:\n\
+         - Сохраняй в точности все интерполяции `[var]`, `[var!t]` и теги Ren'Py `{{i}}...{{/i}}`, `{{b}}`, `{{color=...}}`, `{{w}}`, `{{p}}`, `{{nw}}`, `{{fast}}`, `{{cps=...}}`.\n\
+         - Не оборачивай перевод в лишние кавычки вокруг всей строки.\n\
+         - Держи единый стиль, обращения («ты»/«вы») и интонации персонажей на протяжении всей сцены и файла.\n\n"
+    ));
+
+    if !bible.style_rules_md.trim().is_empty() {
+        out.push_str("## Правила стиля\n");
+        out.push_str(bible.style_rules_md.trim());
+        out.push_str("\n\n");
+    }
+
+    if !bible.characters.is_empty() {
+        out.push_str("## Персонажи файла\n");
+        for c in &bible.characters {
+            out.push_str(&format!(
+                "- `{}`: {} -> {}",
+                c.tag, c.original_name, c.translated_name
+            ));
+            if let Some(ref g) = c.gender {
+                out.push_str(&format!(" ({g})"));
+            }
+            if let Some(ref st) = c.speech_style {
+                out.push_str(&format!(" | стиль: {st}"));
+            }
+            if !c.addressing.is_empty() {
+                let pairs: Vec<String> = c
+                    .addressing
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect();
+                out.push_str(&format!(" | обращения: {}", pairs.join(", ")));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !bible.glossary.is_empty() {
+        out.push_str("## Глоссарий файла\n");
+        for g in &bible.glossary {
+            out.push_str(&format!("- {} => {}", g.source_term, g.target_term));
+            if !g.forbidden.is_empty() {
+                out.push_str(&format!(" (НЕ использовать: {})", g.forbidden.join(", ")));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Компактный User-ход внутри мульти-ходового диалога файла (`BatchMode::Pipeline`):
+/// не дублирует Библию (она в KV-кэше `System`), подаёт только новую пачку строк (и опциональный хвост после сброса контекста).
+pub fn build_pipeline_batch_user_prompt(
+    scene_label: Option<&str>,
+    entries: &[EntryRow],
+    prev_window: &[(Option<String>, String, String)],
+    tm_hints: &[(i64, TmMatch)],
+) -> String {
+    let mut out = String::new();
+    if let Some(sc) = scene_label.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("Сцена: `{sc}`\n\n"));
+    }
+
+    if !prev_window.is_empty() {
+        out.push_str("## Предыдущие переведённые реплики для связности (НЕ переводи повторно)\n");
+        for (spk, orig, cur) in prev_window {
+            out.push_str(&format!(
+                "- [{}] {:?} => {:?}\n",
+                spk.as_deref().unwrap_or("-"),
+                orig,
+                cur
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !tm_hints.is_empty() {
+        out.push_str("## Подсказки из Translation Memory\n");
+        for (eid, tm) in tm_hints {
+            out.push_str(&format!(
+                "- id={eid}: {:?} => {:?}\n",
+                tm.original_text, tm.translated_text
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Реплики для перевода (верни только JSON-массив)\n");
+    for e in entries {
+        let spk = e.speaker_tag.as_deref().unwrap_or("-");
+        let dirs = e
+            .context
+            .as_ref()
+            .filter(|c| !c.stage_directions.is_empty())
+            .map(|c| format!(" | stage=[{}]", c.stage_directions.join("; ")))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- id={} | kind={} | speaker={}{} | original={:?}\n",
+            e.id,
+            e.block_kind.as_str(),
+            spk,
+            dirs,
+            e.original_text
+        ));
+    }
+    out
+}
+
+/// Компактный таргетированный QA-ретрай в рамках того же диалога файла.
+pub fn build_pipeline_qa_retry_prompt(
+    entries: &[EntryRow],
+    qa_retry_feedback: &[(i64, String, String)],
+) -> String {
+    let mut out = String::from(
+        "Исправь ошибки QA в указанных строках и верни ТОЛЬКО валидный JSON-массив `[{\"id\": <entry_id>, \"text\": \"<исправленный перевод>\"}]` для этих строк:\n\n",
+    );
+    for (eid, bad_text, err_msg) in qa_retry_feedback {
+        let orig = entries
+            .iter()
+            .find(|e| e.id == *eid)
+            .map(|e| e.original_text.as_str())
+            .unwrap_or("");
+        out.push_str(&format!(
+            "- id={eid} | original={orig:?} | прошлый вариант={bad_text:?} | ОШИБКА QA: {err_msg}\n"
+        ));
+    }
+    out
+}
+
+/// Промпт автономного долгоживущего агента на целый файл (`BatchMode::AutonomousAgent`).
+pub fn build_autonomous_file_agent_prompt(
+    target_lang: &str,
+    file_id: i64,
+    file_label: &str,
+    scene_summary: &[(Option<String>, usize)],
+    total_remaining: usize,
+    tm_prefilled: usize,
+    is_continuation: bool,
+) -> String {
+    let mut out = String::new();
+    if is_continuation {
+        out.push_str(&format!(
+            "Продолжи автономный перевод файла `{file_label}` (`file_id={file_id}`) на язык `{target_lang}`.\n\
+             Осталось непереведённых строк: {total_remaining}.\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "Выполни автономный перевод файла `{file_label}` (`file_id={file_id}`) визуальной новеллы Ren'Py на язык `{target_lang}`.\n\
+             Осталось перевести строк: {total_remaining}"
+        ));
+        if tm_prefilled > 0 {
+            out.push_str(&format!(
+                " (ещё {tm_prefilled} точных совпадений уже заполнено из TM)"
+            ));
+        }
+        out.push_str(".\n");
+    }
+
+    if !scene_summary.is_empty() {
+        out.push_str("\nНезавершённые сцены в этом файле:\n");
+        for (sc, count) in scene_summary {
+            out.push_str(&format!(
+                "- `{}` ({count} стр.)\n",
+                sc.as_deref().unwrap_or("(global)")
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "\nАлгоритм работы:\n\
+         1. Если ещё не читал Библию в этой сессии — вызови `get_bible` один раз.\n\
+         2. Последовательно переведи ВСЕ перечисленные сцены этого файла (`file_id={file_id}`): читай крупными порциями через `read_scene(file_id={file_id}, only_untranslated=true, limit=100)`.\n\
+         3. Сохраняй переводы пачками через `stage_edits` (сохраняя все `[var]` и `{{tag}}` Ren'Py, стиль персонажей и глоссарий).\n\
+         4. Проверяй QA-ответ `stage_edits`: если есть `Error`, сразу исправь проблемные строки повторным `stage_edits`.\n\
+         5. Не останавливайся после одной сцены — дойди до конца файла, пока в `file_id={file_id}` не останется непереведённых строк, и затем дай краткий итог."
+    ));
+    out
+}
+
 /// Извлекает JSON-массив из ответа LLM (терпим к случайным ```json ... ``` обёрткам).
 pub fn extract_json_array(raw: &str) -> Result<Vec<serde_json::Value>, String> {
     let trimmed = raw.trim();

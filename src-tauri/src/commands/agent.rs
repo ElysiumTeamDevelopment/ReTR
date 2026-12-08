@@ -7,7 +7,7 @@ use std::sync::Arc;
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
     detect_harnesses, list_harness_models, merge_with_default_harnesses, AgentEvent,
-    AgentRunConfig, BatchConfig, BatchEngine, BuiltinApiDriver, EntryAttachment,
+    AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver, EntryAttachment,
     ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
     InlineEditRequest,
 };
@@ -915,10 +915,19 @@ fn spawn_chat_turn<R: Runtime>(
         )
         .map_err(|e| e.to_string())?;
         let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
+        let mode = match req.mode.as_deref() {
+            Some("pipeline") => BatchMode::Pipeline,
+            Some("autonomous_agent") => BatchMode::AutonomousAgent,
+            _ => BatchMode::Auto,
+        };
         let cfg = BatchConfig {
             file_ids: req.file_ids,
             scene_labels: req.scene_labels,
             only_untranslated: req.only_untranslated,
+            chunk_size: req.chunk_size.unwrap_or(70),
+            mode,
+            concurrency: req.concurrency.unwrap_or(0),
+            prefill_tm: req.prefill_tm,
             ..Default::default()
         };
         let effective_model = target_model
@@ -1194,10 +1203,19 @@ fn spawn_harness_chat_turn<R: Runtime>(
     let db_batch = db_path.clone();
     let batch_trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
         let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
+        let mode = match req.mode.as_deref() {
+            Some("pipeline") => BatchMode::Pipeline,
+            Some("autonomous_agent") => BatchMode::AutonomousAgent,
+            _ => BatchMode::Auto,
+        };
         let cfg = BatchConfig {
             file_ids: req.file_ids,
             scene_labels: req.scene_labels,
             only_untranslated: req.only_untranslated,
+            chunk_size: req.chunk_size.unwrap_or(70),
+            mode,
+            concurrency: req.concurrency.unwrap_or(0),
+            prefill_tm: req.prefill_tm,
             ..Default::default()
         };
         let eff_model = model_batch

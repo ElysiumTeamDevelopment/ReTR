@@ -2094,11 +2094,14 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       return false;
     }
     const fullCfg: BatchConfig = {
-      file_ids: config?.file_ids ?? (get().selectedFileId ? [get().selectedFileId!] : []),
+      file_ids: config?.file_ids ?? [],
       scene_labels: config?.scene_labels ?? [],
       only_untranslated: config?.only_untranslated ?? true,
-      chunk_size: config?.chunk_size ?? 35,
+      chunk_size: config?.chunk_size ?? 70,
       max_qa_retries: config?.max_qa_retries ?? 2,
+      mode: config?.mode ?? "auto",
+      concurrency: config?.concurrency ?? 0,
+      prefill_tm: config?.prefill_tm ?? true,
     };
     try {
       const job = await api.retrBatchStart(fullCfg, {
@@ -2111,7 +2114,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       set((s) => ({ batchJobs: [job, ...s.batchJobs] }));
       useUiStore
         .getState()
-        .pushToast("info", `Запущен батч #${job.id} (${job.total_chunks} чанков)`);
+        .pushToast("info", `Запущен батч #${job.id} (${job.total_chunks} этапов)`);
       return true;
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));

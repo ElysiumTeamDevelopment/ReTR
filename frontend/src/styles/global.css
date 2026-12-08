@@ -3220,6 +3220,147 @@ button:disabled {
   color: var(--text-dim);
 }
 
+/* ── Grouped Batch Jobs in Sidebar & Batch Launch Popover ─────────────────── */
+.sb-batch-section {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--outline-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sb-batch-card {
+  border-radius: var(--r-ctrl);
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--s-high) 45%, transparent);
+}
+
+.sb-batch-card.active {
+  border-color: color-mix(in srgb, var(--tertiary) 35%, transparent);
+}
+
+.sb-batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--text);
+  border-radius: var(--r-ctrl);
+}
+
+.sb-batch-head:hover {
+  background: var(--s-high);
+}
+
+.sb-batch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-batch-caret {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.sb-batch-mode {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: var(--r-badge);
+  background: var(--s-base);
+  color: var(--text-var);
+}
+
+.sb-batch-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sb-batch-workers {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: 3px;
+}
+
+.batch-menu-anchor {
+  position: relative;
+}
+
+.batch-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 310px;
+  z-index: 60;
+  background: var(--s-pop);
+  border: 1px solid var(--outline);
+  border-radius: var(--r-card);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.batch-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.batch-pop-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-var);
+}
+
+.batch-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-var);
+}
+
+.batch-pop-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.batch-pop-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.batch-pop-warn {
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: var(--r-ctrl);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  color: var(--text);
+}
+
 .mp-check {
   color: var(--primary);
   font-weight: 700;

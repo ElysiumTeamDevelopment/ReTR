@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
+import type { BatchMode } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
@@ -29,6 +30,9 @@ export function AgentView() {
   const lastErrorBySession = useRetrStore((s) => s.lastErrorBySession);
   const compactingSessionId = useRetrStore((s) => s.compactingSessionId);
   const batchJobs = useRetrStore((s) => s.batchJobs);
+  const selectedFileId = useRetrStore((s) => s.selectedFileId);
+  const activeHarnessId = useRetrStore((s) => s.activeHarnessId);
+  const harnesses = useRetrStore((s) => s.harnesses);
 
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
   const dismissPreparePrompt = useRetrStore((s) => s.dismissPreparePrompt);
@@ -61,7 +65,32 @@ export function AgentView() {
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
   const [editingMessageText, setEditingMessageText] = useState("");
   const [pendingRewind, setPendingRewind] = useState<PendingRewindAction | null>(null);
+  const [batchMenuOpen, setBatchMenuOpen] = useState(false);
+  const [batchMode, setBatchMode] = useState<BatchMode>("auto");
+  const [batchScope, setBatchScope] = useState<"project" | "file">("project");
+  const [batchChunkSize, setBatchChunkSize] = useState(70);
+  const [batchConcurrency, setBatchConcurrency] = useState(0);
+  const [batchPrefillTm, setBatchPrefillTm] = useState(true);
+  const batchMenuRef = useRef<HTMLDivElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!batchMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (batchMenuRef.current && !batchMenuRef.current.contains(e.target as Node)) {
+        setBatchMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBatchMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [batchMenuOpen]);
 
   const ov = project?.overview;
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -422,14 +451,161 @@ export function AgentView() {
             >
               Собрать Библию
             </button>
-            <button
-              type="button"
-              className="m3-btn ghost sm"
-              disabled={Boolean(activeBatch)}
-              onClick={() => void startBatch()}
-            >
-              Батч
-            </button>
+            <div className="batch-menu-anchor" ref={batchMenuRef}>
+              <button
+                type="button"
+                className={`m3-btn ${batchMenuOpen ? "tonal" : "ghost"} sm`}
+                disabled={Boolean(activeBatch)}
+                onClick={() => setBatchMenuOpen((v) => !v)}
+                data-testid="batch-menu-btn"
+              >
+                Батч ▾
+              </button>
+              {batchMenuOpen && (
+                <div
+                  className="batch-popover"
+                  role="dialog"
+                  aria-label="Настройки запуска батч-перевода"
+                  data-testid="batch-launch-popover"
+                >
+                  <div className="batch-pop-title">Батч-перевод (1 воркер = 1 файл)</div>
+                  <div className="batch-pop-field">
+                    <span>Режим воркеров</span>
+                    <div className="m3-segmented" role="radiogroup" aria-label="Режим батча">
+                      {(
+                        [
+                          { id: "auto", label: "Авто" },
+                          { id: "pipeline", label: "Конвейер" },
+                          { id: "autonomous_agent", label: "Агент" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={batchMode === opt.id}
+                          className={batchMode === opt.id ? "active" : ""}
+                          onClick={() => setBatchMode(opt.id)}
+                          data-testid={`batch-mode-${opt.id}`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="hud-muted" style={{ fontSize: 10.5 }}>
+                      {batchMode === "pipeline"
+                        ? "Горячий KV-кэш: 1 мульти-ходовая история на файл, пачки строк + QA."
+                        : batchMode === "autonomous_agent"
+                          ? "1 автономный агент на файл через ReTR MCP (без перезапуска на каждый чанк)."
+                          : activeHarnessId
+                            ? "Авто → Агент на файл (оптимально для внешнего CLI)."
+                            : "Авто → Потоковый конвейер с KV-кэшем (оптимально для API)."}
+                    </div>
+                  </div>
+
+                  {selectedFileId !== null && (
+                    <div className="batch-pop-row">
+                      <span>Область</span>
+                      <select
+                        className="m3-select"
+                        value={batchScope}
+                        onChange={(e) => setBatchScope(e.target.value as "project" | "file")}
+                      >
+                        <option value="project">Весь проект ({ov.untranslated_count} стр.)</option>
+                        <option value="file">
+                          Только{" "}
+                          {project.files.find((f) => f.id === selectedFileId)?.rel_tl_path ??
+                            "выбранный файл"}
+                        </option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="batch-pop-grid">
+                    {batchMode !== "autonomous_agent" && (
+                      <label className="batch-pop-field">
+                        <span>Пачка (строк)</span>
+                        <input
+                          type="number"
+                          className="m3-input"
+                          min={15}
+                          max={150}
+                          step={5}
+                          value={batchChunkSize}
+                          onChange={(e) =>
+                            setBatchChunkSize(Math.max(15, Math.min(150, Number(e.target.value) || 70)))
+                          }
+                        />
+                      </label>
+                    )}
+                    <label className="batch-pop-field">
+                      <span>Параллельно файлов</span>
+                      <select
+                        className="m3-select"
+                        value={batchConcurrency}
+                        onChange={(e) => setBatchConcurrency(Number(e.target.value))}
+                      >
+                        <option value={0}>Авто</option>
+                        <option value={1}>1 файл</option>
+                        <option value={2}>2 файла</option>
+                        <option value={3}>3 файла</option>
+                        <option value={4}>4 файла</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="batch-pop-check">
+                    <input
+                      type="checkbox"
+                      checked={batchPrefillTm}
+                      onChange={(e) => setBatchPrefillTm(e.target.checked)}
+                    />
+                    <span>Бесплатный TM pre-fill (100% совпадения до LLM)</span>
+                  </label>
+
+                  {activeHarnessId &&
+                    ["claude_code", "codex", "antigravity"].includes(activeHarnessId) &&
+                    ov.untranslated_count > 300 && (
+                      <div className="batch-pop-warn">
+                        Выбран подписочный CLI (
+                        {harnesses.find((h) => h.id === activeHarnessId)?.name ?? activeHarnessId}).
+                        Для массового перевода {ov.untranslated_count} строк рекомендуем API Endpoint,
+                        чтобы избежать лимитов подписки.
+                      </div>
+                    )}
+
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="m3-btn ghost sm"
+                      onClick={() => setBatchMenuOpen(false)}
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      type="button"
+                      className="m3-btn primary sm"
+                      data-testid="batch-launch-submit-btn"
+                      onClick={() => {
+                        setBatchMenuOpen(false);
+                        void startBatch({
+                          file_ids:
+                            batchScope === "file" && selectedFileId !== null
+                              ? [selectedFileId]
+                              : [],
+                          mode: batchMode,
+                          chunk_size: batchChunkSize,
+                          concurrency: batchConcurrency,
+                          prefill_tm: batchPrefillTm,
+                        });
+                      }}
+                    >
+                      Запустить батч
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               className={`m3-btn ${ov.dirty_files_count > 0 ? "tonal" : "ghost"} sm`}
@@ -442,50 +618,75 @@ export function AgentView() {
       )}
 
       {/* Slim inline batch bar when a background batch job is active */}
-      {project && activeBatch && (
-        <div className="agent-batch-strip">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="badge staged">Batch #{activeBatch.id}</span>
-            <span>
-              Чанки: {activeBatch.done_chunks}/{activeBatch.total_chunks}
-              {activeBatch.failed_chunks > 0 ? ` · ошибок ${activeBatch.failed_chunks}` : ""}
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <div className="mini-bar" style={{ width: 90 }}>
-              <span
-                style={{
-                  width: `${activeBatch.total_chunks > 0 ? Math.round((activeBatch.done_chunks / activeBatch.total_chunks) * 100) : 0}%`,
-                }}
-              />
+      {project && activeBatch && (() => {
+        const activeWorkers = sessions.filter(
+          (s) => s.kind === "batch_worker" && s.batch_job_id === activeBatch.id,
+        );
+        const runningWorker =
+          activeWorkers.find((w) => w.status === "running") ?? activeWorkers[0] ?? null;
+        let modeBadge = activeBatch.driver_kind === "builtin_api" ? "Конвейер" : "Агент";
+        try {
+          const parsed = JSON.parse(activeBatch.config_json) as { mode?: BatchMode };
+          if (parsed.mode === "pipeline") modeBadge = "Конвейер";
+          else if (parsed.mode === "autonomous_agent") modeBadge = "Агент";
+        } catch {
+          // ignore
+        }
+        return (
+          <div className="agent-batch-strip">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="badge staged">Batch #{activeBatch.id}</span>
+              <span className="badge">{modeBadge}</span>
+              <span>
+                Этапы: {activeBatch.done_chunks}/{activeBatch.total_chunks}
+                {activeBatch.failed_chunks > 0 ? ` · ошибок ${activeBatch.failed_chunks}` : ""}
+              </span>
+              {runningWorker && activeSessionId !== runningWorker.id && (
+                <button
+                  type="button"
+                  className="m3-btn ghost sm"
+                  onClick={() => void selectSession(runningWorker.id)}
+                >
+                  Лог: {runningWorker.title}
+                </button>
+              )}
             </div>
-            {activeBatch.status === "running" ? (
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <div className="mini-bar" style={{ width: 90 }}>
+                <span
+                  style={{
+                    width: `${activeBatch.total_chunks > 0 ? Math.round((activeBatch.done_chunks / activeBatch.total_chunks) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+              {activeBatch.status === "running" ? (
+                <button
+                  type="button"
+                  className="m3-btn tonal sm"
+                  onClick={() => void pauseBatch(activeBatch.id)}
+                >
+                  Пауза
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="m3-btn success sm"
+                  onClick={() => void resumeBatch(activeBatch.id)}
+                >
+                  Продолжить
+                </button>
+              )}
               <button
                 type="button"
-                className="m3-btn tonal sm"
-                onClick={() => void pauseBatch(activeBatch.id)}
+                className="m3-btn ghost sm"
+                onClick={() => void cancelBatch(activeBatch.id)}
               >
-                Пауза
+                Отмена
               </button>
-            ) : (
-              <button
-                type="button"
-                className="m3-btn success sm"
-                onClick={() => void resumeBatch(activeBatch.id)}
-              >
-                Продолжить
-              </button>
-            )}
-            <button
-              type="button"
-              className="m3-btn ghost sm"
-              onClick={() => void cancelBatch(activeBatch.id)}
-            >
-              Отмена
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Empty Chat: Vertically Centered Welcome + Composer + Starters */}
       {isEmptyChat && project ? (
@@ -496,7 +697,7 @@ export function AgentView() {
                 Чем займёмся в «{project.name}»?
               </div>
               <div className="chat-welcome-sub">
-                Агент работает через 13 MCP-инструментов поверх проектной БД и всегда предлагает
+                Агент работает через 15 MCP-инструментов поверх проектной БД и всегда предлагает
                 правки в буфер <code>staged_edits</code> для безопасного ревью.
               </div>
             </div>

@@ -178,13 +178,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "start_batch_translate".into(),
-            description: "Запускает фоновый возобновляемый BatchEngine по выбранным файлам/сценам, чтобы не раздувать контекст чата на сотнях строк. Можно указать профиль модели (fast / strong / same).".into(),
+            description: "Запускает фоновый возобновляемый BatchEngine v2 (1 долгоживущий воркер на файл, с бесплатным TM pre-fill и горячим KV-кэшем или автономным агентом на файл). Можно указать режим (auto / pipeline / autonomous_agent), параллельность и профиль модели (fast / strong / same).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "file_ids": { "type": "array", "items": { "type": "integer" } },
                     "scene_labels": { "type": "array", "items": { "type": "string" } },
                     "only_untranslated": { "type": "boolean", "default": true },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "pipeline", "autonomous_agent"],
+                        "description": "Режим воркеров: auto (pipeline для API, autonomous_agent для CLI), pipeline (KV-кэш пачками), autonomous_agent (1 агент на целый файл через MCP)"
+                    },
+                    "chunk_size": { "type": "integer", "description": "Размер пачки в строках для pipeline (10–150, по умолчанию 70)" },
+                    "concurrency": { "type": "integer", "description": "Сколько файлов переводить параллельно (1–6; 0 = авто)" },
+                    "prefill_tm": { "type": "boolean", "default": true, "description": "Бесплатно заполнять 100%-совпадения из Translation Memory до вызова LLM" },
                     "profile": {
                         "type": "string",
                         "enum": ["same", "fast", "strong"],
