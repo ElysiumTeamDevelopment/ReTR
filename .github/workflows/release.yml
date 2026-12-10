@@ -13,10 +13,13 @@ jobs:
         include:
           - os: windows-latest
             sidecar: pwsh -File sidecar/build/build.ps1
+            bundle_args: --bundles nsis
           - os: ubuntu-22.04
             sidecar: bash sidecar/build/build.sh
+            bundle_args: ""
           - os: macos-latest
             sidecar: bash sidecar/build/build.sh
+            bundle_args: ""
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -88,4 +91,4 @@ jobs:
           releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          args: ""
+          args: ${{ matrix.bundle_args }}

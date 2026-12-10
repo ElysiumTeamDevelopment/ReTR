@@ -454,6 +454,7 @@ pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, S
         HarnessKind::Antigravity => {
             let home_dir = dir.join("home").to_string_lossy().to_string();
             let app_data_dir = agy_profile_app_data_dir(dir).to_string_lossy().to_string();
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut vars = vec![
                 ("HOME".into(), home_dir.clone()),
                 ("GEMINI_HOME".into(), home_dir.clone()),
@@ -583,6 +584,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
 
     // На Windows часто ставят `claude.exe` в `%USERPROFILE%\.local\bin`, который может отсутствовать в PATH GUI-процесса.
@@ -653,6 +655,7 @@ fn resolve_npm_cmd_shim(cmd_path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((node_bin, js_path))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn extract_npm_shim_js_rel(content: &str) -> Option<String> {
     for marker in ["%dp0%\\", "%~dp0\\", "%dp0%/", "%~dp0/"] {
         let mut rest = content;
@@ -3467,6 +3470,7 @@ where
 }
 
 /// Генерирует чистый Windows `.cmd`-скрипт запуска интерактивного входа (без багов экранирования `\"` в `cmd.exe /K`).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn render_windows_login_cmd_script(
     binary: &Path,
     cli_args: &str,

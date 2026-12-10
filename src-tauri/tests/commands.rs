@@ -586,6 +586,10 @@ fn retr_harnesses_crud_and_active_switch_ipc() {
     let dir = temp_dir("retr-harnesses-crud");
     let (_app, webview) = build_app_memory_keys(Some(dir.join("cfg")));
 
+    let fake_bin = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let added: Value = invoke_ok(
         &webview,
         "retr_harness_upsert",
@@ -595,7 +599,7 @@ fn retr_harnesses_crud_and_active_switch_ipc() {
                 "kind": "codex",
                 "name": "Codex Work",
                 "driver_kind": "codex",
-                "binary_path": "codex-nonexistent-test-bin",
+                "binary_override": fake_bin,
                 "extra_args": [],
                 "default_model": "gpt-5.4",
                 "reasoning": "medium",

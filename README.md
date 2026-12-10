@@ -22,7 +22,7 @@
 
 Готовые установщики и подписанные артефакты обновлений доступны в [GitHub Releases](https://github.com/SDV284/ReTR/releases):
 
-- **Windows:** NSIS-установщик (`.exe`) или `.msi`.
+- **Windows:** NSIS-установщик (`-setup.exe`).
 - **Linux:** `.deb` и `.AppImage` (`chmod +x *.AppImage && ./ReTR_*.AppImage`).
 - **macOS (Apple Silicon):** `.dmg`.
 
