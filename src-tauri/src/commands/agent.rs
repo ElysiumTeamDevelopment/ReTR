@@ -15,7 +15,7 @@ use retr_agent::{
     HarnessAuthStatus, HarnessDetectedInfo, HarnessModelInfo, HarnessPresetInfo, HarnessProfile,
     HarnessQuotaInfo, InlineEditRequest,
 };
-use retr_mcp::{BatchTriggerFn, McpService, SubagentTriggerFn};
+use retr_mcp::{BatchTriggerFn, McpService, SubagentCancelFn, SubagentTriggerFn};
 use retr_project::{
     BatchJobSummary, ChatMessageRow, ChatSessionRow, CheckpointRow, EntryRow, MessageRewindPreview,
     MessageRewindResult, ProjectDb, ProjectOverview, QaAction, QaResolutionRow,
@@ -1691,6 +1691,64 @@ fn build_subagent_trigger<R: Runtime>(
     })
 }
 
+fn build_subagent_cancel<R: Runtime>(app: &AppHandle<R>, db_path: PathBuf) -> SubagentCancelFn {
+    let app_cancel = app.clone();
+    Arc::new(
+        move |target_session_id: i64| -> Result<serde_json::Value, String> {
+            let db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+            let sess = db
+                .get_chat_session(target_session_id)
+                .map_err(|e| e.to_string())?;
+            if sess.kind != "subagent" {
+                return Err(format!(
+                "cancel_subagent can only cancel sessions with kind=\"subagent\" (session #{target_session_id} has kind=\"{}\")",
+                sess.kind
+            ));
+            }
+
+            let st = app_cancel.state::<AppState>();
+            let was_running = if let Some(tok) = lock(&st.chat_cancels).remove(&target_session_id) {
+                tok.cancel();
+                true
+            } else {
+                false
+            };
+
+            let next_status = if was_running || sess.status == "running" {
+                let _ = db.update_chat_session_telemetry(
+                    target_session_id,
+                    "cancelled",
+                    0,
+                    0,
+                    None,
+                    None,
+                );
+                "cancelled"
+            } else {
+                sess.status.as_str()
+            };
+
+            if was_running || sess.status == "running" {
+                let _ = app_cancel.emit(
+                    "agent://event",
+                    &AgentEvent::SubagentCancelled {
+                        session_id: target_session_id,
+                        title: sess.title.clone(),
+                    },
+                );
+            }
+
+            Ok(serde_json::json!({
+                "ok": true,
+                "session_id": target_session_id,
+                "title": sess.title,
+                "was_running": was_running,
+                "status": next_status,
+            }))
+        },
+    )
+}
+
 fn spawn_chat_turn<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -1750,10 +1808,13 @@ fn spawn_chat_turn<R: Runtime>(
         cancel.clone(),
     );
 
+    let subagent_cancel = build_subagent_cancel(app, db_path.clone());
+
     let mcp = Arc::new(
         McpService::from_db_path(db_path.clone())
             .with_batch_trigger(trigger)
-            .with_subagent_trigger(subagent_trigger),
+            .with_subagent_trigger(subagent_trigger)
+            .with_subagent_cancel(subagent_cancel),
     );
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1848,10 +1909,13 @@ fn spawn_harness_chat_turn<R: Runtime>(
         cancel.clone(),
     );
 
+    let subagent_cancel = build_subagent_cancel(app, db_path.clone());
+
     let mcp = Arc::new(
         McpService::from_db_path(db_path.clone())
             .with_batch_trigger(batch_trigger)
-            .with_subagent_trigger(subagent_trigger),
+            .with_subagent_trigger(subagent_trigger)
+            .with_subagent_cancel(subagent_cancel),
     );
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {

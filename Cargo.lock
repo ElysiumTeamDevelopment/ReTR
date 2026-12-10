@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "retr-agent"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "retr-mcp",
  "retr-project",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "retr-app"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "keyring",
  "retr-agent",
@@ -3237,8 +3237,10 @@ dependencies = [
 
 [[package]]
 name = "retr-mcp"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
+ "getrandom 0.2.17",
+ "hex",
  "regex",
  "reqwest 0.12.28",
  "retr-project",
@@ -3253,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "retr-project"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "hex",
  "regex",
@@ -3268,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "retr-qa"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "regex",
  "serde",
@@ -3315,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "rpy-ai"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "regex",
  "reqwest 0.12.28",
@@ -3328,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "rpy-core"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "regex",
  "serde",
@@ -3337,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "rpy-rpa"
-version = "0.99.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "flate2",
  "thiserror 2.0.20",

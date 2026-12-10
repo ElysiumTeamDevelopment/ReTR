@@ -108,11 +108,15 @@ impl<'a> Machine<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], RpaError> {
-        if self.pos + n > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| RpaError::Corrupt("pickle: переполнение длины".into()))?;
+        if end > self.data.len() {
             return Err(RpaError::Corrupt("pickle: неожиданный конец данных".into()));
         }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
 
@@ -180,8 +184,13 @@ impl<'a> Machine<'a> {
     }
 
     /// Снимает элементы выше отметки `mark` и возвращает их.
-    fn pop_since(&mut self, mark: usize) -> Vec<Value> {
-        self.stack.split_off(mark)
+    fn pop_since(&mut self, mark: usize) -> Result<Vec<Value>, RpaError> {
+        if mark > self.stack.len() {
+            return Err(RpaError::Corrupt(
+                "pickle: отметка MARK выходит за пределы стека".into(),
+            ));
+        }
+        Ok(self.stack.split_off(mark))
     }
 
     /// Малоэндийное знаковое целое из `n` байт (two's complement) для LONG1/LONG4.
@@ -331,19 +340,19 @@ impl<'a> Machine<'a> {
                 0x74 => {
                     // 't' TUPLE: элементы выше MARK
                     let mark = self.mark_index()?;
-                    let items = self.pop_since(mark);
+                    let items = self.pop_since(mark)?;
                     self.push(Value::Tuple(items));
                 }
                 0x64 => {
                     // 'd' DICT: пары выше MARK
                     let mark = self.mark_index()?;
-                    let items = self.pop_since(mark);
+                    let items = self.pop_since(mark)?;
                     self.push(Value::Dict(pairs(items)?));
                 }
                 0x75 => {
                     // 'u' SETITEMS: dict ниже MARK, пары выше
                     let mark = self.mark_index()?;
-                    let items = self.pop_since(mark);
+                    let items = self.pop_since(mark)?;
                     let dict = self
                         .stack
                         .last_mut()
@@ -369,7 +378,7 @@ impl<'a> Machine<'a> {
                 0x6C => {
                     // 'l' LIST
                     let mark = self.mark_index()?;
-                    let items = self.pop_since(mark);
+                    let items = self.pop_since(mark)?;
                     self.push(Value::List(items));
                 }
                 0x61 => {
@@ -387,7 +396,7 @@ impl<'a> Machine<'a> {
                 0x65 => {
                     // 'e' APPENDS
                     let mark = self.mark_index()?;
-                    let items = self.pop_since(mark);
+                    let items = self.pop_since(mark)?;
                     let list = self
                         .stack
                         .last_mut()
@@ -662,5 +671,32 @@ mod tests {
         d.push(0x2E);
         let err = loads(&d).unwrap_err();
         assert!(matches!(err, RpaError::UnsupportedHeader(_)));
+    }
+
+    #[test]
+    fn corrupt_mark_past_stack_len_returns_err_instead_of_panic() {
+        // push a, push b, MARK (idx=2), TUPLE2 (stack len becomes 1 < mark 2), TUPLE (pop_since(2)), STOP
+        let mut d = proto2();
+        d.push(0x4B); // BININT1 1
+        d.push(1);
+        d.push(0x4B); // BININT1 2
+        d.push(2);
+        d.push(0x28); // MARK at len=2
+        d.push(0x86); // TUPLE2 pops 2 items, pushes 1 -> len=1
+        d.push(0x74); // TUPLE calls pop_since(2)
+        d.push(0x2E); // STOP
+        let err = loads(&d).unwrap_err();
+        assert!(matches!(err, RpaError::Corrupt(_)));
+    }
+
+    #[test]
+    fn binunicode8_huge_length_returns_corrupt_without_overflow_panic() {
+        // BINUNICODE8 с длиной u64::MAX не должен паниковать от pos + n overflow
+        let mut d = proto2();
+        d.push(0x8D); // BINUNICODE8
+        d.extend_from_slice(&u64::MAX.to_le_bytes());
+        d.push(0x2E);
+        let err = loads(&d).unwrap_err();
+        assert!(matches!(err, RpaError::Corrupt(_)));
     }
 }

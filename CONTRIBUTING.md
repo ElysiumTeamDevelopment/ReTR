@@ -1,29 +1,26 @@
-# CONTRIBUTING — rpyEdit
+# CONTRIBUTING — ReTR
 
-Спасибо за интерес к проекту! Основные правила и процессы.
+Спасибо за интерес к проекту! Ниже собраны основные правила разработки и релиза.
 
 ## Стек и окружение
 
-- Rust stable (версия — `rust-toolchain.toml`), cargo workspace: `crates/*`, `src-tauri`.
-- Node.js LTS; фронтенд в `frontend/` (React 18 + TypeScript strict + Vite).
-- Python 3.12 + PyInstaller — только для сборки sidecar `rpyedit-unrpyc`.
-- Windows PowerShell 5.1: скрипты сборки sidecar только ASCII (кириллица ломает парсер).
+- **Rust stable** (версия зафиксирована в `rust-toolchain.toml`), cargo workspace: `crates/*`, `src-tauri`.
+- **Node.js 22+ LTS**; фронтенд в `frontend/` (React 18 + TypeScript strict + Vite + Vitest).
+- **Python 3.12 + PyInstaller** — только для сборки sidecar `retr-unrpyc`.
+- **Windows PowerShell 5.1:** PowerShell-скрипты (`sidecar/build/build.ps1`, `scripts/bump-version.ps1`) должны быть строго ASCII (кириллица без BOM ломает парсер PS 5.1).
 
 ## Подготовка
 
 ```bash
-npm install --prefix frontend
-npm run dev          # окно приложения + vite dev-сервер
+npm --prefix frontend install
+npx --prefix frontend tauri dev
 ```
 
 ## Процесс
 
-- Ветки: `main` (CI зелёный) + `feat/<area>-<short>`, фиксы `fix/<issue>`.
-- Коммиты: Conventional Commits (`feat(core): …`, `fix(ai): …`, `docs: …`).
-- Definition of Done: код + тесты (где применимо) + чистые линтеры + отметка в `docs/TODO.md`.
-- Трекинг задач: `docs/TODO.md` — единственный источник; статусы `[ ]`, `[~]`, `[x]`, `[!]`.
-- Детали реализации, решения и подводные камни — в `docs/DETAILS.md` (пополнять каждую сессию).
-- Идеи вне текущего плана — в `docs/BRAINSTORM.md`.
+- Ветки: `dev` — основная ветка разработки; `main` — чистая релизная ветка (`--no-ff` мерджи из `dev` для стабильных релизов).
+- Коммиты: Conventional Commits (`feat(mcp): …`, `fix(harness): …`, `docs: …`).
+- Архитектура и инварианты описаны в `docs/RETR_ARCH.md`, задачи — в `docs/TODO.md`.
 
 ## Проверки перед коммитом
 
@@ -32,37 +29,27 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-npm --prefix frontend run lint
 npm --prefix frontend run typecheck
+npm --prefix frontend run lint
 npm --prefix frontend run test
-npm --prefix frontend run format:check
+npm --prefix frontend run build
 ```
 
-## Архитектурные правила (кратко)
+## Ключевые архитектурные правила
 
-- IPC — snake_case целиком (аргументы и ответы), `#[tauri::command(rename_all = "snake_case")]` —
-  не переводить на camelCase (зеркалирование типов Rust, ARCH §5).
-- Состояние документов владеет Rust; фронт получает снапшоты и шлёт команды.
-- Принцип парсера «не уверен — не трогай»: нераспознанная строка остаётся uneditable.
-- API-ключи — только keyring (никогда в JSON/логах).
-- Не повторять дефекты legacy — таблица уроков в `docs/PLAN.md` §2.
-
-## Тесты на реальном материале
-
-- `test-rpy/` (НЕ в git): фикстуры direct/translate для roundtrip-тестов — тест
-  `src-tauri/tests/commands.rs::real_game_files_open_and_roundtrip` авто-скипается без них.
-- `test-rpy/testmod/` (НЕ в git, ~260 МБ): реальный мод RoseBonds — тесты
-  `crates/rpy-rpa/tests/real_mod.rs` и пайплайн-тесты `src-tauri` авто-скипаются без него.
-- Sidecar-бинарник: тесты декомпиляции авто-скипаются, если бинарник не собран
-  (`sidecar/build/build.ps1` / `build.sh`).
+- **IPC:** строго `snake_case` целиком (`#[tauri::command(rename_all = "snake_case")]`), зеркалирование типов Rust в `frontend/src/api/types.ts`.
+- **Безопасность:** `unsafe_code = "forbid"`, API-ключи хранятся только в системном keyring, профили внешних CLI-харнессов изолированы в каталоге приложения без чтения OAuth-секретов пользователя.
+- **Lossless `rpy-core`:** нераспознанные и нетронутые строки сохраняются байт-в-байт (включая смешанные LF/CRLF и escape-последовательности).
+- **Анти-читинг QA:** критические `Error`-нарушения не могут быть подавлены агентом.
 
 ## Релиз
 
-1. Обновить версию: `tauri.conf.json` (bundle), workspace `Cargo.toml`, `frontend/package.json`.
-2. Запушить тег `v<версия>` — workflow `release.yml` собирает бандлы
-   (NSIS/MSI, deb/AppImage, dmg) и создаёт черновик релиза.
-3. Автообновление: артефакты подписываются ключом updater'а. Приватный ключ —
-   в секретах репозитория (`UPDATER_PRIVATE_KEY`, `UPDATER_PRIVATE_KEY_PASSWORD`),
-   публичный — в `tauri.conf.json` (`plugins.updater.pubkey`). При смене ключа
-   обновления у старых версий перестанут устанавливаться — ключ не терять.
-4. После проверки черновика — опубликовать релиз.
+1. Синхронно обновить версию во всех манифестах:
+   ```powershell
+   pwsh -File scripts/bump-version.ps1 1.0.0-beta.1
+   ```
+   (или `bash scripts/bump-version.sh 1.0.0-beta.1` на Linux/macOS).
+2. Добавить секцию `## [1.0.0-beta.1]` в `CHANGELOG.md` — `release.yml` автоматически подставит её в описание GitHub Release и в `notes` для Tauri Updater (`latest.json`).
+3. Запушить тег `v<версия>` — workflow `.github/workflows/release.yml` соберёт бандлы (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg) и создаст Draft Release (теги с `-` автоматически помечаются как `Pre-release`).
+4. Артефакты обновлений подписываются секретами `UPDATER_PRIVATE_KEY` / `UPDATER_PRIVATE_KEY_PASSWORD` (публичный ключ в `src-tauri/tauri.conf.json`).
+5. После проверки черновика — опубликовать релиз на GitHub.

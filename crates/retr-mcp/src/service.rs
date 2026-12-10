@@ -1,4 +1,4 @@
-//! In-process реализация 13 MCP-инструментов поверх `retr-project` (RETR_ARCH §6.1, §6.2).
+//! In-process реализация 16 MCP-инструментов поверх `retr-project` (RETR_ARCH §6.1, §6.2).
 //!
 //! Гарантии:
 //! - Абсолютные пути игры/БД никогда не попадают в ответы инструментов (нулевая утечка путей).
@@ -66,18 +66,20 @@ fn default_true() -> bool {
 pub type BatchTriggerFn = Arc<dyn Fn(BatchTriggerRequest) -> Result<Value, String> + Send + Sync>;
 pub type SubagentTriggerFn =
     Arc<dyn Fn(SubagentTriggerRequest) -> Result<Value, String> + Send + Sync>;
+pub type SubagentCancelFn = Arc<dyn Fn(i64) -> Result<Value, String> + Send + Sync>;
 
 enum DbBackend {
     Shared(Arc<Mutex<ProjectDb>>),
     FilePath(PathBuf),
 }
 
-/// Сервис исполнения 14 инструментов ReTR MCP.
+/// Сервис исполнения 16 инструментов ReTR MCP.
 pub struct McpService {
     backend: DbBackend,
     last_read_rev: Mutex<HashMap<(String, i64), i64>>,
     batch_trigger: Option<BatchTriggerFn>,
     subagent_trigger: Option<SubagentTriggerFn>,
+    subagent_cancel: Option<SubagentCancelFn>,
 }
 
 impl McpService {
@@ -88,6 +90,7 @@ impl McpService {
             last_read_rev: Mutex::new(HashMap::new()),
             batch_trigger: None,
             subagent_trigger: None,
+            subagent_cancel: None,
         }
     }
 
@@ -98,6 +101,7 @@ impl McpService {
             last_read_rev: Mutex::new(HashMap::new()),
             batch_trigger: None,
             subagent_trigger: None,
+            subagent_cancel: None,
         }
     }
 
@@ -108,6 +112,11 @@ impl McpService {
 
     pub fn with_subagent_trigger(mut self, trigger: SubagentTriggerFn) -> Self {
         self.subagent_trigger = Some(trigger);
+        self
+    }
+
+    pub fn with_subagent_cancel(mut self, cancel: SubagentCancelFn) -> Self {
+        self.subagent_cancel = Some(cancel);
         self
     }
 
@@ -136,7 +145,7 @@ impl McpService {
         map.get(&(session_key.to_string(), entry_id)).copied()
     }
 
-    /// Единая точка вызова любого из 13 MCP-инструментов.
+    /// Единая точка вызова любого из 16 MCP-инструментов.
     pub fn call_tool(
         &self,
         session_key: &str,
@@ -160,6 +169,7 @@ impl McpService {
             "start_batch_translate" => self.tool_start_batch_translate(&args),
             "spawn_subagent" => self.tool_spawn_subagent(&args),
             "subagent_status" => self.tool_subagent_status(&args),
+            "cancel_subagent" => self.tool_cancel_subagent(&args),
             other => Err(format!("unknown MCP tool: `{other}`")),
         }
     }
@@ -767,6 +777,30 @@ impl McpService {
             }))
         })
     }
+
+    fn tool_cancel_subagent(&self, args: &Value) -> Result<Value, String> {
+        let session_id = args
+            .get("session_id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "missing required argument `session_id`".to_string())?;
+        let sess = self.with_db(|db| db.get_chat_session(session_id).map_err(|e| e.to_string()))?;
+        if sess.kind != "subagent" {
+            return Err(format!(
+                "cancel_subagent can only cancel sessions with kind=\"subagent\" (session #{session_id} has kind=\"{}\")",
+                sess.kind
+            ));
+        }
+        if let Some(ref cancel_fn) = self.subagent_cancel {
+            cancel_fn(session_id)
+        } else {
+            Ok(json!({
+                "ok": false,
+                "session_id": session_id,
+                "status": sess.status,
+                "message": "Subagent cancellation is not available in this context"
+            }))
+        }
+    }
 }
 
 fn match_text(text: &str, q_lower: &str, re: Option<&Regex>) -> bool {
@@ -919,7 +953,7 @@ mod tests {
         }
 
         let tools = crate::tool_definitions();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         let body = rpy_ai::endpoint::build_gemini_chat_body(
             &[rpy_ai::LlmMessage::User {
                 content: "Собери Библию".into(),
@@ -929,7 +963,7 @@ mod tests {
         let decls = body["tools"][0]["functionDeclarations"]
             .as_array()
             .expect("functionDeclarations array");
-        assert_eq!(decls.len(), 15);
+        assert_eq!(decls.len(), 16);
         for decl in decls {
             let name = decl["name"].as_str().unwrap();
             if let Some(params) = decl.get("parameters") {

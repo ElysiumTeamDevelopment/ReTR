@@ -15,6 +15,7 @@ export interface StaticHarnessPreset {
   install_hint: string;
   login_mode: "oauth" | "interactive";
   desc: string;
+  experimental?: boolean;
 }
 
 export const HARNESS_STATIC_PRESETS: ReadonlyArray<StaticHarnessPreset> = [
@@ -53,6 +54,7 @@ export const HARNESS_STATIC_PRESETS: ReadonlyArray<StaticHarnessPreset> = [
     install_hint: "Установите OpenCode CLI (`opencode`) и добавьте в PATH",
     login_mode: "interactive",
     desc: "Универсальный ACP-агент с множеством провайдеров",
+    experimental: true,
   },
   {
     kind: "pi",
@@ -62,8 +64,19 @@ export const HARNESS_STATIC_PRESETS: ReadonlyArray<StaticHarnessPreset> = [
     install_hint: "npm i -g @earendil-works/pi-coding-agent",
     login_mode: "interactive",
     desc: "Лёгкий мульти-провайдерный CLI-агент",
+    experimental: true,
   },
 ];
+
+export const HARNESS_PRIMARY_PRESETS: ReadonlyArray<StaticHarnessPreset> =
+  HARNESS_STATIC_PRESETS.filter((p) => !p.experimental);
+
+export const HARNESS_EXPERIMENTAL_PRESETS: ReadonlyArray<StaticHarnessPreset> =
+  HARNESS_STATIC_PRESETS.filter((p) => Boolean(p.experimental));
+
+export function isExperimentalHarnessKind(kind: HarnessKind): boolean {
+  return Boolean(HARNESS_STATIC_PRESETS.find((p) => p.kind === kind)?.experimental);
+}
 
 export function presetForKind(
   kind: HarnessKind,

@@ -15,7 +15,7 @@ import type {
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
 import { normalizeTheme, type Theme } from "../../theme";
-import { checkForUpdatesInteractive } from "../../updates";
+import { checkForUpdatesInteractive, useUpdateStore } from "../../updates";
 import {
   buildModelOptions,
   ENDPOINT_PRESETS,
@@ -23,8 +23,10 @@ import {
 } from "../../utils/endpointModels";
 import {
   authStatusBadge,
-  HARNESS_STATIC_PRESETS,
+  HARNESS_EXPERIMENTAL_PRESETS,
+  HARNESS_PRIMARY_PRESETS,
   inferHarnessKind,
+  isExperimentalHarnessKind,
   makeNewHarnessProfile,
   presetForKind,
 } from "../../utils/harnessPresets";
@@ -146,6 +148,9 @@ export function SettingsDrawer() {
 
   const settings = useSettingsStore((s) => s.settings);
   const setPatch = useSettingsStore((s) => s.setPatch);
+  const updateChecking = useUpdateStore((s) => s.checking);
+  const availableUpdate = useUpdateStore((s) => s.available);
+  const setUpdateModalOpen = useUpdateStore((s) => s.setModalOpen);
 
   const [tab, setTab] = useState<SettingsTab>("endpoints");
   const [about, setAbout] = useState<AboutOk | null>(null);
@@ -1289,12 +1294,37 @@ export function SettingsDrawer() {
                 </label>
 
                 <div className="set-section-title" style={{ marginTop: 10 }}>
-                  О приложении
+                  Обновления и о приложении
                 </div>
+                <label className="set-row">
+                  <span>Проверять обновления при запуске</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.check_updates_on_start}
+                    onChange={(e) => void setPatch({ check_updates_on_start: e.target.checked })}
+                    data-testid="settings-check-updates-toggle"
+                  />
+                </label>
+                {settings.skipped_update_version && (
+                  <div className="set-row" data-testid="settings-skipped-update-row">
+                    <span className="hud-muted">
+                      Пропущена версия: v{settings.skipped_update_version}
+                    </span>
+                    <button
+                      type="button"
+                      className="m3-btn ghost sm"
+                      onClick={() => void setPatch({ skipped_update_version: null })}
+                      data-testid="settings-reset-skipped-update-btn"
+                    >
+                      Сбросить
+                    </button>
+                  </div>
+                )}
                 <div className="bible-card">
                   <div className="hud-row">
                     <strong>
-                      {about?.name ?? "ReTR"} v{about?.version ?? "0.99.0"}
+                      {about?.name ?? "ReTR"}
+                      {about?.version ? ` v${about.version}` : ""}
                     </strong>
                     <span className={`badge ${about?.unrpyc_available ? "ok" : "warn"}`}>
                       {about?.unrpyc_available ? "sidecar готов" : "нет sidecar"}
@@ -1307,9 +1337,19 @@ export function SettingsDrawer() {
                     <button
                       type="button"
                       className="m3-btn tonal sm"
-                      onClick={() => void checkForUpdatesInteractive()}
+                      disabled={updateChecking}
+                      onClick={() =>
+                        availableUpdate
+                          ? setUpdateModalOpen(true)
+                          : void checkForUpdatesInteractive()
+                      }
+                      data-testid="settings-check-updates-btn"
                     >
-                      Проверить обновления
+                      {updateChecking
+                        ? "Проверка…"
+                        : availableUpdate
+                          ? `↑ Установить v${availableUpdate.version}`
+                          : "Проверить обновления"}
                     </button>
                     {import.meta.env.DEV && (
                       <button
@@ -1371,7 +1411,7 @@ export function SettingsDrawer() {
                 </div>
 
                 <div className="chip-row">
-                  {HARNESS_STATIC_PRESETS.map((p) => {
+                  {HARNESS_PRIMARY_PRESETS.map((p) => {
                     const live = presetForKind(p.kind, harnessPresets);
                     return (
                       <button
@@ -1416,15 +1456,28 @@ export function SettingsDrawer() {
                           }}
                           data-testid="new-harness-kind-select"
                         >
-                          {HARNESS_STATIC_PRESETS.map((p) => {
-                            const live = presetForKind(p.kind, harnessPresets);
-                            return (
-                              <option key={p.kind} value={p.kind}>
-                                {p.default_name}
-                                {live.installed ? " (установлен)" : " (не найден на ПК)"}
-                              </option>
-                            );
-                          })}
+                          <optgroup label="Основные">
+                            {HARNESS_PRIMARY_PRESETS.map((p) => {
+                              const live = presetForKind(p.kind, harnessPresets);
+                              return (
+                                <option key={p.kind} value={p.kind}>
+                                  {p.default_name}
+                                  {live.installed ? " (установлен)" : " (не найден на ПК)"}
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                          <optgroup label="Экспериментальные">
+                            {HARNESS_EXPERIMENTAL_PRESETS.map((p) => {
+                              const live = presetForKind(p.kind, harnessPresets);
+                              return (
+                                <option key={p.kind} value={p.kind}>
+                                  {p.default_name}
+                                  {live.installed ? " (установлен)" : " (не найден на ПК)"}
+                                </option>
+                              );
+                            })}
+                          </optgroup>
                         </select>
                       </label>
                       <label className="harness-field">
@@ -1480,15 +1533,14 @@ export function SettingsDrawer() {
                   </div>
                 </div>
 
-                {harnesses.length === 0 ? (
-                  <div className="hud-muted" data-testid="harnesses-empty">
-                    {harnessesLoading
-                      ? "Проверяю подключения…"
-                      : "Внешние харнессы ещё не добавлены. Выберите провайдер выше или нажмите «+ Добавить»."}
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {harnesses.map((h) => {
+                {(() => {
+                  const primaryHarnesses = harnesses.filter(
+                    (h) => !isExperimentalHarnessKind(inferHarnessKind(h)),
+                  );
+                  const experimentalHarnesses = harnesses.filter((h) =>
+                    isExperimentalHarnessKind(inferHarnessKind(h)),
+                  );
+                  const renderHarnessCard = (h: HarnessDetectedInfo) => {
                       const isActive = activeHarnessId === h.id;
                       const isEditing = editingHarnessId === h.id;
                       const panelOpen = expandedModelsHarnessId === h.id;
@@ -1499,6 +1551,7 @@ export function SettingsDrawer() {
                       const authBadge = h.installed
                         ? authStatusBadge(h.auth_status)
                         : { label: "✕ Не установлен", cls: "err" as const };
+                      const isExp = isExperimentalHarnessKind(inferHarnessKind(h));
                       const filteredModels = loaded.filter((m) => {
                         const q = harnessModelSearch.trim().toLowerCase();
                         if (!q) return true;
@@ -1533,6 +1586,7 @@ export function SettingsDrawer() {
                                 {isActive ? "✓ Активен" : h.installed ? "Выбрать" : "Нерабочий"}
                               </button>
                               <strong>{h.name}</strong>
+                              {isExp && <span className="badge warn">Экспериментальный</span>}
                               <span className="badge">{driverKindLabel(h.driver_kind)}</span>
                               {h.installed && h.version && (
                                 <span className="badge">v{h.version}</span>
@@ -1848,9 +1902,73 @@ export function SettingsDrawer() {
                           )}
                         </div>
                       );
-                    })}
-                  </div>
-                )}
+                  };
+
+                  return (
+                    <>
+                      {primaryHarnesses.length === 0 ? (
+                        <div className="hud-muted" data-testid="harnesses-empty">
+                          {harnessesLoading
+                            ? "Проверяю подключения…"
+                            : "Основные внешние харнессы ещё не добавлены. Выберите Antigravity, Codex или Claude Code выше или нажмите «+ Добавить»."}
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {primaryHarnesses.map(renderHarnessCard)}
+                        </div>
+                      )}
+
+                      <div
+                        className="set-experimental-block"
+                        data-testid="harnesses-experimental-section"
+                        style={{
+                          marginTop: 14,
+                          paddingTop: 12,
+                          borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div className="hud-row">
+                          <span className="set-section-title">Экспериментальные</span>
+                          <span className="badge warn">Экспериментальные</span>
+                        </div>
+                        <div className="hud-muted" style={{ lineHeight: 1.45 }}>
+                          Поддержка OpenCode (ACP) и pi находится в экспериментальном статусе —
+                          используйте для тестов и нестандартных провайдеров.
+                        </div>
+                        <div className="chip-row">
+                          {HARNESS_EXPERIMENTAL_PRESETS.map((p) => {
+                            const live = presetForKind(p.kind, harnessPresets);
+                            return (
+                              <button
+                                key={p.kind}
+                                type="button"
+                                className="filter-chip"
+                                onClick={() => openNewHarnessForm(p.kind)}
+                                title={
+                                  live.installed
+                                    ? `${p.default_name}: найден (${live.version ?? "CLI"}) — экспериментальная поддержка`
+                                    : `${p.default_name}: CLI не найден на ПК (экспериментальная поддержка)`
+                                }
+                                data-testid={`add-harness-preset-${p.kind}`}
+                              >
+                                + {p.default_name.split(" ")[0]}
+                                {live.installed ? " ✓" : ""}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {experimentalHarnesses.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            {experimentalHarnesses.map(renderHarnessCard)}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </section>
             )}
           </div>

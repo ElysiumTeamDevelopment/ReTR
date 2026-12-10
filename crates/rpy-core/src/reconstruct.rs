@@ -31,8 +31,9 @@ pub fn unescape(raw: &str) -> String {
 }
 
 /// Escape текста для записи в файл: `\`→`\\`, `"`→`\"`, NL→`\n`, TAB→`\t`;
-/// `\[`, `\]`, `\{`, `\}`, `\%`, `\'` сохраняются как есть (экранированные
-/// литеральные символы Ren'Py; удвоение изменило бы отображаемый текст).
+/// `\[`, `\]`, `\{`, `\}`, `\%`, `\'` и валидные Python-escape последовательности
+/// (`\uXXXX`, `\UXXXXXXXX`, `\xXX`, `\N{...}`, `\r`, `\a`, `\b`, `\f`, `\v`, восьмеричные `\0`..`\7`)
+/// сохраняются как есть, чтобы редактирование соседнего текста не портило символы в Ren'Py.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let chars: Vec<char> = text.chars().collect();
@@ -43,9 +44,47 @@ pub fn escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\\' => match chars.get(i + 1) {
-                Some('[') | Some(']') | Some('{') | Some('}') | Some('%') | Some('\'') => {
+                Some('[') | Some(']') | Some('{') | Some('}') | Some('%') | Some('\'')
+                | Some('r') | Some('a') | Some('b') | Some('f') | Some('v') => {
                     out.push('\\');
                     out.push(chars[i + 1]);
+                    i += 1;
+                }
+                Some('x')
+                    if chars
+                        .get(i + 2..i + 4)
+                        .is_some_and(|h| h.iter().all(|c| c.is_ascii_hexdigit())) =>
+                {
+                    out.push('\\');
+                    out.push('x');
+                    i += 1;
+                }
+                Some('u')
+                    if chars
+                        .get(i + 2..i + 6)
+                        .is_some_and(|h| h.iter().all(|c| c.is_ascii_hexdigit())) =>
+                {
+                    out.push('\\');
+                    out.push('u');
+                    i += 1;
+                }
+                Some('U')
+                    if chars
+                        .get(i + 2..i + 10)
+                        .is_some_and(|h| h.iter().all(|c| c.is_ascii_hexdigit())) =>
+                {
+                    out.push('\\');
+                    out.push('U');
+                    i += 1;
+                }
+                Some('N') if chars.get(i + 2) == Some(&'{') => {
+                    out.push('\\');
+                    out.push('N');
+                    i += 1;
+                }
+                Some(c) if ('0'..='7').contains(c) => {
+                    out.push('\\');
+                    out.push(*c);
                     i += 1;
                 }
                 _ => out.push_str("\\\\"),
@@ -171,6 +210,25 @@ mod tests {
         // Дефект legacy №8: экранировалась только `"`, не `\`.
         assert_eq!(escape(r#"a\"b"#), r#"a\\\"b"#);
         assert_eq!(unescape(r#"a\\\"b"#), r#"a\"b"#);
+    }
+
+    #[test]
+    fn escape_preserves_python_escape_sequences() {
+        for raw in [
+            r#"Значок \u2014 тире"#,
+            r#"HEX \x41 буква"#,
+            r#"Unicode \U0001F600 смайл"#,
+            r#"Named \N{EM DASH} dash"#,
+            r#"Carriage \r and bell \a and octal \012"#,
+        ] {
+            assert_eq!(
+                escape(&unescape(raw)),
+                raw,
+                "Python escape sequence corrupted for {raw}"
+            );
+        }
+        // Невалидный \uZZ — не Python escape, должен экранироваться как литеральный backslash.
+        assert_eq!(escape(r#"\uZZ"#), r#"\\uZZ"#);
     }
 
     #[test]

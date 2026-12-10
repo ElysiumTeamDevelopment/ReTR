@@ -20,8 +20,8 @@ use crate::harness::{
     agy_profile_app_data_dir, agy_profile_gemini_dir, build_profile_cli_command,
     detect_unauthorized_disk_edits, harness_profile_dir, prepare_sandbox_dir,
     read_codex_rollout_telemetry_for_profile, record_live_harness_quota, resolve_harness_binary,
-    resolve_harness_model_context_limit, HarnessKind, HarnessProfile, HarnessQuotaInfo,
-    QuotaWindow,
+    resolve_harness_model_context_limit, upsert_live_harness_quota_window, HarnessKind,
+    HarnessProfile, QuotaWindow,
 };
 use crate::prompts::SYSTEM_PROMPT_TRANSLATOR;
 use crate::{AgentError, AgentEvent, DriverKind, EntryAttachment};
@@ -453,7 +453,14 @@ impl ExternalHarnessRunner {
             }
             Err(AgentError::Cancelled) => {
                 let _ = db.finish_agent_run(run_id, "cancelled", 0, 0);
-                let _ = db.update_chat_session_telemetry(session_id, "idle", 0, 0, None, None);
+                let cancel_status = db
+                    .get_chat_session(session_id)
+                    .ok()
+                    .filter(|s| s.kind == "subagent")
+                    .map(|_| "cancelled")
+                    .unwrap_or("idle");
+                let _ =
+                    db.update_chat_session_telemetry(session_id, cancel_status, 0, 0, None, None);
                 Err(AgentError::Cancelled)
             }
             Err(err) => {
@@ -1010,6 +1017,7 @@ pub fn handle_acp_server_request(
                     | "start_batch_translate"
                     | "spawn_subagent"
                     | "subagent_status"
+                    | "cancel_subagent"
             );
         let allow = !strict_isolation || is_retr_mcp;
         let options = p
@@ -1370,11 +1378,11 @@ async fn parse_claude_stream_event(
                     "seven_day" => "7д лимит".to_string(),
                     other => other.replace('_', " "),
                 };
-                record_live_harness_quota(HarnessQuotaInfo {
-                    harness_id: acc.profile_id.clone(),
-                    harness_name: acc.profile_name.clone(),
-                    plan: None,
-                    windows: vec![QuotaWindow {
+                upsert_live_harness_quota_window(
+                    &acc.profile_id,
+                    &acc.profile_name,
+                    None,
+                    QuotaWindow {
                         label,
                         used_percent: used,
                         resets_at,
@@ -1383,15 +1391,8 @@ async fn parse_claude_stream_event(
                         } else {
                             None
                         },
-                    }],
-                    note: None,
-                    updated_at: Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0),
-                    ),
-                });
+                    },
+                );
             }
         }
         "result" => {
@@ -1420,6 +1421,97 @@ async fn parse_claude_stream_event(
     }
 }
 
+/// Строит аргументы CLI и промпт для `codex exec` / `codex exec resume`
+/// с гарантированной read-only песочницей в обоих режимах.
+#[allow(clippy::too_many_arguments)]
+fn build_codex_exec_args(
+    profile: &HarnessProfile,
+    sandbox_dir: &Path,
+    mcp_url: &str,
+    mcp_token: &str,
+    model_override: Option<&str>,
+    reasoning: Reasoning,
+    external_session_id: Option<&str>,
+    prompt: &str,
+) -> (Vec<String>, String) {
+    if let Some(ext_id) = external_session_id.filter(|s| !s.trim().is_empty()) {
+        let mut a = vec![
+            "exec".to_string(),
+            "resume".to_string(),
+            "--json".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--trust".to_string(),
+            "-c".to_string(),
+            "sandbox_mode=\"read-only\"".to_string(),
+            "-c".to_string(),
+            "approval_policy=\"never\"".to_string(),
+            "-c".to_string(),
+            format!(
+                "mcp_servers.retr.url={}",
+                serde_json::to_string(mcp_url).unwrap_or_default()
+            ),
+            "-c".to_string(),
+            format!(
+                "mcp_servers.retr.http_headers={{Authorization={}}}",
+                serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
+            ),
+            "-c".to_string(),
+            "mcp_servers.retr.required=true".to_string(),
+        ];
+        if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            a.push("-m".to_string());
+            a.push(m.to_string());
+        }
+        if let Some(eff) = map_codex_reasoning_effort(reasoning) {
+            a.push("-c".to_string());
+            a.push(format!("model_reasoning_effort=\"{eff}\""));
+        }
+        a.extend(profile.extra_args.iter().cloned());
+        a.push(ext_id.to_string());
+        a.push("-".to_string());
+        (a, prompt.to_string())
+    } else {
+        let mut a = vec![
+            "exec".to_string(),
+            "--json".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--trust".to_string(),
+            "-C".to_string(),
+            sandbox_dir.to_string_lossy().to_string(),
+            "-c".to_string(),
+            "approval_policy=\"never\"".to_string(),
+            "-c".to_string(),
+            format!(
+                "mcp_servers.retr.url={}",
+                serde_json::to_string(mcp_url).unwrap_or_default()
+            ),
+            "-c".to_string(),
+            format!(
+                "mcp_servers.retr.http_headers={{Authorization={}}}",
+                serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
+            ),
+            "-c".to_string(),
+            "mcp_servers.retr.required=true".to_string(),
+        ];
+        if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            a.push("-m".to_string());
+            a.push(m.to_string());
+        }
+        if let Some(eff) = map_codex_reasoning_effort(reasoning) {
+            a.push("-c".to_string());
+            a.push(format!("model_reasoning_effort=\"{eff}\""));
+        }
+        a.extend(profile.extra_args.iter().cloned());
+        a.push("-".to_string());
+        (
+            a,
+            format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}"),
+        )
+    }
+}
+
 /// Драйвер 3: OpenAI Codex (`codex exec --json --sandbox read-only -c mcp_servers.retr...`).
 #[allow(clippy::too_many_arguments)]
 async fn run_codex_turn(
@@ -1435,81 +1527,16 @@ async fn run_codex_turn(
     acc: &mut TurnAccumulator<'_>,
     cancel: CancellationToken,
 ) -> Result<(), AgentError> {
-    let (args, full_prompt) =
-        if let Some(ext_id) = external_session_id.filter(|s| !s.trim().is_empty()) {
-            let mut a = vec![
-                "exec".to_string(),
-                "resume".to_string(),
-                "--json".to_string(),
-                "--skip-git-repo-check".to_string(),
-                "--trust".to_string(),
-                "-c".to_string(),
-                "approval_policy=\"never\"".to_string(),
-                "-c".to_string(),
-                format!(
-                    "mcp_servers.retr.url={}",
-                    serde_json::to_string(mcp_url).unwrap_or_default()
-                ),
-                "-c".to_string(),
-                format!(
-                    "mcp_servers.retr.http_headers={{Authorization={}}}",
-                    serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
-                ),
-                "-c".to_string(),
-                "mcp_servers.retr.required=true".to_string(),
-            ];
-            if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-                a.push("-m".to_string());
-                a.push(m.to_string());
-            }
-            if let Some(eff) = map_codex_reasoning_effort(reasoning) {
-                a.push("-c".to_string());
-                a.push(format!("model_reasoning_effort=\"{eff}\""));
-            }
-            a.extend(profile.extra_args.iter().cloned());
-            a.push(ext_id.to_string());
-            a.push("-".to_string());
-            (a, prompt.to_string())
-        } else {
-            let mut a = vec![
-                "exec".to_string(),
-                "--json".to_string(),
-                "--sandbox".to_string(),
-                "read-only".to_string(),
-                "--skip-git-repo-check".to_string(),
-                "--trust".to_string(),
-                "-C".to_string(),
-                sandbox_dir.to_string_lossy().to_string(),
-                "-c".to_string(),
-                "approval_policy=\"never\"".to_string(),
-                "-c".to_string(),
-                format!(
-                    "mcp_servers.retr.url={}",
-                    serde_json::to_string(mcp_url).unwrap_or_default()
-                ),
-                "-c".to_string(),
-                format!(
-                    "mcp_servers.retr.http_headers={{Authorization={}}}",
-                    serde_json::to_string(&format!("Bearer {mcp_token}")).unwrap_or_default()
-                ),
-                "-c".to_string(),
-                "mcp_servers.retr.required=true".to_string(),
-            ];
-            if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-                a.push("-m".to_string());
-                a.push(m.to_string());
-            }
-            if let Some(eff) = map_codex_reasoning_effort(reasoning) {
-                a.push("-c".to_string());
-                a.push(format!("model_reasoning_effort=\"{eff}\""));
-            }
-            a.extend(profile.extra_args.iter().cloned());
-            a.push("-".to_string());
-            (
-                a,
-                format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}"),
-            )
-        };
+    let (args, full_prompt) = build_codex_exec_args(
+        profile,
+        sandbox_dir,
+        mcp_url,
+        mcp_token,
+        model_override,
+        reasoning,
+        external_session_id,
+        prompt,
+    );
 
     let mut cmd = build_profile_cli_command(binary, profile, &args);
     cmd.current_dir(sandbox_dir);
@@ -2141,5 +2168,48 @@ mod tests {
             !ok_tools.is_empty() && failed_tools.is_empty(),
             "expected all MCP tools to succeed; ok={ok_tools:?}, failed={failed_tools:?}"
         );
+    }
+
+    #[test]
+    fn codex_exec_and_resume_both_enforce_read_only_sandbox() {
+        let profile = crate::harness::default_harness_profiles()
+            .into_iter()
+            .find(|p| p.id == "codex")
+            .unwrap();
+        let sandbox = Path::new("/tmp/retr-sandbox");
+
+        let (fresh_args, fresh_prompt) = build_codex_exec_args(
+            &profile,
+            sandbox,
+            "http://127.0.0.1:4321/mcp",
+            "retr_tok",
+            Some("gpt-5.4"),
+            Reasoning::High,
+            None,
+            "translate scene",
+        );
+        assert!(fresh_args
+            .windows(2)
+            .any(|w| w == ["--sandbox", "read-only"]));
+        assert!(fresh_args.contains(&"model_reasoning_effort=\"high\"".to_string()));
+        assert!(fresh_prompt.contains("translate scene"));
+
+        let (resume_args, resume_prompt) = build_codex_exec_args(
+            &profile,
+            sandbox,
+            "http://127.0.0.1:4321/mcp",
+            "retr_tok",
+            Some("gpt-5.4"),
+            Reasoning::Low,
+            Some("sess-uuid-123"),
+            "continue",
+        );
+        assert_eq!(&resume_args[0..2], &["exec", "resume"]);
+        assert!(
+            resume_args.contains(&"sandbox_mode=\"read-only\"".to_string()),
+            "codex exec resume must enforce read-only sandbox: {resume_args:?}"
+        );
+        assert!(resume_args.contains(&"sess-uuid-123".to_string()));
+        assert_eq!(resume_prompt, "continue");
     }
 }

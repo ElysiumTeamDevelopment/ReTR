@@ -98,6 +98,10 @@ pub enum AgentEvent {
         child_session_id: i64,
         title: String,
     },
+    SubagentCancelled {
+        session_id: i64,
+        title: String,
+    },
     BatchProgress {
         job_id: i64,
         status: String,

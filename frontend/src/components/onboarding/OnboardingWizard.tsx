@@ -4,7 +4,7 @@ import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
 import {
   authStatusBadge,
-  HARNESS_STATIC_PRESETS,
+  HARNESS_PRIMARY_PRESETS,
   inferHarnessKind,
   makeNewHarnessProfile,
   presetForKind,
@@ -183,7 +183,7 @@ export function OnboardingWizard() {
               </div>
 
               <div className="ob-provider-grid">
-                {HARNESS_STATIC_PRESETS.map((p) => {
+                {HARNESS_PRIMARY_PRESETS.map((p) => {
                   const live = presetForKind(p.kind, harnessPresets);
                   const count = harnesses.filter((h) => inferHarnessKind(h) === p.kind).length;
                   const mono = PROVIDER_MONOGRAM[p.kind];

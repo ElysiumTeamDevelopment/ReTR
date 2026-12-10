@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { pickProjectFolder } from "../../api/dialogs";
 import { useRetrStore } from "../../store/retr";
 import { useSettingsStore } from "../../store/settings";
+import { useUpdateStore } from "../../updates";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import {
   IconAlert,
@@ -37,6 +38,8 @@ export function TitleBar() {
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
 
   const logoVariant = useSettingsStore((s) => s.settings?.logo_variant ?? DEFAULT_LOGO_VARIANT);
+  const availableUpdate = useUpdateStore((s) => s.available);
+  const setUpdateModalOpen = useUpdateStore((s) => s.setModalOpen);
 
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langMenuRef = useRef<HTMLDivElement>(null);
@@ -139,6 +142,18 @@ export function TitleBar() {
               <span>QA</span>
             </button>
           </>
+        )}
+
+        {availableUpdate && (
+          <button
+            type="button"
+            className="ctrl-btn tonal-primary"
+            onClick={() => setUpdateModalOpen(true)}
+            title={`Доступно обновление ReTR v${availableUpdate.version} — нажмите для просмотра изменений`}
+            data-testid="titlebar-update-badge"
+          >
+            <span>↑ v{availableUpdate.version}</span>
+          </button>
         )}
 
         <button

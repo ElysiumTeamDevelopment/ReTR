@@ -2010,6 +2010,39 @@ pub fn record_live_harness_quota(info: HarnessQuotaInfo) {
     }
 }
 
+/// Добавляет или обновляет конкретное окно лимита (напр. 5ч + 7д у Claude Code)
+/// без затирания остальных уже полученных окон того же профиля.
+pub fn upsert_live_harness_quota_window(
+    harness_id: &str,
+    harness_name: &str,
+    plan: Option<String>,
+    window: QuotaWindow,
+) {
+    if let Ok(mut map) = live_quota_cache().lock() {
+        let entry = map
+            .entry(harness_id.to_string())
+            .or_insert_with(|| HarnessQuotaInfo {
+                harness_id: harness_id.to_string(),
+                harness_name: harness_name.to_string(),
+                plan: plan.clone(),
+                windows: Vec::new(),
+                note: None,
+                updated_at: Some(now_unix_secs()),
+            });
+        entry.harness_name = harness_name.to_string();
+        if plan.is_some() {
+            entry.plan = plan;
+        }
+        entry.note = None;
+        entry.updated_at = Some(now_unix_secs());
+        if let Some(existing) = entry.windows.iter_mut().find(|w| w.label == window.label) {
+            *existing = window;
+        } else {
+            entry.windows.push(window);
+        }
+    }
+}
+
 pub fn clear_live_harness_quota(harness_id: &str) {
     if let Ok(mut map) = live_quota_cache().lock() {
         map.remove(harness_id);
@@ -2109,6 +2142,176 @@ fn title_case_plan(raw: &str) -> String {
     }
 }
 
+/// Парсит объект `rate_limits` / `rateLimits` из rollout-файла Codex (snake_case)
+/// или из ответа `codex app-server` `account/rateLimits/read` (camelCase).
+fn parse_codex_rate_limits_snapshot(
+    rl: &serde_json::Value,
+    updated_at: i64,
+) -> Option<HarnessQuotaInfo> {
+    if rl.is_null() || !rl.is_object() {
+        return None;
+    }
+    let mut windows = Vec::new();
+    for key in ["primary", "secondary"] {
+        if let Some(w) = rl.get(key).filter(|x| x.is_object()) {
+            let used = w
+                .get("used_percent")
+                .or_else(|| w.get("usedPercent"))
+                .and_then(|n| n.as_f64());
+            let mins = w
+                .get("window_minutes")
+                .or_else(|| w.get("windowDurationMins"))
+                .and_then(|n| n.as_i64())
+                .filter(|&m| m > 0)
+                .unwrap_or(if key == "primary" { 300 } else { 10080 });
+            let resets_at = w
+                .get("resets_at")
+                .or_else(|| w.get("resetsAt"))
+                .and_then(|n| n.as_i64())
+                .filter(|&ts| ts > 0);
+            if used.is_some() {
+                windows.push(QuotaWindow {
+                    label: format!("{} лимит", format_window_label(mins)),
+                    used_percent: used.map(|u| u.clamp(0.0, 100.0)),
+                    resets_at,
+                    detail: None,
+                });
+            }
+        }
+    }
+    if let Some(cred) = rl.get("credits").filter(|x| x.is_object()) {
+        let unlimited = cred
+            .get("unlimited")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let has_credits = cred
+            .get("has_credits")
+            .or_else(|| cred.get("hasCredits"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let balance = cred
+            .get("balance")
+            .and_then(|s| s.as_str())
+            .unwrap_or("0")
+            .trim();
+        if unlimited {
+            windows.push(QuotaWindow {
+                label: "Кредиты".into(),
+                used_percent: None,
+                resets_at: None,
+                detail: Some("безлимит".into()),
+            });
+        } else if has_credits && balance != "0" && !balance.is_empty() {
+            windows.push(QuotaWindow {
+                label: "Кредиты".into(),
+                used_percent: None,
+                resets_at: None,
+                detail: Some(balance.to_string()),
+            });
+        }
+    }
+    let plan = rl
+        .get("plan_type")
+        .or_else(|| rl.get("planType"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.eq_ignore_ascii_case("unknown"))
+        .map(title_case_plan)
+        .filter(|s| !s.is_empty());
+    if windows.is_empty() && plan.is_none() {
+        return None;
+    }
+    Some(HarnessQuotaInfo {
+        harness_id: "codex".into(),
+        harness_name: "OpenAI Codex".into(),
+        plan,
+        windows,
+        note: None,
+        updated_at: Some(updated_at),
+    })
+}
+
+/// Парсит ответ JSON-RPC `account/rateLimits/read` от `codex app-server`.
+fn parse_codex_app_server_rate_limits_response(
+    raw_line: &str,
+    updated_at: i64,
+) -> Option<HarnessQuotaInfo> {
+    let v: serde_json::Value = serde_json::from_str(raw_line.trim()).ok()?;
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if msg.contains("auth")
+            || msg.contains("login")
+            || msg.contains("sign in")
+            || msg.contains("unauthorized")
+            || msg.contains("401")
+        {
+            return Some(HarnessQuotaInfo {
+                harness_id: "codex".into(),
+                harness_name: "OpenAI Codex".into(),
+                plan: None,
+                windows: Vec::new(),
+                note: Some("Требуется вход в аккаунт (Настройки → Внешние Harness'ы)".into()),
+                updated_at: Some(updated_at),
+            });
+        }
+        return None;
+    }
+    let rl = v
+        .pointer("/result/rateLimits")
+        .or_else(|| v.pointer("/result/rate_limits"))?;
+    parse_codex_rate_limits_snapshot(rl, updated_at)
+}
+
+/// Запрашивает живые квоты Codex сразу после авторизации (до первого хода в чате)
+/// через официальный `codex app-server` (`account/rateLimits/read`) в изолированном `CODEX_HOME`.
+async fn fetch_codex_quotas_live(bin: &Path, profile: &HarnessProfile) -> Option<HarnessQuotaInfo> {
+    let mut cmd = build_profile_cli_command(bin, profile, &["app-server".to_string()]);
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let payload = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"retr","version":"1.0.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":null}"#,
+        "\n"
+    );
+    if stdin.write_all(payload.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        let _ = child.kill().await;
+        return None;
+    }
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut resp_line: Option<String> = None;
+    let read_res = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("\"id\":2") || line.contains("\"id\": 2") {
+                resp_line = Some(line);
+                break;
+            }
+        }
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+    read_res.ok()?;
+    let raw = resp_line?;
+
+    let mut q = parse_codex_app_server_rate_limits_response(&raw, now_unix_secs())?;
+    q.harness_id = profile.id.clone();
+    q.harness_name = profile.name.clone();
+    if !q.windows.is_empty() {
+        record_live_harness_quota(q.clone());
+    }
+    Some(q)
+}
+
 fn parse_codex_token_count_line(line: &str, updated_at: i64) -> Option<CodexRolloutTelemetry> {
     if !line.contains("\"token_count\"") {
         return None;
@@ -2136,76 +2339,9 @@ fn parse_codex_token_count_line(line: &str, updated_at: i64) -> Option<CodexRoll
         .and_then(|n| n.as_i64())
         .filter(|&n| n > 0);
 
-    let quota = payload.get("rate_limits").and_then(|rl| {
-        if rl.is_null() {
-            return None;
-        }
-        let mut windows = Vec::new();
-        for key in ["primary", "secondary"] {
-            if let Some(w) = rl.get(key).filter(|x| x.is_object()) {
-                let used = w.get("used_percent").and_then(|n| n.as_f64());
-                let mins = w
-                    .get("window_minutes")
-                    .and_then(|n| n.as_i64())
-                    .unwrap_or(if key == "primary" { 300 } else { 10080 });
-                let resets_at = w.get("resets_at").and_then(|n| n.as_i64());
-                if used.is_some() {
-                    windows.push(QuotaWindow {
-                        label: format!("{} лимит", format_window_label(mins)),
-                        used_percent: used.map(|u| u.clamp(0.0, 100.0)),
-                        resets_at,
-                        detail: None,
-                    });
-                }
-            }
-        }
-        if let Some(cred) = rl.get("credits").filter(|x| x.is_object()) {
-            let unlimited = cred
-                .get("unlimited")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let has_credits = cred
-                .get("has_credits")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let balance = cred
-                .get("balance")
-                .and_then(|s| s.as_str())
-                .unwrap_or("0")
-                .trim();
-            if unlimited {
-                windows.push(QuotaWindow {
-                    label: "Кредиты".into(),
-                    used_percent: None,
-                    resets_at: None,
-                    detail: Some("безлимит".into()),
-                });
-            } else if has_credits && balance != "0" && !balance.is_empty() {
-                windows.push(QuotaWindow {
-                    label: "Кредиты".into(),
-                    used_percent: None,
-                    resets_at: None,
-                    detail: Some(balance.to_string()),
-                });
-            }
-        }
-        let plan = rl
-            .get("plan_type")
-            .and_then(|s| s.as_str())
-            .map(title_case_plan)
-            .filter(|s| !s.is_empty());
-        if windows.is_empty() && plan.is_none() {
-            return None;
-        }
-        Some(HarnessQuotaInfo {
-            harness_id: "codex".into(),
-            harness_name: "OpenAI Codex".into(),
-            plan,
-            windows,
-            note: None,
-            updated_at: Some(updated_at),
-        })
-    });
+    let quota = payload
+        .get("rate_limits")
+        .and_then(|rl| parse_codex_rate_limits_snapshot(rl, updated_at));
 
     Some(CodexRolloutTelemetry {
         last_context_tokens,
@@ -2501,17 +2637,8 @@ fn parse_agy_usage_json(raw: &str) -> Option<HarnessQuotaInfo> {
     })
 }
 
-fn read_claude_local_usage_summary_for_profile(
-    profile: &HarnessProfile,
-) -> Option<HarnessQuotaInfo> {
-    if let Ok(cache) = live_quota_cache().lock() {
-        if let Some(live) = cache.get(&profile.id) {
-            let mut out = live.clone();
-            out.harness_name = profile.name.clone();
-            return Some(out);
-        }
-    }
-    let claude_dir = harness_profile_dir(&profile.id);
+fn read_claude_stats_window(profile_id: &str) -> Option<QuotaWindow> {
+    let claude_dir = harness_profile_dir(profile_id);
     let raw = std::fs::read_to_string(claude_dir.join("stats-cache.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let last_day = v
@@ -2534,19 +2661,98 @@ fn read_claude_local_usage_summary_for_profile(
     } else {
         format!("{total_tokens} ток.")
     };
-    Some(HarnessQuotaInfo {
-        harness_id: profile.id.clone(),
-        harness_name: profile.name.clone(),
-        plan: None,
-        windows: vec![QuotaWindow {
-            label: format!("Активность ({date})"),
-            used_percent: None,
-            resets_at: None,
-            detail: Some(formatted_toks),
-        }],
-        note: Some("Живые % лимита обновятся после хода в этом профиле".into()),
-        updated_at: Some(now_unix_secs()),
+    Some(QuotaWindow {
+        label: format!("Активность ({date})"),
+        used_percent: None,
+        resets_at: None,
+        detail: Some(formatted_toks),
     })
+}
+
+/// Извлекает статус авторизации и тариф Claude Code из официального `claude auth status --json`.
+fn parse_claude_auth_plan_status(raw: &str) -> Option<(bool, Option<String>)> {
+    let clean = strip_ansi(raw);
+    let v: serde_json::Value = serde_json::from_str(clean.trim()).ok()?;
+    let logged_in = v.get("loggedIn").and_then(|b| b.as_bool())?;
+    let plan = v
+        .get("subscriptionType")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(title_case_plan);
+    Some((logged_in, plan))
+}
+
+async fn fetch_claude_quotas_for_profile(
+    bin: &Path,
+    profile: &HarnessProfile,
+) -> Option<HarnessQuotaInfo> {
+    // 1. Сначала проверяем живой кэш rate_limit_event (обновляется в реальном времени при ходах).
+    let cached_live = live_quota_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&profile.id).cloned());
+
+    // 2. Официальный `claude auth status --json` (без чтения OAuth-токенов и без хода в модели):
+    //    узнаём, авторизован ли профиль и какой тариф (Pro / Max / Team).
+    let mut cmd = build_profile_cli_command(
+        bin,
+        profile,
+        &["auth".into(), "status".into(), "--json".into()],
+    );
+    cmd.stdin(Stdio::null());
+    let auth_info = match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+        Ok(Ok(res)) => {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            parse_claude_auth_plan_status(&stdout)
+        }
+        _ => None,
+    };
+
+    if let Some(mut live) = cached_live {
+        live.harness_name = profile.name.clone();
+        if live.plan.is_none() {
+            if let Some((true, plan)) = auth_info {
+                live.plan = plan;
+            }
+        }
+        return Some(live);
+    }
+
+    let stats_win = read_claude_stats_window(&profile.id);
+
+    match auth_info {
+        Some((false, _)) => Some(HarnessQuotaInfo {
+            harness_id: profile.id.clone(),
+            harness_name: profile.name.clone(),
+            plan: None,
+            windows: Vec::new(),
+            note: Some("Требуется вход в аккаунт (Настройки → Внешние Harness'ы)".into()),
+            updated_at: Some(now_unix_secs()),
+        }),
+        Some((true, plan)) => Some(HarnessQuotaInfo {
+            harness_id: profile.id.clone(),
+            harness_name: profile.name.clone(),
+            plan,
+            windows: stats_win.into_iter().collect(),
+            note: Some(
+                "Claude CLI отдаёт живые % лимитов только вместе с ответом модели — они появятся после первого хода в чате."
+                    .into(),
+            ),
+            updated_at: Some(now_unix_secs()),
+        }),
+        None => stats_win.map(|w| HarnessQuotaInfo {
+            harness_id: profile.id.clone(),
+            harness_name: profile.name.clone(),
+            plan: None,
+            windows: vec![w],
+            note: Some(
+                "Claude CLI отдаёт живые % лимитов только вместе с ответом модели — они появятся после первого хода в чате."
+                    .into(),
+            ),
+            updated_at: Some(now_unix_secs()),
+        }),
+    }
 }
 
 /// Собирает актуальные лимиты аккаунтов / квоты по КАЖДОМУ настроенному пользователем экземпляру CLI
@@ -2561,9 +2767,24 @@ pub async fn fetch_harness_quotas(saved: &[HarnessProfile]) -> Vec<HarnessQuotaI
             };
             let quota = match profile.resolved_kind() {
                 HarnessKind::Codex => {
-                    read_codex_rollout_telemetry_for_profile(&profile, None).and_then(|t| t.quota)
+                    let live = fetch_codex_quotas_live(&bin, &profile).await;
+                    match live {
+                        Some(q) if !q.windows.is_empty() || q.note.is_some() => Some(q),
+                        _ => read_codex_rollout_telemetry_for_profile(&profile, None)
+                            .and_then(|t| t.quota)
+                            .or_else(|| {
+                                live_quota_cache()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|c| c.get(&profile.id).cloned())
+                                    .map(|mut q| {
+                                        q.harness_name = profile.name.clone();
+                                        q
+                                    })
+                            }),
+                    }
                 }
-                HarnessKind::ClaudeCode => read_claude_local_usage_summary_for_profile(&profile),
+                HarnessKind::ClaudeCode => fetch_claude_quotas_for_profile(&bin, &profile).await,
                 HarnessKind::Antigravity => {
                     let mut cmd = build_profile_cli_command(
                         &bin,
@@ -3682,5 +3903,75 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
             extract_first_url("Open https://auth.openai.com/device?code=1234 in your browser."),
             Some("https://auth.openai.com/device?code=1234".to_string())
         );
+    }
+
+    #[test]
+    fn codex_app_server_rate_limits_and_claude_plan_parsers_work_before_first_turn() {
+        let raw = r#"{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":14,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":5,"windowDurationMins":10080,"resetsAt":1800500000},"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"}}}}"#;
+        let parsed = parse_codex_app_server_rate_limits_response(raw, 1700000000).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("Plus"));
+        assert_eq!(parsed.windows.len(), 3);
+        assert_eq!(parsed.windows[0].label, "5ч лимит");
+        assert_eq!(parsed.windows[0].used_percent, Some(14.0));
+        assert_eq!(parsed.windows[1].label, "7д лимит");
+        assert_eq!(parsed.windows[1].used_percent, Some(5.0));
+        assert_eq!(parsed.windows[2].detail.as_deref(), Some("12.50"));
+
+        let unauth = parse_codex_app_server_rate_limits_response(
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Unauthorized: please login first"}}"#,
+            1700000000,
+        )
+        .unwrap();
+        assert!(unauth.windows.is_empty());
+        assert!(unauth
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Требуется вход"));
+
+        assert_eq!(
+            parse_claude_auth_plan_status(
+                r#"{"loggedIn":true,"email":"u@example.com","subscriptionType":"max"}"#
+            ),
+            Some((true, Some("Max".to_string())))
+        );
+        assert_eq!(
+            parse_claude_auth_plan_status(r#"{"loggedIn":false,"subscriptionType":"none"}"#),
+            Some((false, None))
+        );
+
+        let tid = "test-claude-multi-win";
+        clear_live_harness_quota(tid);
+        upsert_live_harness_quota_window(
+            tid,
+            "Claude Test",
+            Some("Max".into()),
+            QuotaWindow {
+                label: "5ч лимит".into(),
+                used_percent: Some(20.0),
+                resets_at: Some(1800000000),
+                detail: None,
+            },
+        );
+        upsert_live_harness_quota_window(
+            tid,
+            "Claude Test",
+            None,
+            QuotaWindow {
+                label: "7д лимит".into(),
+                used_percent: Some(8.0),
+                resets_at: Some(1800500000),
+                detail: None,
+            },
+        );
+        let cached = live_quota_cache()
+            .lock()
+            .unwrap()
+            .get(tid)
+            .cloned()
+            .unwrap();
+        assert_eq!(cached.plan.as_deref(), Some("Max"));
+        assert_eq!(cached.windows.len(), 2);
+        clear_live_harness_quota(tid);
     }
 }

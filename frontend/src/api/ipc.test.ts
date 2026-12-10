@@ -13,113 +13,75 @@ describe("api ipc wrappers", () => {
     invokeMock.mockReset();
   });
 
-  it("doc_open sends snake_case args", async () => {
-    invokeMock.mockResolvedValue({ doc_id: 1 });
-    await api.docOpen("/a.rpy", "translate");
-    expect(invokeMock).toHaveBeenCalledWith("doc_open", {
-      path: "/a.rpy",
-      mode_hint: "translate",
+  it("retrOpenProject sends snake_case args", async () => {
+    invokeMock.mockResolvedValue({ name: "Demo" });
+    await api.retrOpenProject("/games/demo", "russian");
+    expect(invokeMock).toHaveBeenCalledWith("retr_open_project", {
+      game_root: "/games/demo",
+      target_lang: "russian",
     });
   });
 
-  it("doc_edit_item maps docId/itemId/text", async () => {
-    invokeMock.mockResolvedValue({ warnings: [], item: {} });
-    await api.docEditItem(3, 7, "hi");
-    expect(invokeMock).toHaveBeenCalledWith("doc_edit_item", {
-      doc_id: 3,
-      item_id: 7,
-      text: "hi",
+  it("retrUpdateEntry maps entryId/newText/reviewStatus", async () => {
+    invokeMock.mockResolvedValue({ entry: {}, overview: {} });
+    await api.retrUpdateEntry(42, "Привет", "draft");
+    expect(invokeMock).toHaveBeenCalledWith("retr_update_entry", {
+      entry_id: 42,
+      new_text: "Привет",
+      review_status: "draft",
     });
   });
 
-  it("doc_search_next maps options", async () => {
-    invokeMock.mockResolvedValue({ item_id: null });
-    await api.docSearchNext(1, "q", true, false, 9);
-    expect(invokeMock).toHaveBeenCalledWith("doc_search_next", {
-      doc_id: 1,
-      query: "q",
-      regex: true,
-      case_sensitive: false,
-      from_item_id: 9,
+  it("retrAcceptScope forwards scope and clean_only", async () => {
+    invokeMock.mockResolvedValue({ report: {} });
+    await api.retrAcceptScope({ kind: "file", file_id: 7 }, true);
+    expect(invokeMock).toHaveBeenCalledWith("retr_accept_scope", {
+      scope: { kind: "file", file_id: 7 },
+      clean_only: true,
     });
   });
 
-  it("doc_save_all takes no args", async () => {
-    invokeMock.mockResolvedValue([]);
-    await api.docSaveAll();
-    expect(invokeMock).toHaveBeenCalledWith("doc_save_all", undefined);
-  });
-
-  it("doc_delete_lines maps item ids array", async () => {
-    invokeMock.mockResolvedValue({ deleted: 2 });
-    await api.docDeleteLines(3, [7, 8]);
-    expect(invokeMock).toHaveBeenCalledWith("doc_delete_lines", {
-      doc_id: 3,
-      item_ids: [7, 8],
-    });
-  });
-
-  it("doc_set_markers maps item ids and set flag", async () => {
-    invokeMock.mockResolvedValue({ changed: 2 });
-    await api.docSetMarkers(3, [7, 8], true);
-    expect(invokeMock).toHaveBeenCalledWith("doc_set_markers", {
-      doc_id: 3,
-      item_ids: [7, 8],
-      set: true,
-    });
-  });
-
-  it("ai_refine maps doc/item/instruction/provider/model/reasoning", async () => {
-    invokeMock.mockResolvedValue({ suggestion: "x", warnings: [] });
-    await api.aiRefine(3, 7, "fix it", "gemini", "gemini-2.0-flash", "low");
-    expect(invokeMock).toHaveBeenCalledWith("ai_refine", {
-      doc_id: 3,
-      item_id: 7,
-      instruction: "fix it",
-      provider: "gemini",
-      model: "gemini-2.0-flash",
-      reasoning: "low",
-    });
-  });
-
-  it("ai_languages takes no args", async () => {
-    invokeMock.mockResolvedValue({ languages: [] });
-    await api.aiLanguages();
-    expect(invokeMock).toHaveBeenCalledWith("ai_languages", undefined);
-  });
-
-  it("ai_list_models forwards force_refresh flag", async () => {
-    invokeMock.mockResolvedValue({ models: [] });
-    await api.aiListModels("gemini", true);
-    expect(invokeMock).toHaveBeenCalledWith("ai_list_models", {
-      provider: "gemini",
-      force_refresh: true,
-    });
-  });
-
-  it("apikey commands map provider/key", async () => {
+  it("retrEndpointKeySet and retrEndpointKeyDelete map id/key", async () => {
     invokeMock.mockResolvedValue({});
-    await api.apiKeySet("gemini", "k");
-    expect(invokeMock).toHaveBeenCalledWith("apikey_set", { provider: "gemini", key: "k" });
-    invokeMock.mockResolvedValue({ present: true, masked_tail: "...abcd" });
-    await api.apiKeyStatus("gemini");
-    expect(invokeMock).toHaveBeenCalledWith("apikey_status", { provider: "gemini" });
+    await api.retrEndpointKeySet("ep-1", "secret");
+    expect(invokeMock).toHaveBeenCalledWith("retr_endpoint_key_set", {
+      id: "ep-1",
+      key: "secret",
+    });
+    await api.retrEndpointKeyDelete("ep-1");
+    expect(invokeMock).toHaveBeenCalledWith("retr_endpoint_key_delete", {
+      id: "ep-1",
+    });
+  });
+
+  it("retrExportTl forwards force_overwrite_external", async () => {
+    invokeMock.mockResolvedValue({ report: { files_exported: 1, entries_written: 3 } });
+    await api.retrExportTl(true);
+    expect(invokeMock).toHaveBeenCalledWith("retr_export_tl", {
+      force_overwrite_external: true,
+    });
+  });
+
+  it("appExit takes no args", async () => {
     invokeMock.mockResolvedValue({});
-    await api.apiKeyDelete("openai_compat");
-    expect(invokeMock).toHaveBeenCalledWith("apikey_delete", { provider: "openai_compat" });
+    await api.appExit();
+    expect(invokeMock).toHaveBeenCalledWith("app_exit", undefined);
   });
 
   it("wraps backend {code,message} into IpcError", async () => {
-    invokeMock.mockRejectedValue({ code: "E_NOT_FOUND", message: "no doc" });
-    await expect(api.docGet(5)).rejects.toMatchObject({
+    invokeMock.mockRejectedValue({ code: "E_NOT_FOUND", message: "no project" });
+    await expect(api.retrProjectState()).rejects.toMatchObject({
       code: "E_NOT_FOUND",
-      message: "no doc",
+      message: "no project",
     });
-    await expect(api.docGet(5)).rejects.toBeInstanceOf(IpcError);
+    await expect(api.retrProjectState()).rejects.toBeInstanceOf(IpcError);
   });
 
   it("wraps unknown rejection as E_INTERNAL", async () => {
     invokeMock.mockRejectedValue(new Error("boom"));
-    await expect(api.docGet(5)).rejects.toMatchObject({ code: "E_INTERNAL", message: "boom" });
+    await expect(api.retrProjectState()).rejects.toMatchObject({
+      code: "E_INTERNAL",
+      message: "boom",
+    });
   });
 });

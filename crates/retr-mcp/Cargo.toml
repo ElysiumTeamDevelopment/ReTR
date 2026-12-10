@@ -1,12 +1,14 @@
 [package]
 name = "retr-mcp"
-description = "ReTR MCP Server: 13 Ren'Py localization tools, local Streamable HTTP server & stdio bridge"
+description = "ReTR MCP Server: Ren'Py localization tools, local Streamable HTTP server & stdio bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom = "0.2"
+hex = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 retr-project = { workspace = true }

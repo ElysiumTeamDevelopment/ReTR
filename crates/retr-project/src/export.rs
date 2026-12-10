@@ -11,8 +11,35 @@ use crate::model::ExportReport;
 use crate::{now_ts, sha256_bytes, ProjectDb};
 
 fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("rpy.retr_tmp");
-    std::fs::write(&tmp, content)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("отказ записи в symlink: {}", path.display()),
+            )
+            .into());
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.rpy");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.retr_tmp_{}_{seq}", std::process::id()));
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(content)?;
+        f.flush()?;
+    }
+
     if let Err(err) = std::fs::rename(&tmp, path) {
         // На Windows rename поверх существующего файла иногда требует копирования/замены.
         if path.exists() {
@@ -89,25 +116,90 @@ impl ProjectDb {
             },
         );
 
-        let entries: Vec<(i64, Option<String>, String)> = {
+        let entries: Vec<(i64, Option<String>, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT order_index, tl_id, current_text
+                "SELECT order_index, tl_id, original_text, current_text
                  FROM entries WHERE file_id = ?1 ORDER BY order_index ASC",
             )?;
             let rows = stmt
-                .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([file_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
 
+        // Строим индекс item'ов по (tl_id, nth-вхождение) для устойчивого матчинга даже при сдвиге строк
+        // (например, при `force_overwrite_external = true`).
+        let mut by_tl_id: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut by_string_orig: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, item) in doc.items.iter().enumerate() {
+            match item.context.translate_id.as_deref() {
+                Some("strings") | None => {
+                    if let Some(orig) = item.original.as_ref().map(|o| o.text.as_str()) {
+                        by_string_orig
+                            .entry(orig.to_string())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                Some(tid) => {
+                    by_tl_id.entry(tid.to_string()).or_default().push(idx);
+                }
+            }
+        }
+        let mut tl_cursor: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut str_cursor: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
         let mut written = 0usize;
-        for (order_index, _tl_id, current_text) in entries {
-            let idx = order_index as usize;
-            if let Some(item) = doc.items.get(idx) {
-                let item_id = item.id;
-                if item.text != current_text {
-                    apply_edit(&mut doc, item_id, &current_text)?;
-                    written += 1;
+        for (order_index, tl_id, original_text, current_text) in entries {
+            let target_idx = if let Some(ref tid) = tl_id {
+                let c = tl_cursor.entry(tid.clone()).or_insert(0);
+                let found = by_tl_id.get(tid).and_then(|list| list.get(*c)).copied();
+                if found.is_some() {
+                    *c += 1;
+                }
+                found.or_else(|| {
+                    let idx = order_index as usize;
+                    (idx < doc.items.len()
+                        && doc.items[idx].context.translate_id.as_deref() == Some(tid.as_str()))
+                    .then_some(idx)
+                })
+            } else {
+                let idx = order_index as usize;
+                let exact_pos = doc.items.get(idx).and_then(|it| {
+                    let is_str =
+                        matches!(it.context.translate_id.as_deref(), Some("strings") | None);
+                    let orig_ok = it.original.as_ref().map(|o| o.text.as_str())
+                        == Some(original_text.as_str());
+                    (is_str && orig_ok).then_some(idx)
+                });
+                exact_pos.or_else(|| {
+                    let c = str_cursor.entry(original_text.clone()).or_insert(0);
+                    let found = by_string_orig
+                        .get(&original_text)
+                        .and_then(|list| list.get(*c))
+                        .copied();
+                    if found.is_some() {
+                        *c += 1;
+                    }
+                    found.or_else(|| {
+                        (idx < doc.items.len() && !force_overwrite_external).then_some(idx)
+                    })
+                })
+            };
+
+            if let Some(idx) = target_idx {
+                if let Some(item) = doc.items.get(idx) {
+                    let item_id = item.id;
+                    if item.text != current_text {
+                        apply_edit(&mut doc, item_id, &current_text)?;
+                        written += 1;
+                    }
                 }
             }
         }

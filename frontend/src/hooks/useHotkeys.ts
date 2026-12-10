@@ -1,23 +1,23 @@
 import { useEffect } from "react";
 import { useRetrStore } from "../store/retr";
 
-/** Глобальные горячие клавиши ReTR (Этап 2). */
+/** Глобальные горячие клавиши ReTR (используют `e.code` для работы в любой раскладке, в т.ч. RU). */
 export function useHotkeys(): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
       if (!ctrl) return;
-      const key = e.key.toLowerCase();
+      const code = e.code;
 
       // Ctrl+Shift+E — переключить Agent ↔ Workbench
-      if (e.shiftKey && key === "e") {
+      if (e.shiftKey && code === "KeyE") {
         e.preventDefault();
         useRetrStore.getState().toggleUiMode();
         return;
       }
 
       // Ctrl+S — Sync dirty-файлов в game/tl/
-      if (!e.shiftKey && key === "s") {
+      if (!e.shiftKey && code === "KeyS") {
         const st = useRetrStore.getState();
         if (st.project) {
           e.preventDefault();
@@ -27,7 +27,7 @@ export function useHotkeys(): void {
       }
 
       // Ctrl+B — открыть/закрыть Библию
-      if (!e.shiftKey && key === "b") {
+      if (!e.shiftKey && code === "KeyB") {
         const st = useRetrStore.getState();
         if (st.project) {
           e.preventDefault();
@@ -37,7 +37,7 @@ export function useHotkeys(): void {
       }
 
       // Ctrl+L — показать/скрыть правую панель чата агента в Workbench (как в Cursor)
-      if (!e.shiftKey && key === "l") {
+      if (!e.shiftKey && code === "KeyL") {
         const st = useRetrStore.getState();
         if (st.uiMode === "workbench") {
           e.preventDefault();
@@ -50,8 +50,8 @@ export function useHotkeys(): void {
         return;
       }
 
-      // Ctrl+K — inline правка выделенной строки в Workbench (Stage 3)
-      if (!e.shiftKey && key === "k") {
+      // Ctrl+K — inline правка выделенной строки в Workbench
+      if (!e.shiftKey && code === "KeyK") {
         const st = useRetrStore.getState();
         if (st.uiMode === "workbench" && st.selectedEntryId !== null) {
           e.preventDefault();
@@ -63,7 +63,7 @@ export function useHotkeys(): void {
       }
 
       // Ctrl+, — открыть/закрыть Настройки
-      if (!e.shiftKey && key === ",") {
+      if (!e.shiftKey && code === "Comma") {
         e.preventDefault();
         const st = useRetrStore.getState();
         st.setSettingsOpen(!st.settingsOpen);

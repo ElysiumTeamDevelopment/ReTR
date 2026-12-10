@@ -60,35 +60,7 @@ pub struct JobProgressPayload {
     pub message: Option<String>,
 }
 
-/// Payload события `job://item_updated` (ARCH §5.6): batch перевёл строку,
-/// фронт обновляет таблицу точечно.
-#[derive(Clone, Debug, Serialize)]
-pub struct JobItemUpdatedPayload {
-    pub job_id: JobId,
-    pub doc_id: rpy_core::DocId,
-    pub item_id: rpy_core::ItemId,
-    pub text: String,
-}
-
-pub fn emit_item_updated<R: Runtime>(
-    app: &AppHandle<R>,
-    job_id: JobId,
-    doc_id: rpy_core::DocId,
-    item_id: rpy_core::ItemId,
-    text: String,
-) {
-    let payload = JobItemUpdatedPayload {
-        job_id,
-        doc_id,
-        item_id,
-        text,
-    };
-    if let Err(e) = app.emit("job://item_updated", payload) {
-        tracing::warn!("failed to emit job://item_updated: {e}");
-    }
-}
-
-/// Payload события `job://finished` (ARCH §5.6).
+/// Payload события `job://finished`.
 #[derive(Clone, Debug, Serialize)]
 pub struct JobFinishedPayload {
     pub job_id: JobId,

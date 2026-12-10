@@ -57,6 +57,24 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        shell: python
+        run: |
+          import os, pathlib, re
+
+          ref = os.environ.get("GITHUB_REF_NAME", "").lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8") if pathlib.Path("CHANGELOG.md").is_file() else ""
+          pattern = re.compile(rf"^## \[{re.escape(ref)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(text)
+          body = m.group(1).strip() if m else "ReTR — Integrated Translation Environment (ITE) for Ren'Py."
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as f:
+              f.write("body<<EOF_CHANGELOG\n")
+              f.write(body + "\n")
+              f.write("EOF_CHANGELOG\n")
+
       # Для updater-бандлов нужны секреты UPDATER_PRIVATE_KEY(/_PASSWORD);
       # без них собираются обычные установщики (без подписи обновлений).
       - uses: tauri-apps/tauri-action@v0
@@ -67,8 +85,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: ReTR v__VERSION__
-          releaseBody: |
-            ReTR — Integrated Translation Environment (ITE) for Ren'Py.
+          releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ""

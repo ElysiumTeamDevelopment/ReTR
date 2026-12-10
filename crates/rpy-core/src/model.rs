@@ -120,6 +120,8 @@ pub struct Document {
     pub mode: Mode,
     /// Строки файла без маркеров и без EOL.
     pub lines: Vec<String>,
+    /// Построчный EOL для точного lossless roundtrip смешанных LF/CRLF файлов.
+    pub line_eols: Vec<Eol>,
     pub eol: Eol,
     pub has_bom: bool,
     pub trailing_newline: bool,
@@ -142,6 +144,7 @@ impl Document {
             output_path: PathBuf::new(),
             mode,
             lines: Vec::new(),
+            line_eols: Vec::new(),
             eol: Eol::Lf,
             has_bom: false,
             trailing_newline: true,

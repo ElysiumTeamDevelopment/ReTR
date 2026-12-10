@@ -3,18 +3,16 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentEvent,
-  DocMetaPayload,
+  ExitRequestedPayload,
   HarnessAuthEvent,
   JobFinishedPayload,
   JobProgressPayload,
 } from "./types";
 
-export function onDocMeta(cb: (payload: DocMetaPayload) => void): Promise<UnlistenFn> {
-  return listen<DocMetaPayload>("app://doc_meta", (event) => cb(event.payload));
-}
-
-export function onExitRequested(cb: () => void): Promise<UnlistenFn> {
-  return listen("app://exit_requested", () => cb());
+export function onExitRequested(
+  cb: (payload: ExitRequestedPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ExitRequestedPayload>("app://exit_requested", (event) => cb(event.payload));
 }
 
 export function onJobProgress(cb: (payload: JobProgressPayload) => void): Promise<UnlistenFn> {

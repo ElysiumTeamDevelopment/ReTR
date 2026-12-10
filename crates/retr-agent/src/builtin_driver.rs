@@ -702,8 +702,19 @@ impl BuiltinApiDriver {
                     );
                 }
                 let _ = db.finish_agent_run(run_id, "cancelled", total_in, total_out);
+                let cancel_status = db
+                    .get_chat_session(session_id)
+                    .ok()
+                    .filter(|s| s.kind == "subagent")
+                    .map(|_| "cancelled")
+                    .unwrap_or("idle");
                 let _ = db.update_chat_session_telemetry(
-                    session_id, "idle", total_in, total_out, None, None,
+                    session_id,
+                    cancel_status,
+                    total_in,
+                    total_out,
+                    None,
+                    None,
                 );
                 Err(AgentError::Cancelled)
             }
@@ -853,6 +864,14 @@ fn summarize_tool_result(name: &str, val: &Value) -> String {
             } else {
                 let n = val["count"].as_u64().unwrap_or(0);
                 format!("субагентов: {n}")
+            }
+        }
+        "cancel_subagent" => {
+            let sid = val["session_id"].as_i64().unwrap_or(0);
+            if val["was_running"].as_bool() == Some(true) {
+                format!("остановлен #{sid}")
+            } else {
+                format!("статус #{sid}: {}", val["status"].as_str().unwrap_or("ok"))
             }
         }
         "start_batch_translate" => {

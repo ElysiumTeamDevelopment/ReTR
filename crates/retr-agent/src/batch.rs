@@ -2137,9 +2137,38 @@ mod tests {
         let captured_clone = captured.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut raw = Vec::with_capacity(16384);
+                let mut tmp = [0u8; 8192];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let content_len = hdr_text
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if raw.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
                 captured_clone.lock().unwrap().push(req_str);
                 let i = idx.fetch_add(1, AtomicOrdering::SeqCst);
                 let body = resps.get(i).cloned().unwrap_or_else(|| {
@@ -2152,6 +2181,7 @@ mod tests {
                     body
                 );
                 let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
         });
         (format!("http://127.0.0.1:{}", addr.port()), captured)

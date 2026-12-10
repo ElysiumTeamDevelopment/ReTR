@@ -1,10 +1,9 @@
-/** Типизированные обёртки invoke (ARCH §5). Аргументы — snake_case, как в Rust. */
+/** Типизированные обёртки invoke (RETR_ARCH). Аргументы — snake_case, как в Rust. */
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AboutOk,
   ApiEndpoint,
-  ApiKeyStatusOk,
   ApiProtocol,
   BatchConfig,
   BatchJobSummary,
@@ -15,12 +14,7 @@ import type {
   ChatMessageRow,
   ChatSessionRow,
   CheckpointRow,
-  ClearMarkersOk,
-  CloseOk,
-  DeleteLinesOk,
   DetectedLanguages,
-  DocMeta,
-  EditOk,
   EndpointsListOk,
   EntryAttachment,
   EntryFilter,
@@ -33,24 +27,13 @@ import type {
   HarnessQuotaInfo,
   HarnessesListOk,
   InlineEditResult,
-  InsertOk,
-  LanguagesOk,
-  MarkerOk,
   MergeActionResult,
   MergeScope,
   MessageRewindPreview,
   MessageRewindResult,
-  ModeHint,
   ModelInfo,
-  ModelsOk,
-  NextItemOk,
-  OpenOk,
   PrepareJobStarted,
-  ProjectOpenOk,
   ProjectOverview,
-  ProjectPrepareOk,
-  ProvidersOk,
-  ProviderId,
   QaAction,
   QaResolveResult,
   QaRuleMutationResult,
@@ -59,27 +42,16 @@ import type {
   ReasoningMode,
   RecentProjectEntry,
   RecentProjectSummary,
-  RefineOk,
   RejectTarget,
-  ReplaceAllOk,
-  ReplaceOneOk,
   RetrProjectState,
   ReviewStatus,
-  RevertOk,
   RollbackResult,
-  SaveAllEntry,
-  SaveReport,
   SceneSummary,
-  SessionStateOk,
-  SetMarkersOk,
   Settings,
   SettingsOk,
-  SnapshotOk,
   StageEditInput,
   StageEditsReport,
   TmMatch,
-  TreeEntry,
-  UndoOk,
   UpdateEntryResult,
 } from "./types";
 
@@ -113,132 +85,13 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const api = {
-  ping: () => call<string>("ping"),
-
-  docOpen: (path: string, modeHint: ModeHint = "auto") =>
-    call<OpenOk>("doc_open", { path, mode_hint: modeHint }),
-  docClose: (docId: number) => call<CloseOk>("doc_close", { doc_id: docId }),
-  docGet: (docId: number, offset?: number, limit?: number) =>
-    call<SnapshotOk>("doc_get", { doc_id: docId, offset, limit }),
-  docSave: (docId: number) => call<SaveReport>("doc_save", { doc_id: docId }),
-  docSaveAs: (docId: number, path: string) =>
-    call<SaveReport>("doc_save_as", { doc_id: docId, path }),
-  docSaveAll: () => call<SaveAllEntry[]>("doc_save_all"),
-  docEditItem: (docId: number, itemId: number, text: string) =>
-    call<EditOk>("doc_edit_item", { doc_id: docId, item_id: itemId, text }),
-  docRevertItems: (docId: number, itemIds: number[]) =>
-    call<RevertOk>("doc_revert_items", { doc_id: docId, item_ids: itemIds }),
-  docRevertAll: (docId: number) => call<RevertOk>("doc_revert_all", { doc_id: docId }),
-  docToggleMarker: (docId: number, itemId: number) =>
-    call<MarkerOk>("doc_toggle_marker", { doc_id: docId, item_id: itemId }),
-  docClearMarkers: (docId: number) => call<ClearMarkersOk>("doc_clear_markers", { doc_id: docId }),
-  docNextMarker: (docId: number, fromItemId?: number) =>
-    call<NextItemOk>("doc_next_marker", { doc_id: docId, from_item_id: fromItemId }),
-  docSearchNext: (
-    docId: number,
-    query: string,
-    regex: boolean,
-    caseSensitive: boolean,
-    fromItemId?: number,
-  ) =>
-    call<NextItemOk>("doc_search_next", {
-      doc_id: docId,
-      query,
-      regex,
-      case_sensitive: caseSensitive,
-      from_item_id: fromItemId,
-    }),
-  docReplace: (
-    docId: number,
-    itemId: number,
-    query: string,
-    replacement: string,
-    regex: boolean,
-    caseSensitive: boolean,
-  ) =>
-    call<ReplaceOneOk>("doc_replace", {
-      doc_id: docId,
-      item_id: itemId,
-      query,
-      replacement,
-      regex,
-      case_sensitive: caseSensitive,
-    }),
-  docReplaceAll: (
-    docId: number,
-    query: string,
-    replacement: string,
-    regex: boolean,
-    caseSensitive: boolean,
-  ) =>
-    call<ReplaceAllOk>("doc_replace_all", {
-      doc_id: docId,
-      query,
-      replacement,
-      regex,
-      case_sensitive: caseSensitive,
-    }),
-  docInsertLine: (docId: number, afterItemId: number | null, rawLine: string) =>
-    call<InsertOk>("doc_insert_line", {
-      doc_id: docId,
-      after_item_id: afterItemId,
-      raw_line: rawLine,
-    }),
-  docDeleteLine: (docId: number, itemId: number) =>
-    call<Record<string, never>>("doc_delete_line", { doc_id: docId, item_id: itemId }),
-  docDeleteLines: (docId: number, itemIds: number[]) =>
-    call<DeleteLinesOk>("doc_delete_lines", { doc_id: docId, item_ids: itemIds }),
-  docSetMarkers: (docId: number, itemIds: number[], set: boolean) =>
-    call<SetMarkersOk>("doc_set_markers", { doc_id: docId, item_ids: itemIds, set }),
-  docUndo: (docId: number) => call<UndoOk>("doc_undo", { doc_id: docId }),
-  docRedo: (docId: number) => call<UndoOk>("doc_redo", { doc_id: docId }),
-
-  sessionState: () => call<SessionStateOk>("session_state"),
-  sessionSetActive: (docId: number) =>
-    call<Record<string, never>>("session_set_active", { doc_id: docId }),
-  sessionReorder: (docIds: number[]) =>
-    call<Record<string, never>>("session_reorder", { doc_ids: docIds }),
+  appAbout: () => call<AboutOk>("app_about"),
   appExit: () => call<void>("app_exit"),
 
   settingsGet: () => call<SettingsOk>("settings_get"),
   settingsSet: (patch: Partial<Settings>) => call<SettingsOk>("settings_set", { patch }),
 
-  projectOpen: (path: string, autoPrepare?: boolean) =>
-    call<ProjectOpenOk>("project_open", { path, auto_prepare: autoPrepare }),
-  projectPrepare: (path: string, force: boolean) =>
-    call<ProjectPrepareOk>("project_prepare", { path, force }),
-  projectTree: (path: string) => call<TreeEntry[]>("project_tree", { path }),
-
-  aiProviders: () => call<ProvidersOk>("ai_providers"),
-  aiLanguages: () => call<LanguagesOk>("ai_languages"),
-  aiListModels: (provider: ProviderId, forceRefresh = false) =>
-    call<ModelsOk>("ai_list_models", { provider, force_refresh: forceRefresh }),
-  aiRefine: (
-    docId: number,
-    itemId: number,
-    instruction: string,
-    provider: ProviderId,
-    model: string,
-    reasoning: ReasoningMode,
-  ) =>
-    call<RefineOk>("ai_refine", {
-      doc_id: docId,
-      item_id: itemId,
-      instruction,
-      provider,
-      model,
-      reasoning,
-    }),
-
-  apiKeySet: (provider: ProviderId, key: string) =>
-    call<Record<string, never>>("apikey_set", { provider, key }),
-  apiKeyStatus: (provider: ProviderId) => call<ApiKeyStatusOk>("apikey_status", { provider }),
-  apiKeyDelete: (provider: ProviderId) =>
-    call<Record<string, never>>("apikey_delete", { provider }),
-
-  appAbout: () => call<AboutOk>("app_about"),
-
-  // --- Stage 2: ReTR Project DB, Review/Merge, Bible & QA ---
+  // --- ReTR Project DB, Review/Merge, Bible & QA ---
   retrListRecentProjects: () => call<RecentProjectSummary[]>("retr_list_recent_projects"),
   retrRemoveRecentProject: (gameRoot: string) =>
     call<RecentProjectEntry[]>("retr_remove_recent_project", { game_root: gameRoot }),
@@ -567,8 +420,3 @@ export const api = {
     }),
   retrBatchCancel: (jobId: number) => call<BatchJobSummary>("retr_batch_cancel", { job_id: jobId }),
 };
-
-export type DocMetaEvent = { doc_id: number; meta: DocMeta };
-
-/** Совместимость с фазой 0 (`App.tsx`, `App.test.tsx`). */
-export const ping = api.ping;

@@ -4,7 +4,6 @@
 //! поддерживает JSON-RPC 2.0 `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,13 +77,17 @@ impl McpHttpServer {
 }
 
 fn generate_session_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        return format!("retr_{}", hex::encode(bytes));
+    }
+    // Крайний fallback, если ОС-генератор энтропии недоступен.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let ptr = (&nanos as *const u128) as usize;
-    format!("retr_{pid:x}_{nanos:x}_{ptr:x}")
+    format!("retr_{pid:x}_{nanos:x}")
 }
 
 async fn handle_connection(
@@ -357,7 +360,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 401);
 
-        // С правильным токеном -> 15 инструментов
+        // С правильным токеном -> 16 инструментов
         let ok = client
             .post(&handle.url)
             .bearer_auth(&handle.bearer_token)
@@ -367,7 +370,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok.status().as_u16(), 200);
         let body: Value = ok.json().await.unwrap();
-        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 16);
 
         // Вызов tools/call project_overview
         let call = client
@@ -386,5 +389,17 @@ mod tests {
         assert_eq!(call_body["result"]["isError"], false);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn session_token_uses_csprng_and_is_unique() {
+        let t1 = generate_session_token();
+        let t2 = generate_session_token();
+        assert!(t1.starts_with("retr_"));
+        assert!(t2.starts_with("retr_"));
+        assert_ne!(t1, t2);
+        // "retr_" (5) + 64 hex chars (32 bytes = 256 bits)
+        assert_eq!(t1.len(), 69);
+        assert!(t1[5..].chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

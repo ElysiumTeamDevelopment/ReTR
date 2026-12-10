@@ -34,7 +34,7 @@ function pressKey(init: KeyboardEventInit): void {
   window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
 }
 
-describe("useHotkeys (Stage 2)", () => {
+describe("useHotkeys (layout-independent via e.code)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useRetrStore.setState({
@@ -72,15 +72,16 @@ describe("useHotkeys (Stage 2)", () => {
     });
   });
 
-  it("Ctrl+Shift+E toggles Agent <-> Workbench", () => {
+  it("Ctrl+Shift+E toggles Agent <-> Workbench (EN and RU layouts)", () => {
     render(<Harness />);
-    pressKey({ ctrlKey: true, shiftKey: true, key: "E" });
+    pressKey({ ctrlKey: true, shiftKey: true, code: "KeyE", key: "E" });
     expect(useRetrStore.getState().uiMode).toBe("workbench");
-    pressKey({ ctrlKey: true, shiftKey: true, key: "e" });
+    // Русская раскладка: физическая KeyE отправляет key="У"
+    pressKey({ ctrlKey: true, shiftKey: true, code: "KeyE", key: "У" });
     expect(useRetrStore.getState().uiMode).toBe("agent");
   });
 
-  it("Ctrl+S exports dirty files to game/tl/", async () => {
+  it("Ctrl+S exports dirty files to game/tl/ even in Russian layout", async () => {
     vi.mocked(api.retrExportTl).mockResolvedValue({
       report: { files_exported: 1, entries_written: 1 },
       overview: useRetrStore.getState().project!.overview,
@@ -88,38 +89,38 @@ describe("useHotkeys (Stage 2)", () => {
       external_modified: [],
     });
     render(<Harness />);
-    pressKey({ ctrlKey: true, key: "s" });
+    pressKey({ ctrlKey: true, code: "KeyS", key: "ы" });
     await vi.waitFor(() => expect(api.retrExportTl).toHaveBeenCalledWith(false));
   });
 
-  it("Ctrl+, toggles Settings drawer and Ctrl+B toggles Bible drawer", () => {
+  it("Ctrl+, toggles Settings drawer and Ctrl+B toggles Bible drawer in RU layout", () => {
     render(<Harness />);
-    pressKey({ ctrlKey: true, key: "," });
+    pressKey({ ctrlKey: true, code: "Comma", key: "б" });
     expect(useRetrStore.getState().settingsOpen).toBe(true);
-    pressKey({ ctrlKey: true, key: "b" });
+    pressKey({ ctrlKey: true, code: "KeyB", key: "и" });
     expect(useRetrStore.getState().bibleDrawerOpen).toBe(true);
   });
 
-  it("Ctrl+L toggles the Workbench right chat panel", () => {
+  it("Ctrl+L toggles the Workbench right chat panel in RU layout", () => {
     useRetrStore.setState({ uiMode: "workbench", inspectorOpen: true, rightPanelTab: "chat" });
     render(<Harness />);
-    pressKey({ ctrlKey: true, key: "l" });
+    pressKey({ ctrlKey: true, code: "KeyL", key: "д" });
     expect(useRetrStore.getState().inspectorOpen).toBe(false);
-    pressKey({ ctrlKey: true, key: "l" });
+    pressKey({ ctrlKey: true, code: "KeyL", key: "д" });
     expect(useRetrStore.getState().inspectorOpen).toBe(true);
     expect(useRetrStore.getState().rightPanelTab).toBe("chat");
   });
 
-  it("Ctrl+K toggles inline edit bar for selected Workbench entry", () => {
+  it("Ctrl+K toggles inline edit bar for selected Workbench entry in RU layout", () => {
     useRetrStore.setState({
       uiMode: "workbench",
       selectedEntryId: 42,
       inlineEditEntryId: null,
     });
     render(<Harness />);
-    pressKey({ ctrlKey: true, key: "k" });
+    pressKey({ ctrlKey: true, code: "KeyK", key: "л" });
     expect(useRetrStore.getState().inlineEditEntryId).toBe(42);
-    pressKey({ ctrlKey: true, key: "k" });
+    pressKey({ ctrlKey: true, code: "KeyK", key: "л" });
     expect(useRetrStore.getState().inlineEditEntryId).toBeNull();
   });
 });

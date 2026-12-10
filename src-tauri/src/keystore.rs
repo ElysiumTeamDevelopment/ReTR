@@ -24,13 +24,13 @@ pub trait KeyStore: Send + Sync {
     fn delete(&self, provider: &str) -> Result<(), AppError>;
 }
 
-/// Маска ключа для статуса: `...abcd` (последние 4 символа, как legacy).
+/// Маска ключа для статуса: `...abcd` (для ключей ≤4 символов — `****`, чтобы не светить ключ).
 pub fn mask_key_tail(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
-    if chars.len() >= 4 {
+    if chars.len() > 4 {
         format!("...{}", chars[chars.len() - 4..].iter().collect::<String>())
     } else {
-        key.to_string()
+        "****".to_string()
     }
 }
 
@@ -103,8 +103,8 @@ mod tests {
     #[test]
     fn mask_tail_last_four() {
         assert_eq!(mask_key_tail("AIzaSyD-abcdef1234"), "...1234");
-        assert_eq!(mask_key_tail("abcd"), "...abcd");
-        assert_eq!(mask_key_tail("ab"), "ab");
+        assert_eq!(mask_key_tail("abcd"), "****");
+        assert_eq!(mask_key_tail("ab"), "****");
         assert_eq!(mask_key_tail("ключ-1234"), "...1234");
     }
 

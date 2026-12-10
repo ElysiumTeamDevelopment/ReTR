@@ -136,6 +136,7 @@ function mkActivity(role: "user" | "system", text: string, tools?: string[]): Ac
 interface RetrState {
   uiMode: UiMode;
   hudOpen: boolean;
+  quotasModalOpen: boolean;
   bibleDrawerOpen: boolean;
   settingsOpen: boolean;
   workbenchTab: WorkbenchTab;
@@ -212,6 +213,7 @@ interface RetrState {
   toggleUiMode: () => void;
   setHudOpen: (open: boolean) => void;
   toggleHud: () => void;
+  setQuotasModalOpen: (open: boolean) => void;
   setBibleDrawerOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setOnboardingOpen: (open: boolean) => void;
@@ -368,6 +370,7 @@ interface RetrState {
 export const useRetrStore = create<RetrState>()((set, get) => ({
   uiMode: "agent",
   hudOpen: false,
+  quotasModalOpen: false,
   bibleDrawerOpen: false,
   settingsOpen: false,
   workbenchTab: "files",
@@ -440,6 +443,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   setHudOpen: (open) => set({ hudOpen: open }),
   toggleHud: () => set((s) => ({ hudOpen: !s.hudOpen })),
+  setQuotasModalOpen: (open) => set({ quotasModalOpen: open, hudOpen: false }),
 
   setBibleDrawerOpen: (open) => {
     set({ bibleDrawerOpen: open, hudOpen: false });
@@ -2716,6 +2720,15 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         useUiStore.getState().pushToast("info", "Контекст сессии автоматически сжат.");
         break;
       case "subagent_created":
+        void get().loadSessions();
+        break;
+      case "subagent_cancelled":
+        set((s) => {
+          const next = { ...s.streamingBySession };
+          delete next[ev.session_id];
+          return { streamingBySession: next };
+        });
+        useUiStore.getState().pushToast("info", `Субагент «${ev.title}» остановлен`);
         void get().loadSessions();
         break;
       case "batch_progress":

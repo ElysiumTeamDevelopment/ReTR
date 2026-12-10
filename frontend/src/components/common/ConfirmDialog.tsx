@@ -1,7 +1,7 @@
-import { Modal } from "../common/Modal";
+import { Modal } from "./Modal";
 import { useUiStore } from "../../store/ui";
 
-/** Универсальный Promise-based confirm (store/ui.ts `confirm`). */
+/** Универсальный Promise-based confirm (`useUiStore.confirm`). */
 export function ConfirmDialog() {
   const state = useUiStore((s) => s.confirmState);
   const resolve = useUiStore((s) => s.resolveConfirm);
@@ -15,6 +15,7 @@ export function ConfirmDialog() {
           {state.buttons.map((b) => (
             <button
               key={b.id}
+              type="button"
               className={`btn ${b.variant === "primary" ? "btn-primary" : ""} ${
                 b.variant === "danger" ? "btn-danger" : ""
               }`}

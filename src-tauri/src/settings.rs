@@ -94,6 +94,9 @@ pub struct Settings {
     pub auto_compact_threshold_pct: u8,
     /// Проверять обновления при старте (Tauri updater, Фаза 5).
     pub check_updates_on_start: bool,
+    /// Версия обновления, которую пользователь явно пропустил («Пропустить эту версию»).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
     /// Opt-in локальный crash-лог при панике (без сети).
     pub crash_reports: bool,
     /// Недавние проекты переводов для боковой панели Agent Focus.
@@ -145,6 +148,7 @@ impl Default for Settings {
             auto_compact_enabled: true,
             auto_compact_threshold_pct: 80,
             check_updates_on_start: true,
+            skipped_update_version: None,
             crash_reports: false,
             recent_projects: Vec::new(),
             api_endpoints: Vec::new(),
@@ -177,10 +181,21 @@ impl SettingsStore {
                         .ok()
                         .and_then(|v| v.get("onboarding_completed").cloned())
                         .is_some();
-                    let mut parsed: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
-                        tracing::warn!("failed to parse settings, using defaults: {e}");
-                        Settings::default()
-                    });
+                    let mut parsed: Settings = match serde_json::from_str(&text) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(
+                                "failed to parse settings, backing up and using defaults: {e}"
+                            );
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let backup = p.with_extension(format!("json.corrupt.{ts}.bak"));
+                            let _ = std::fs::copy(p, &backup);
+                            Settings::default()
+                        }
+                    };
                     if !raw_has_onboarding
                         && (!parsed.api_endpoints.is_empty()
                             || !parsed.external_harnesses.is_empty())
@@ -260,27 +275,58 @@ impl SettingsStore {
     }
 
     /// Патч верхнего уровня (merge объектов), сохранение на диск.
+    /// Runtime-состояние обновляется только после успешной записи на диск.
     pub fn patch(&mut self, patch: serde_json::Value) -> Result<&Settings, AppError> {
         let mut current =
             serde_json::to_value(&self.settings).map_err(|e| AppError::Internal(e.to_string()))?;
         merge_value(&mut current, patch);
-        let settings: Settings = serde_json::from_value(current)
+        let next: Settings = serde_json::from_value(current)
             .map_err(|e| AppError::Validation(format!("invalid settings patch: {e}")))?;
-        self.settings = settings;
-        self.save()?;
+        Self::save_to(self.path.as_deref(), &next)?;
+        self.settings = next;
         Ok(&self.settings)
     }
 
     pub fn save(&self) -> Result<(), AppError> {
-        let Some(path) = &self.path else {
+        Self::save_to(self.path.as_deref(), &self.settings)
+    }
+
+    fn save_to(path: Option<&std::path::Path>, settings: &Settings) -> Result<(), AppError> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let Some(path) = path else {
             return Ok(()); // тестовый/без config dir — только память
         };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(&self.settings)
+        let text = serde_json::to_string_pretty(settings)
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        std::fs::write(path, text)?;
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{fname}.tmp_{}_{seq}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.flush()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            if path.exists() {
+                std::fs::write(path, &text)?;
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
 }

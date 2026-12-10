@@ -239,5 +239,16 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "cancel_subagent".into(),
+            description: "Останавливает запущенного фонового субагента по его session_id (только дочерние сессии с kind == \"subagent\").".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer", "description": "ID дочерней сессии субагента для остановки" }
+                },
+                "required": ["session_id"]
+            }),
+        },
     ]
 }

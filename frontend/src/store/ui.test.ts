@@ -3,22 +3,8 @@ import { useUiStore } from "./ui";
 
 function reset(): void {
   useUiStore.setState({
-    leftPanel: "search",
     toasts: [],
     confirmState: null,
-    modeSelect: null,
-    insertLineOpen: false,
-    settingsOpen: false,
-    welcomeOpen: false,
-    exitPromptOpen: false,
-    search: {
-      query: "",
-      replacement: "",
-      regex: false,
-      case_sensitive: false,
-      found_item_id: null,
-    },
-    focusRequest: null,
   });
 }
 
@@ -40,6 +26,17 @@ describe("ui store", () => {
     expect(useUiStore.getState().confirmState).toBeNull();
   });
 
+  it("confirm resolves with null when dismissed", async () => {
+    const promise = useUiStore.getState().confirm({
+      title: "Exit",
+      message: "Sure?",
+      buttons: [{ id: "exit", label: "Exit" }],
+    });
+    useUiStore.getState().resolveConfirm(null);
+    await expect(promise).resolves.toBeNull();
+    expect(useUiStore.getState().confirmState).toBeNull();
+  });
+
   it("pushToast/dismissToast manage toast list", () => {
     useUiStore.getState().pushToast("error", "boom");
     const toasts = useUiStore.getState().toasts;
@@ -47,24 +44,5 @@ describe("ui store", () => {
     expect(toasts[0]).toMatchObject({ kind: "error", text: "boom" });
     useUiStore.getState().dismissToast(toasts[0].id);
     expect(useUiStore.getState().toasts).toHaveLength(0);
-  });
-
-  it("setSearch merges patch", () => {
-    useUiStore.getState().setSearch({ query: "abc", regex: true });
-    expect(useUiStore.getState().search).toMatchObject({
-      query: "abc",
-      regex: true,
-      case_sensitive: false,
-    });
-  });
-
-  it("requestFocus increments seq", () => {
-    useUiStore.getState().requestFocus(7);
-    const first = useUiStore.getState().focusRequest;
-    expect(first).toMatchObject({ item_id: 7 });
-    useUiStore.getState().requestFocus(8);
-    const second = useUiStore.getState().focusRequest;
-    expect(second?.item_id).toBe(8);
-    expect(second?.seq).toBeGreaterThan(first?.seq ?? 0);
   });
 });

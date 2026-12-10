@@ -1,15 +1,20 @@
 import { useEffect } from "react";
 import {
   onAgentEvent,
+  onExitRequested,
   onHarnessAuthEvent,
   onJobFinished,
   onJobProgress,
 } from "./api/events";
+import { api } from "./api/ipc";
 import { AgentView } from "./components/agent/AgentView";
 import { ProjectsSidebar } from "./components/agent/ProjectsSidebar";
 import { BibleDrawer } from "./components/bible/BibleEditor";
+import { ConfirmDialog } from "./components/common/ConfirmDialog";
 import { Toasts } from "./components/common/Toasts";
+import { UpdateModal } from "./components/common/UpdateModal";
 import { FloatingHud } from "./components/hud/FloatingHud";
+import { QuotasModal } from "./components/hud/QuotasModal";
 import { OnboardingWizard } from "./components/onboarding/OnboardingWizard";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { TitleBar } from "./components/shell/TitleBar";
@@ -17,6 +22,7 @@ import { WorkbenchView } from "./components/workbench/WorkbenchView";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { useRetrStore } from "./store/retr";
 import { settingsRef, useSettingsStore } from "./store/settings";
+import { useUiStore } from "./store/ui";
 import { checkForUpdatesOnStart } from "./updates";
 
 export default function App() {
@@ -56,6 +62,41 @@ export default function App() {
         onHarnessAuthEvent((payload) => useRetrStore.getState().handleHarnessAuthEvent(payload)),
       );
     }
+    if (typeof onExitRequested === "function") {
+      register(
+        onExitRequested((payload) => {
+          void (async () => {
+            const dirty = payload?.dirty_files ?? 0;
+            const active = payload?.active_jobs ?? 0;
+            const parts: string[] = [];
+            if (dirty > 0) parts.push(`несинхронизированных файлов в tl/: ${dirty}`);
+            if (active > 0) parts.push(`активных задач агента/батча: ${active}`);
+            const buttons =
+              dirty > 0
+                ? [
+                    { id: "sync_exit", label: "Синхронизировать и выйти", variant: "primary" as const },
+                    { id: "exit", label: "Выйти без синхронизации", variant: "danger" as const },
+                    { id: "cancel", label: "Отмена" },
+                  ]
+                : [
+                    { id: "exit", label: "Остановить и выйти", variant: "danger" as const },
+                    { id: "cancel", label: "Отмена" },
+                  ];
+            const choice = await useUiStore.getState().confirm({
+              title: "Подтверждение выхода",
+              message: `В ReTR остались ${parts.join(" и ")}. Выйти сейчас?`,
+              buttons,
+            });
+            if (choice === "sync_exit") {
+              await useRetrStore.getState().exportTl(false);
+              await api.appExit();
+            } else if (choice === "exit") {
+              await api.appExit();
+            }
+          })();
+        }),
+      );
+    }
 
     return () => {
       alive = false;
@@ -80,6 +121,9 @@ export default function App() {
       <BibleDrawer />
       <SettingsDrawer />
       <OnboardingWizard />
+      <QuotasModal />
+      <UpdateModal />
+      <ConfirmDialog />
       <Toasts />
     </div>
   );

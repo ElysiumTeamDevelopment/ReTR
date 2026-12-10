@@ -36,26 +36,30 @@ impl Document {
         if has_bom {
             t = &t['\u{feff}'.len_utf8()..];
         }
-        let eol = if t.contains("\r\n") {
-            Eol::Crlf
-        } else {
-            Eol::Lf
-        };
         let trailing_newline = t.ends_with('\n');
         let mut parts: Vec<&str> = t.split('\n').collect();
         if trailing_newline {
             parts.pop();
         }
-        let lines: Vec<String> = parts
-            .iter()
-            .map(|l| {
-                if eol == Eol::Crlf {
-                    l.strip_suffix('\r').unwrap_or(l).to_string()
+        let mut lines: Vec<String> = Vec::with_capacity(parts.len());
+        let mut line_eols: Vec<Eol> = Vec::with_capacity(parts.len());
+        let mut crlf_count = 0usize;
+        for (i, part) in parts.iter().enumerate() {
+            let has_newline_after = trailing_newline || i + 1 < parts.len();
+            if has_newline_after {
+                if let Some(stripped) = part.strip_suffix('\r') {
+                    lines.push(stripped.to_string());
+                    line_eols.push(Eol::Crlf);
+                    crlf_count += 1;
                 } else {
-                    (*l).to_string()
+                    lines.push((*part).to_string());
+                    line_eols.push(Eol::Lf);
                 }
-            })
-            .collect();
+            } else {
+                lines.push((*part).to_string());
+            }
+        }
+        let eol = if crlf_count > 0 { Eol::Crlf } else { Eol::Lf };
 
         let (clean, markers) = marker::strip_markers(&lines);
         let multiline = lexer::find_multiline_blocks(&clean);
@@ -64,6 +68,7 @@ impl Document {
 
         let mut doc = Document::new(mode);
         doc.lines = clean;
+        doc.line_eols = line_eols;
         doc.eol = eol;
         doc.has_bom = has_bom;
         doc.trailing_newline = trailing_newline;
@@ -75,15 +80,20 @@ impl Document {
         doc
     }
 
-    /// Сериализация обратно в текст (инжект маркеров, EOL, BOM, финальный перевод).
+    /// Сериализация обратно в текст (инжект маркеров, построчный EOL, BOM, финальный перевод).
     pub fn to_text(&self) -> String {
         let lines = marker::inject_markers(&self.lines, &self.markers);
-        let mut s = lines.join(self.eol.as_str());
-        if self.trailing_newline {
-            s.push_str(self.eol.as_str());
-        }
+        let mut s = String::new();
         if self.has_bom {
-            s.insert(0, '\u{feff}');
+            s.push('\u{feff}');
+        }
+        for (i, line) in lines.iter().enumerate() {
+            s.push_str(line);
+            let is_last = i + 1 == lines.len();
+            if !is_last || self.trailing_newline {
+                let line_eol = self.line_eols.get(i).copied().unwrap_or(self.eol);
+                s.push_str(line_eol.as_str());
+            }
         }
         s
     }
@@ -112,5 +122,20 @@ mod tests {
     fn empty_text_roundtrip() {
         let doc = Document::from_text("", Mode::Direct, ParseOptions::default());
         assert_eq!(doc.to_text(), "");
+    }
+
+    #[test]
+    fn mixed_lf_and_crlf_roundtrip_is_byte_identical() {
+        let src = "label start:\n    e \"First\"\r\n    e \"Second\"\n    e \"Third\"\r\n";
+        let mut doc = Document::from_text(src, Mode::Direct, ParseOptions::default());
+        assert_eq!(doc.to_text(), src);
+
+        // Правка одной строки не нормализует EOL остальных строк.
+        let second_id = doc.items[1].id;
+        apply_edit(&mut doc, second_id, "Вторая").unwrap();
+        assert_eq!(
+            doc.to_text(),
+            "label start:\n    e \"First\"\r\n    e \"Вторая\"\n    e \"Third\"\r\n"
+        );
     }
 }

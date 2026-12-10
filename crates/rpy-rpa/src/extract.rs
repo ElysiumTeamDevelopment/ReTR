@@ -142,6 +142,9 @@ fn extract_archive_impl(
     let mut file = File::open(archive)?;
     let header = header::open_archive(&mut file)?;
 
+    std::fs::create_dir_all(dest_dir)?;
+    let canon_dest = std::fs::canonicalize(dest_dir)?;
+
     let mut report = ExtractReport::default();
     // BTreeMap — детерминированный порядок извлечения.
     let entries: BTreeMap<&String, &header::RpaEntry> = header.index.iter().collect();
@@ -164,12 +167,18 @@ fn extract_archive_impl(
                 continue;
             }
         }
-        let target = dest_dir.join(&rel);
+        let target = match verify_contained_target(dest_dir, &canon_dest, &rel) {
+            Ok(t) => t,
+            Err(e) => {
+                report.errors.push(format!("{raw_path}: {e}"));
+                continue;
+            }
+        };
         if target.exists() && !force {
             report.skipped += 1;
             continue;
         }
-        if let Err(e) = extract_entry(&mut file, entry, &target) {
+        if let Err(e) = extract_entry(&mut file, entry, &target, &canon_dest) {
             report.errors.push(format!("{raw_path}: {e}"));
             continue;
         }
@@ -187,20 +196,109 @@ fn extract_archive_impl(
     Ok(report)
 }
 
-fn extract_entry(file: &mut File, entry: &header::RpaEntry, target: &Path) -> Result<(), RpaError> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = File::create(target)?;
-    // Файл = конкатенация сегментов: prefix_i + [offset_i .. offset_i+length_i].
-    for segment in &entry.segments {
-        if !segment.prefix.is_empty() {
-            out.write_all(&segment.prefix)?;
+/// Проверяет, что ни один существующий сегмент пути (включая сам target) не является symlink'ом,
+/// чтобы распаковка не могла выйти за пределы `canon_dest`.
+fn verify_contained_target(
+    dest_dir: &Path,
+    canon_dest: &Path,
+    rel: &Path,
+) -> Result<PathBuf, RpaError> {
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(RpaError::Corrupt(format!(
+                    "symlink на пути извлечения запрещён: {}",
+                    cur.display()
+                )));
+            }
         }
-        file.seek(SeekFrom::Start(segment.offset))?;
-        copy_exact(file, &mut out, segment.length)?;
     }
-    out.flush()?;
+    if let Some(parent) = cur.parent() {
+        if parent.exists() {
+            let canon_parent = std::fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(canon_dest) {
+                return Err(RpaError::Corrupt(format!(
+                    "путь извлечения выходит за пределы каталога назначения: {}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn extract_entry(
+    file: &mut File,
+    entry: &header::RpaEntry,
+    target: &Path,
+    canon_dest: &Path,
+) -> Result<(), RpaError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let parent = target.parent().ok_or_else(|| {
+        RpaError::Corrupt(format!("некорректный путь файла: {}", target.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(canon_dest) {
+        return Err(RpaError::Corrupt(format!(
+            "каталог извлечения выходит за пределы назначения: {}",
+            parent.display()
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(RpaError::Corrupt(format!(
+                "целевой файл является symlink'ом: {}",
+                target.display()
+            )));
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("entry");
+    let tmp_path = parent.join(format!(".{fname}.rpa_tmp_{}_{seq}", std::process::id()));
+
+    let write_res: Result<(), RpaError> = (|| {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        // Файл = конкатенация сегментов: prefix_i + [offset_i .. offset_i+length_i].
+        for segment in &entry.segments {
+            if !segment.prefix.is_empty() {
+                out.write_all(&segment.prefix)?;
+            }
+            file.seek(SeekFrom::Start(segment.offset))?;
+            copy_exact(file, &mut out, segment.length)?;
+        }
+        out.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        // На Windows rename поверх существующего файла (force=true) может потребовать remove + rename.
+        if target.exists() {
+            let _ = std::fs::remove_file(target);
+            if let Err(err2) = std::fs::rename(&tmp_path, target) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err2.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
     Ok(())
 }
 
@@ -245,5 +343,43 @@ mod tests {
         assert!(normalize_entry_path("C:/evil.rpy").is_err());
         assert!(normalize_entry_path("").is_err());
         assert!(normalize_entry_path("./a/./b.rpy").is_ok());
+    }
+
+    #[test]
+    fn truncated_archive_does_not_leave_partial_output_file() {
+        let root = std::env::temp_dir().join(format!(
+            "retr-rpa-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive_path = root.join("bad.rpa");
+        let dest = root.join("out");
+        let marker = root.join("bad.marker");
+
+        // Создаём короткий файл-архив и передаём в extract_entry завышенную длину сегмента (имитация битого индекса).
+        std::fs::write(&archive_path, b"tiny-rpa-body").unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let canon_dest = std::fs::canonicalize(&dest).unwrap();
+        let mut f = File::open(&archive_path).unwrap();
+        let bad_entry = header::RpaEntry {
+            segments: vec![header::RpaSegment {
+                offset: 0,
+                length: 1024 * 1024, // больше размера файла -> EOF
+                prefix: b"partial".to_vec(),
+            }],
+        };
+        let target = dest.join("script.rpy");
+        let err = extract_entry(&mut f, &bad_entry, &target, &canon_dest).unwrap_err();
+        assert!(matches!(err, RpaError::Corrupt(_)));
+        assert!(
+            !target.exists(),
+            "при ошибке извлечения не должен оставаться усечённый файл"
+        );
+        let _ = marker;
+        std::fs::remove_dir_all(&root).ok();
     }
 }

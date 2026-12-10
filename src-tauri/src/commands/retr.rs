@@ -203,13 +203,31 @@ fn pick_recommended_lang(game_root: &Path, available: &[String], default_lang: &
     default_lang.to_string()
 }
 
+/// Обновляет запись в `recent_projects` на месте (без перестановки списка при переключении),
+/// а новый проект добавляет в начало списка (до 16 записей).
+fn upsert_recent_project_in_place(
+    recents: &mut Vec<RecentProjectEntry>,
+    entry: RecentProjectEntry,
+) {
+    if let Some(existing) = recents
+        .iter_mut()
+        .find(|r| r.game_root.eq_ignore_ascii_case(&entry.game_root))
+    {
+        existing.name = entry.name;
+        existing.target_lang = entry.target_lang;
+        existing.last_opened_at = entry.last_opened_at;
+    } else {
+        recents.insert(0, entry);
+        recents.truncate(16);
+    }
+}
+
 fn record_recent_project(state: &AppState, game_root: &Path, name: &str, target_lang: &str) {
     let root_str = game_root.to_string_lossy().into_owned();
     let mut store = lock(&state.settings);
     let mut recents = store.get().recent_projects.clone();
-    recents.retain(|r| !r.game_root.eq_ignore_ascii_case(&root_str));
-    recents.insert(
-        0,
+    upsert_recent_project_in_place(
+        &mut recents,
         RecentProjectEntry {
             game_root: root_str,
             name: name.to_string(),
@@ -217,7 +235,6 @@ fn record_recent_project(state: &AppState, game_root: &Path, name: &str, target_
             last_opened_at: now_ts(),
         },
     );
-    recents.truncate(16);
     if let Err(e) = store.patch(serde_json::json!({ "recent_projects": recents })) {
         tracing::warn!("failed to persist recent_projects: {e}");
     }
@@ -887,4 +904,66 @@ pub async fn retr_open_in_explorer(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_projects_order_stays_stable_when_switching_projects() {
+        let mut recents = vec![
+            RecentProjectEntry {
+                game_root: "C:/games/Alpha".into(),
+                name: "Alpha".into(),
+                target_lang: "russian".into(),
+                last_opened_at: 100,
+            },
+            RecentProjectEntry {
+                game_root: "C:/games/Beta".into(),
+                name: "Beta".into(),
+                target_lang: "russian".into(),
+                last_opened_at: 200,
+            },
+            RecentProjectEntry {
+                game_root: "C:/games/Gamma".into(),
+                name: "Gamma".into(),
+                target_lang: "russian".into(),
+                last_opened_at: 300,
+            },
+        ];
+
+        // Переключение на уже существующий проект Beta обновляет его поля на месте, не поднимая наверх.
+        upsert_recent_project_in_place(
+            &mut recents,
+            RecentProjectEntry {
+                game_root: "c:/games/beta".into(),
+                name: "Beta Updated".into(),
+                target_lang: "spanish".into(),
+                last_opened_at: 999,
+            },
+        );
+        assert_eq!(recents.len(), 3);
+        assert_eq!(recents[0].name, "Alpha");
+        assert_eq!(recents[1].name, "Beta Updated");
+        assert_eq!(recents[1].target_lang, "spanish");
+        assert_eq!(recents[1].last_opened_at, 999);
+        assert_eq!(recents[2].name, "Gamma");
+
+        // Новый проект вставляется в начало списка.
+        upsert_recent_project_in_place(
+            &mut recents,
+            RecentProjectEntry {
+                game_root: "C:/games/Delta".into(),
+                name: "Delta".into(),
+                target_lang: "russian".into(),
+                last_opened_at: 1000,
+            },
+        );
+        assert_eq!(recents.len(), 4);
+        assert_eq!(recents[0].name, "Delta");
+        assert_eq!(recents[1].name, "Alpha");
+        assert_eq!(recents[2].name, "Beta Updated");
+        assert_eq!(recents[3].name, "Gamma");
+    }
 }

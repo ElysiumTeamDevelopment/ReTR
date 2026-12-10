@@ -4,6 +4,8 @@ import App from "./App";
 import type { RetrProjectState, Settings } from "./api/types";
 import { useRetrStore } from "./store/retr";
 import { useSettingsStore } from "./store/settings";
+import { useUiStore } from "./store/ui";
+import { setPendingUpdateForTest, useUpdateStore } from "./updates";
 
 const defaultSettings: Settings = {
   schema_version: 4,
@@ -123,7 +125,6 @@ vi.mock("./api/ipc", () => ({
 }));
 
 vi.mock("./api/events", () => ({
-  onDocMeta: vi.fn(async () => () => undefined),
   onExitRequested: vi.fn(async () => () => undefined),
   onJobProgress: vi.fn(async () => () => undefined),
   onJobFinished: vi.fn(async () => () => undefined),
@@ -132,8 +133,6 @@ vi.mock("./api/events", () => ({
 }));
 
 vi.mock("./api/dialogs", () => ({
-  pickRpyFiles: vi.fn(async () => []),
-  pickSavePath: vi.fn(async () => null),
   pickProjectFolder: vi.fn(async () => null),
 }));
 
@@ -294,9 +293,11 @@ beforeEach(() => {
   });
 
   useSettingsStore.setState({ settings: null, loading: false });
+  useUpdateStore.getState().reset();
   useRetrStore.setState({
     uiMode: "agent",
     hudOpen: false,
+    quotasModalOpen: false,
     bibleDrawerOpen: false,
     settingsOpen: false,
     project: null,
@@ -1163,5 +1164,166 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(badge).toBeDisabled();
     expect(badge.textContent).toContain("Codex Рабочий");
     expect(badge.textContent).toContain("gpt-6.2-sol");
+  });
+
+  it("renders ConfirmDialog from useUiStore.confirm() and resolves user choice", async () => {
+    render(<App />);
+    const pending = useUiStore.getState().confirm({
+      title: "Доступно обновление",
+      message: "Установить ReTR v1.0.0?",
+      buttons: [
+        { id: "install", label: "Установить", variant: "primary" },
+        { id: "later", label: "Позже" },
+      ],
+    });
+    await waitFor(() => expect(screen.getByText("Доступно обновление")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Установить" }));
+    await expect(pending).resolves.toBe("install");
+    await waitFor(() =>
+      expect(screen.queryByText("Доступно обновление")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("hides OpenCode/pi from OnboardingWizard and groups them under Experimental in SettingsDrawer", async () => {
+    apiMocks.settingsGet.mockResolvedValue({
+      settings: { ...defaultSettings, onboarding_completed: false },
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("onboarding-wizard")).toBeInTheDocument());
+
+    // Onboarding shows only primary harnesses (Antigravity, Codex, Claude Code)
+    expect(screen.getByTestId("onboarding-preset-antigravity")).toBeInTheDocument();
+    expect(screen.getByTestId("onboarding-preset-codex")).toBeInTheDocument();
+    expect(screen.getByTestId("onboarding-preset-claude_code")).toBeInTheDocument();
+    expect(screen.queryByTestId("onboarding-preset-opencode")).toBeNull();
+    expect(screen.queryByTestId("onboarding-preset-pi")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("onboarding-skip-btn"));
+    await waitFor(() => expect(screen.queryByTestId("onboarding-wizard")).toBeNull());
+
+    // SettingsDrawer places OpenCode and pi in the Experimental section
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+    const expSection = await screen.findByTestId("harnesses-experimental-section");
+    expect(expSection.textContent).toContain("Экспериментальные");
+    expect(expSection.querySelector('[data-testid="add-harness-preset-opencode"]')).not.toBeNull();
+    expect(expSection.querySelector('[data-testid="add-harness-preset-pi"]')).not.toBeNull();
+  });
+
+  it("shows only active harness quota in FloatingHud and all accounts in QuotasModal", async () => {
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [
+        {
+          id: "codex",
+          name: "OpenAI Codex",
+          kind: "codex",
+          driver_kind: "codex",
+          installed: true,
+          binary_path: "C:/scoop/shims/codex.exe",
+          version: "0.174.0",
+          default_model: "gpt-6.2-sol",
+          reasoning: "low",
+          extra_args: [],
+          strict_isolation: true,
+          binary_override: null,
+          supports_model_listing: true,
+        },
+        {
+          id: "claude_code",
+          name: "Claude Code",
+          kind: "claude_code",
+          driver_kind: "claude_code",
+          installed: true,
+          binary_path: "C:/Users/dev/.local/bin/claude.exe",
+          version: "2.1.0",
+          default_model: "sonnet",
+          reasoning: "auto",
+          extra_args: [],
+          strict_isolation: true,
+          binary_override: null,
+          supports_model_listing: true,
+        },
+      ],
+      presets: [],
+      active_harness_id: "codex",
+    });
+    apiMocks.retrHarnessQuotas.mockResolvedValue([
+      {
+        harness_id: "codex",
+        harness_name: "OpenAI Codex",
+        plan: "Plus",
+        windows: [{ label: "5ч лимит", used_percent: 15, resets_at: null }],
+      },
+      {
+        harness_id: "claude_code",
+        harness_name: "Claude Code",
+        plan: "Max",
+        windows: [{ label: "5ч лимит", used_percent: 42, resets_at: null }],
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("hud-toggle-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+
+    // FloatingHud shows ONLY the active harness (codex), NOT claude_code
+    await waitFor(() => expect(screen.getByTestId("hud-quota-codex")).toBeInTheDocument());
+    expect(screen.queryByTestId("hud-quota-claude_code")).toBeNull();
+
+    // Clicking "Все аккаунты" opens QuotasModal with both accounts
+    fireEvent.click(screen.getByTestId("hud-quotas-all-btn"));
+    await waitFor(() => expect(screen.getByTestId("quotas-modal")).toBeInTheDocument());
+    expect(screen.getByTestId("modal-quota-codex")).toBeInTheDocument();
+    expect(screen.getByTestId("modal-quota-claude_code")).toBeInTheDocument();
+  });
+
+  it("shows non-intrusive update badge in TitleBar, changelog + skip + toggle in Settings", async () => {
+    render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+
+    // Simulate quiet background update found on start (modal stays closed, badge appears)
+    setPendingUpdateForTest(
+      {
+        version: "1.0.0",
+        currentVersion: "0.99.0",
+        body: "- Новый MCP-инструмент cancel_subagent\n- Живые лимиты Codex",
+        date: "2026-12-10T10:00:00Z",
+        downloadAndInstall: vi.fn(async (onEvent) => {
+          onEvent?.({ event: "Started", data: { contentLength: 1000 } });
+          onEvent?.({ event: "Progress", data: { chunkLength: 500 } });
+          onEvent?.({ event: "Finished" });
+        }),
+      },
+      false,
+    );
+
+    const badge = await screen.findByTestId("titlebar-update-badge");
+    expect(badge.textContent).toContain("↑ v1.0.0");
+    expect(screen.queryByTestId("update-modal")).toBeNull();
+
+    // Click badge -> opens UpdateModal with Changelog
+    fireEvent.click(badge);
+    await waitFor(() => expect(screen.getByTestId("update-modal")).toBeInTheDocument());
+    expect(screen.getByTestId("update-changelog").textContent).toContain("cancel_subagent");
+
+    // Click "Пропустить эту версию" -> saves skipped_update_version and hides badge & modal
+    fireEvent.click(screen.getByTestId("update-skip-btn"));
+    await waitFor(() =>
+      expect(apiMocks.settingsSet).toHaveBeenCalledWith({ skipped_update_version: "1.0.0" }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("update-modal")).toBeNull());
+    expect(screen.queryByTestId("titlebar-update-badge")).toBeNull();
+
+    // SettingsDrawer Project tab has check_updates_on_start toggle and skipped version indicator
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-project"));
+    const toggle = (await screen.findByTestId(
+      "settings-check-updates-toggle",
+    )) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(apiMocks.settingsSet).toHaveBeenCalledWith({ check_updates_on_start: true }),
+    );
   });
 });

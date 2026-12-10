@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useRetrStore } from "../../store/retr";
+import { useUpdateStore } from "../../updates";
 import { reasoningShortLabel } from "../agent/ModelPickerPopover";
 import { IconBook, IconExternal, IconHistory, IconSync } from "../common/Icons";
+import { QuotaItemCard, quotaBarClass } from "./QuotasModal";
 
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) {
@@ -13,26 +15,6 @@ function fmtTokens(n: number): string {
     return `${k >= 100 || Number.isInteger(k) ? Math.round(k) : k.toFixed(1)}k`;
   }
   return String(n);
-}
-
-function fmtResetCountdown(resetsAt: number | null | undefined): string | null {
-  if (!resetsAt || resetsAt <= 0) return null;
-  const diffSec = resetsAt - Math.floor(Date.now() / 1000);
-  if (diffSec <= 60) return "скоро";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `через ${mins}м`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  if (hours < 24) return remMins > 0 ? `через ${hours}ч ${remMins}м` : `через ${hours}ч`;
-  const days = Math.floor(hours / 24);
-  const remHours = hours % 24;
-  return remHours > 0 ? `через ${days}д ${remHours}ч` : `через ${days}д`;
-}
-
-function quotaBarClass(pct: number): string {
-  if (pct >= 90) return "err";
-  if (pct >= 75) return "warn";
-  return "";
 }
 
 export function FloatingHud() {
@@ -55,6 +37,7 @@ export function FloatingHud() {
   const selectedReasoning = useRetrStore((s) => s.selectedReasoning);
 
   const setHudOpen = useRetrStore((s) => s.setHudOpen);
+  const setQuotasModalOpen = useRetrStore((s) => s.setQuotasModalOpen);
   const setUiMode = useRetrStore((s) => s.setUiMode);
   const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
   const setWorkbenchTab = useRetrStore((s) => s.setWorkbenchTab);
@@ -69,7 +52,11 @@ export function FloatingHud() {
   const resumeBatch = useRetrStore((s) => s.resumeBatch);
   const cancelBatch = useRetrStore((s) => s.cancelBatch);
 
+  const availableUpdate = useUpdateStore((s) => s.available);
+  const setUpdateModalOpen = useUpdateStore((s) => s.setModalOpen);
+
   const ref = useRef<HTMLDivElement>(null);
+  const fetchedModelsRef = useRef<Set<string>>(new Set());
 
   const activeHarness = useMemo(
     () => (activeHarnessId ? (harnesses.find((h) => h.id === activeHarnessId) ?? null) : null),
@@ -84,14 +71,19 @@ export function FloatingHud() {
   );
 
   useEffect(() => {
-    if (!hudOpen) return;
+    if (!hudOpen) {
+      fetchedModelsRef.current.clear();
+      return;
+    }
     void loadHarnessQuotas();
     if (
       activeHarness &&
       activeHarness.installed &&
       activeHarness.supports_model_listing &&
-      !(harnessModels[activeHarness.id]?.length)
+      harnessModels[activeHarness.id] === undefined &&
+      !fetchedModelsRef.current.has(activeHarness.id)
     ) {
+      fetchedModelsRef.current.add(activeHarness.id);
       void fetchHarnessModels(activeHarness.id, { silent: true });
     }
   }, [hudOpen, activeHarness, harnessModels, loadHarnessQuotas, fetchHarnessModels]);
@@ -173,6 +165,23 @@ export function FloatingHud() {
       aria-label="ReTR HUD"
       data-testid="floating-hud"
     >
+      {/* Update Available Banner */}
+      {availableUpdate && (
+        <button
+          type="button"
+          className="m3-btn tonal sm"
+          style={{ width: "100%", justifyContent: "space-between" }}
+          onClick={() => {
+            setHudOpen(false);
+            setUpdateModalOpen(true);
+          }}
+          data-testid="hud-update-badge"
+        >
+          <span>↑ Доступно обновление</span>
+          <span className="hud-mono">v{availableUpdate.version}</span>
+        </button>
+      )}
+
       {/* Mode switcher */}
       <div className="m3-segmented" role="tablist" aria-label="Режим интерфейса">
         <button
@@ -282,71 +291,60 @@ export function FloatingHud() {
         )}
       </div>
 
-      {/* Account Quotas / Rate Limits */}
+      {/* Active Harness Quota / Rate Limits (with modal for all connected accounts) */}
       {(harnessQuotas.length > 0 || harnesses.some((h) => h.installed)) && (
         <div className="hud-section" data-testid="hud-quotas-section">
           <div className="hud-row">
-            <strong>Лимиты аккаунтов</strong>
-            <button
-              type="button"
-              className="mp-icon-btn"
-              disabled={harnessQuotasLoading}
-              title="Обновить лимиты аккаунтов"
-              onClick={() => void loadHarnessQuotas()}
-              data-testid="hud-quotas-refresh-btn"
-            >
-              {harnessQuotasLoading ? "…" : "↻"}
-            </button>
+            <strong>{activeHarness ? "Лимиты аккаунта" : "Лимиты CLI"}</strong>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <button
+                type="button"
+                className="m3-btn ghost sm"
+                style={{ padding: "1px 6px", fontSize: 10.5 }}
+                onClick={() => setQuotasModalOpen(true)}
+                data-testid="hud-quotas-all-btn"
+                title="Открыть сводку лимитов по всем подключённым аккаунтам"
+              >
+                Все аккаунты
+              </button>
+              <button
+                type="button"
+                className="mp-icon-btn"
+                disabled={harnessQuotasLoading}
+                title="Обновить лимиты аккаунтов"
+                onClick={() => void loadHarnessQuotas()}
+                data-testid="hud-quotas-refresh-btn"
+              >
+                {harnessQuotasLoading ? "…" : "↻"}
+              </button>
+            </div>
           </div>
-          {harnessQuotas.length === 0 ? (
-            <div className="hud-muted">
-              {harnessQuotasLoading
-                ? "Загружаю лимиты CLI…"
-                : "Лимиты появятся после первого хода в Codex / Claude / agy."}
-            </div>
-          ) : (
-            <div className="hud-quota-list">
-              {harnessQuotas.map((q) => (
-                <div
-                  key={q.harness_id}
-                  className="hud-quota-item"
-                  data-testid={`hud-quota-${q.harness_id}`}
-                >
-                  <div className="hud-row">
-                    <span className="hud-quota-name">{q.harness_name}</span>
-                    {q.plan && <span className="badge ok">{q.plan}</span>}
-                  </div>
-                  {q.windows.map((w, idx) => {
-                    const pct =
-                      w.used_percent !== null && w.used_percent !== undefined
-                        ? Math.round(w.used_percent)
-                        : null;
-                    const resetStr = fmtResetCountdown(w.resets_at);
-                    return (
-                      <div key={`${q.harness_id}-${idx}`} className="hud-quota-win">
-                        <div className="hud-row">
-                          <span className="hud-muted">{w.label}</span>
-                          <span className="hud-mono">
-                            {pct !== null ? `${pct}%` : (w.detail ?? "—")}
-                            {resetStr ? ` · ${resetStr}` : ""}
-                          </span>
-                        </div>
-                        {pct !== null && (
-                          <div className="mini-bar">
-                            <span
-                              className={quotaBarClass(pct)}
-                              style={{ width: `${Math.min(100, pct)}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {q.note && <div className="hud-muted">{q.note}</div>}
+          {(() => {
+            if (!activeHarness) {
+              return (
+                <div className="hud-muted" data-testid="hud-quota-api-hint">
+                  Активен API Endpoint — сводка CLI доступна в окне «Все аккаунты».
                 </div>
-              ))}
-            </div>
-          )}
+              );
+            }
+            const activeQuota = harnessQuotas.find((q) => q.harness_id === activeHarness.id);
+            if (!activeQuota) {
+              return (
+                <div className="hud-muted" data-testid="hud-quota-empty">
+                  {harnessQuotasLoading
+                    ? "Загружаю лимиты CLI…"
+                    : activeHarness.kind === "opencode" || activeHarness.kind === "pi"
+                      ? "Этот CLI не отдаёт телеметрию лимитов."
+                      : "Лимиты появятся после авторизации или первого хода в чате."}
+                </div>
+              );
+            }
+            return (
+              <div className="hud-quota-list">
+                <QuotaItemCard quota={activeQuota} testIdPrefix="hud-quota" />
+              </div>
+            );
+          })()}
         </div>
       )}
 

@@ -104,6 +104,9 @@ pub fn insert_line(doc: &mut Document, after_item_id: Option<ItemId>, raw: &str)
     }
 
     doc.lines.insert(line_idx, parsed.line);
+    if line_idx <= doc.line_eols.len() {
+        doc.line_eols.insert(line_idx, doc.eol);
+    }
     for item in doc.items.iter_mut().filter(|it| it.line_idx >= line_idx) {
         item.line_idx += 1;
         item.span.line += 1;
@@ -149,6 +152,9 @@ pub fn delete_line(doc: &mut Document, item_id: ItemId) -> Result<()> {
         return Err(Error::LineOutOfRange(line_idx));
     }
     doc.lines.remove(line_idx);
+    if line_idx < doc.line_eols.len() {
+        doc.line_eols.remove(line_idx);
+    }
     doc.items.remove(i);
     for item in doc.items.iter_mut().filter(|it| it.line_idx > line_idx) {
         item.line_idx -= 1;
