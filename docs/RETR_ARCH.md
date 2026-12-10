@@ -664,6 +664,17 @@ ReTR проектируется так, чтобы **минимизироват�
 - **Кросс-харнессное делегирование субагентов и батча (TODO):**
   - [ ] Подключить `spawn_subagent` (и `subagent_status`) внутри `spawn_harness_chat_turn`, чтобы внешние CLI-харнессы (Codex, Claude Code, Antigravity, OpenCode, `pi`) могли запускать ReTR-субагентов, отображаемых в сайдбаре и HUD (вместо внутренних невидимых субагентов CLI или ошибки отсутствия триггера);
   - [ ] Расширить маршрутизацию (`ModelSlot` для слотов `fast` / `strong` в Настройках и MCP-инструменты `spawn_subagent` / `start_batch_translate`) поддержкой `harness_id`, чтобы модель из одного харнесса или API Endpoint могла безопасно (под флагом `subagent_allow_model_override` и с 4-слойной изоляцией) делегировать задачи моделям из других харнессов и API Endpoints.
+- **Система обновлений (`tauri-plugin-updater` v2) и план релиза `ReTR v1.0.0` (TODO):**
+  - [ ] **Репозиторий и брендинг перед тегом `v1.0.0`:** переименовать GitHub-репозиторий `SDV284/rpyedit` → `SDV284/ReTR`, обновить `plugins.updater.endpoints`, `bundle.homepage` в `src-tauri/tauri.conf.json` и `repository` в `Cargo.toml`; оформить GitHub `description`, `topics` и новый `README.md` (с пометкой про чистую установку относительно `rpyEdit v0.99.0`); убедиться, что `test-rpy/` и `gpt/` исключены через `.gitignore`.
+  - [ ] **Релизный конвейер (1 публичный канал Stable, 3 платформы: Windows + Linux + macOS Apple Silicon):**
+    - скрипт `scripts/bump-version` для синхронного поднятия версии в `Cargo.toml`, `src-tauri/tauri.conf.json`, `frontend/package.json`;
+    - вести `CHANGELOG.md` и автоматически подставлять секцию текущей версии в `releaseBody` в `.github/workflows/release.yml` (чтобы и GitHub Release, и `latest.json` содержали список изменений);
+    - перед мерджем `feat/retr-v1` → `main` прогнать полный `cargo test --workspace` (включая интеграционные тесты `src-tauri/tests/commands.rs`) и зелёный `ci.yml`; публикация через `Draft Release` (можно предварительно обкатать `v1.0.0-rc.1`).
+  - [ ] **Апгрейд UX автообновления (`frontend/src/updates.ts` + `SettingsDrawer.tsx`):**
+    - ненавязчивый бейдж **`↑ vX.Y.Z`** в тайтлбаре/HUD после тихой проверки при старте (вместо принудительной модалки);
+    - окно обновления с отображением Changelog (`update.body`), кнопкой **«Пропустить эту версию»** (`skipped_update_version`) и живым прогресс-баром скачивания (`Started` / `Progress` / `Finished`);
+    - защита перед `downloadAndInstall()` + `relaunch()`: предупреждение/пауза, если запущен `BatchEngine` или стримится агент/субагент;
+    - вернуть тумблер **«Проверять обновления при запуске»** (`check_updates_on_start`) в `SettingsDrawer.tsx`.
 - Полировка, документация (`README.md`), релизные сборки Win/Linux/macOS → **`ReTR v1.0.0`**.
 
 **Критерий приёмки:** к ReTR можно подключить внешний harness (Claude Code / Codex / Antigravity / OpenCode), и он безопасно переводит сцены (как в чате, так и возобновляемым батчем) строго через ReTR MCP без доступа к файлам игры; работают `Run Game`, `Jump to Label` и `renpy lint`; для «пиратского» мода без `tl` работает полный цикл Prep → Translate → Bootstrap → запуск игры на русском.
