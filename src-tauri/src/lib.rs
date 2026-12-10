@@ -34,6 +34,10 @@ pub struct AppState {
     pub batch_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
     /// Токены отмены активных процессов входа в аккаунт внешних CLI harness'ов.
     pub harness_auth_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    /// Кэш результатов детекции/авторизации харнессов для мгновенных CRUD-операций.
+    pub harness_detected_cache: Mutex<HashMap<String, retr_agent::HarnessDetectedInfo>>,
+    /// Кэш 5 пресетов CLI в PATH (обновляется при `retr_harnesses_detect`).
+    pub harness_presets_cache: Mutex<Vec<retr_agent::HarnessPresetInfo>>,
     /// API-ключи: keyring в проде, память в тестах (ARCH §6.6).
     pub keys: Box<dyn keystore::KeyStore>,
     /// Кэш списков моделей: provider -> (момент, модели).
@@ -59,6 +63,8 @@ impl AppState {
             chat_cancels: Mutex::new(HashMap::new()),
             batch_cancels: Mutex::new(HashMap::new()),
             harness_auth_cancels: Mutex::new(HashMap::new()),
+            harness_detected_cache: Mutex::new(HashMap::new()),
+            harness_presets_cache: Mutex::new(Vec::new()),
             keys,
             model_cache: Mutex::new(HashMap::new()),
             exiting: AtomicBool::new(false),

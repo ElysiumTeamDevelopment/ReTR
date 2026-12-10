@@ -394,6 +394,20 @@ pub fn ensure_profile_dir(kind: HarnessKind, dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("не удалось создать каталог профиля {}: {e}", dir.display()))?;
     match kind {
+        HarnessKind::Antigravity => {
+            for sub in ["home/.gemini", "antigravity-acp", "config", "data"] {
+                std::fs::create_dir_all(dir.join(sub))
+                    .map_err(|e| format!("не удалось создать каталог профиля agy: {e}"))?;
+            }
+        }
+        HarnessKind::Codex => {
+            // Принудительно используем файловое хранилище внутри CODEX_HOME,
+            // чтобы Codex не писал токены в общий OS Credential Manager / Keychain.
+            let cfg_path = dir.join("config.toml");
+            if !cfg_path.exists() {
+                let _ = std::fs::write(&cfg_path, "cli_auth_credentials_store = \"file\"\n");
+            }
+        }
         HarnessKind::Opencode => {
             for sub in ["config", "data", "state", "cache"] {
                 std::fs::create_dir_all(dir.join(sub))
@@ -420,13 +434,34 @@ pub fn delete_harness_profile_dir(profile_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Возвращает пары `(ENV_KEY, VALUE)` для полной изоляции CLI от системного профиля пользователя.
+/// Возвращает пары `(ENV_KEY, VALUE)` для полной герметичной изоляции CLI от системного профиля
+/// и от глобального OS Keyring / Credential Manager (поддержка произвольного числа аккаунтов).
 pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, String)> {
     let ds = dir.to_string_lossy().to_string();
     match kind {
         HarnessKind::Codex => vec![("CODEX_HOME".into(), ds)],
         HarnessKind::ClaudeCode => vec![("CLAUDE_CONFIG_DIR".into(), ds)],
-        HarnessKind::Antigravity => vec![("ANTIGRAVITY_APP_DATA_DIR".into(), ds)],
+        HarnessKind::Antigravity => {
+            let home_dir = dir.join("home").to_string_lossy().to_string();
+            let acp_dir = dir.join("antigravity-acp").to_string_lossy().to_string();
+            let mut vars = vec![
+                ("HOME".into(), home_dir.clone()),
+                ("GEMINI_HOME".into(), home_dir.clone()),
+                ("ANTIGRAVITY_APP_DATA_DIR".into(), acp_dir),
+                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    dir.join("config").to_string_lossy().to_string(),
+                ),
+                (
+                    "XDG_DATA_HOME".into(),
+                    dir.join("data").to_string_lossy().to_string(),
+                ),
+            ];
+            #[cfg(windows)]
+            vars.push(("USERPROFILE".into(), home_dir));
+            vars
+        }
         HarnessKind::Opencode => vec![
             (
                 "XDG_CONFIG_HOME".into(),
@@ -455,7 +490,7 @@ pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, S
     }
 }
 
-/// Создаёт `Command` для внешнего CLI с полной изоляцией профиля (env + `--standalone` / `--agent-dir`).
+/// Создаёт `Command` для внешнего CLI с полной изоляцией профиля (env + флаги файлового хранилища).
 pub fn build_profile_cli_command(
     binary: &Path,
     profile: &HarnessProfile,
@@ -465,8 +500,18 @@ pub fn build_profile_cli_command(
     let dir = harness_profile_dir(&profile.id);
     let _ = ensure_profile_dir(kind, &dir);
 
-    let mut effective_args = Vec::with_capacity(args.len() + 3);
+    let mut effective_args = Vec::with_capacity(args.len() + 4);
     match kind {
+        HarnessKind::Codex => {
+            if !args
+                .iter()
+                .any(|a| a.contains("cli_auth_credentials_store"))
+            {
+                effective_args.push("-c".to_string());
+                effective_args.push("cli_auth_credentials_store=\"file\"".to_string());
+            }
+            effective_args.extend(args.iter().cloned());
+        }
         HarnessKind::Opencode => {
             if !args.iter().any(|a| a == "--standalone") {
                 effective_args.push("--standalone".to_string());
@@ -739,6 +784,56 @@ pub async fn scan_harness_presets() -> Vec<HarnessPresetInfo> {
     collected.into_iter().map(|(_, info)| info).collect()
 }
 
+/// Детект одного конкретного экземпляра harness'а (быстро используется при добавлении/редактировании).
+pub async fn detect_single_harness(
+    profile: HarnessProfile,
+    probe_auth: bool,
+) -> HarnessDetectedInfo {
+    let kind = profile.resolved_kind();
+    let bin = resolve_harness_binary(&profile);
+    let version = match &bin {
+        Some(path) => probe_cli_version(path).await,
+        None => None,
+    };
+    let auth = if bin.is_none() {
+        HarnessAuthInfo {
+            status: HarnessAuthStatus::NotInstalled,
+            account: None,
+            detail: Some(kind.install_hint().to_string()),
+        }
+    } else if probe_auth {
+        check_harness_auth(&profile).await
+    } else {
+        HarnessAuthInfo {
+            status: HarnessAuthStatus::Unauthenticated,
+            account: None,
+            detail: Some("Изолированный профиль — нажмите «Войти»".into()),
+        }
+    };
+    let profile_dir = harness_profile_dir(&profile.id);
+    HarnessDetectedInfo {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        kind,
+        driver_kind: profile.driver_kind,
+        installed: bin.is_some(),
+        binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+        version,
+        auth_status: auth.status,
+        auth_account: auth.account,
+        auth_detail: auth.detail,
+        install_hint: kind.install_hint().to_string(),
+        login_mode: kind.login_mode().to_string(),
+        profile_dir: profile_dir.to_string_lossy().to_string(),
+        default_model: profile.default_model.clone(),
+        reasoning: profile.reasoning,
+        extra_args: profile.extra_args.clone(),
+        strict_isolation: profile.strict_isolation,
+        binary_override: profile.binary_override.clone(),
+        supports_model_listing: supports_live_model_listing(&profile),
+    }
+}
+
 /// Детект и проверка статуса ТОЛЬКО сохранённых пользователем экземпляров harness'ов
 /// (без принудительного подмешивания отсутствующих пресетов).
 pub async fn detect_harnesses(saved: &[HarnessProfile]) -> Vec<HarnessDetectedInfo> {
@@ -746,46 +841,7 @@ pub async fn detect_harnesses(saved: &[HarnessProfile]) -> Vec<HarnessDetectedIn
     let mut set = tokio::task::JoinSet::new();
 
     for (idx, profile) in profiles.into_iter().enumerate() {
-        set.spawn(async move {
-            let kind = profile.resolved_kind();
-            let bin = resolve_harness_binary(&profile);
-            let version = match &bin {
-                Some(path) => probe_cli_version(path).await,
-                None => None,
-            };
-            let auth = if bin.is_some() {
-                check_harness_auth(&profile).await
-            } else {
-                HarnessAuthInfo {
-                    status: HarnessAuthStatus::NotInstalled,
-                    account: None,
-                    detail: Some(kind.install_hint().to_string()),
-                }
-            };
-            let profile_dir = harness_profile_dir(&profile.id);
-            let info = HarnessDetectedInfo {
-                id: profile.id.clone(),
-                name: profile.name.clone(),
-                kind,
-                driver_kind: profile.driver_kind,
-                installed: bin.is_some(),
-                binary_path: bin.map(|p| p.to_string_lossy().to_string()),
-                version,
-                auth_status: auth.status,
-                auth_account: auth.account,
-                auth_detail: auth.detail,
-                install_hint: kind.install_hint().to_string(),
-                login_mode: kind.login_mode().to_string(),
-                profile_dir: profile_dir.to_string_lossy().to_string(),
-                default_model: profile.default_model.clone(),
-                reasoning: profile.reasoning,
-                extra_args: profile.extra_args.clone(),
-                strict_isolation: profile.strict_isolation,
-                binary_override: profile.binary_override.clone(),
-                supports_model_listing: supports_live_model_listing(&profile),
-            };
-            (idx, info)
-        });
+        set.spawn(async move { (idx, detect_single_harness(profile, true).await) });
     }
 
     let mut collected = Vec::new();
@@ -2452,6 +2508,72 @@ fn parse_codex_auth_status(stdout: &str, stderr: &str, success: bool) -> Harness
     }
 }
 
+fn read_saved_account_label(profile_id: &str) -> Option<String> {
+    let p = harness_profile_dir(profile_id).join("retr-account-label.txt");
+    let text = std::fs::read_to_string(p).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn save_account_label(profile_id: &str, label: &str) {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let dir = harness_profile_dir(profile_id);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("retr-account-label.txt"), trimmed);
+}
+
+fn clear_saved_account_label(profile_id: &str) {
+    let _ = std::fs::remove_file(harness_profile_dir(profile_id).join("retr-account-label.txt"));
+}
+
+fn extract_first_email(text: &str) -> Option<String> {
+    let clean = strip_ansi(text);
+    for tok in clean.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';' | ':' | '[' | ']'
+            )
+        });
+        if let Some((local, domain)) = trimmed.split_once('@') {
+            if !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && trimmed.len() <= 120
+                && !trimmed.contains('/')
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn summarize_quota_windows(windows: &[QuotaWindow]) -> Option<String> {
+    let parts: Vec<String> = windows
+        .iter()
+        .take(3)
+        .filter_map(|w| {
+            w.used_percent
+                .map(|u| format!("{}: {}%", w.label, u.round() as i64))
+                .or_else(|| w.detail.as_ref().map(|d| format!("{}: {d}", w.label)))
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 /// Проверяет статус авторизации конкретного изолированного профиля через официальную CLI-команду.
 pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
     let kind = profile.resolved_kind();
@@ -2469,11 +2591,34 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
                 build_profile_cli_command(&bin, profile, &["login".into(), "status".into()]);
             cmd.stdin(Stdio::null());
             match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
-                Ok(Ok(out)) => parse_codex_auth_status(
-                    &String::from_utf8_lossy(&out.stdout),
-                    &String::from_utf8_lossy(&out.stderr),
-                    out.status.success(),
-                ),
+                Ok(Ok(out)) => {
+                    let mut info = parse_codex_auth_status(
+                        &String::from_utf8_lossy(&out.stdout),
+                        &String::from_utf8_lossy(&out.stderr),
+                        out.status.success(),
+                    );
+                    if info.status == HarnessAuthStatus::Authenticated {
+                        if let Some(tel) = read_codex_rollout_telemetry_for_profile(profile, None) {
+                            if let Some(q) = tel.quota {
+                                if let Some(plan) = q.plan {
+                                    let base = info
+                                        .account
+                                        .take()
+                                        .unwrap_or_else(|| "ChatGPT".to_string());
+                                    info.account = Some(if base.contains(&plan) {
+                                        base
+                                    } else {
+                                        format!("{base} · {plan}")
+                                    });
+                                }
+                                if let Some(sum) = summarize_quota_windows(&q.windows) {
+                                    info.detail = Some(sum);
+                                }
+                            }
+                        }
+                    }
+                    info
+                }
                 _ => HarnessAuthInfo {
                     status: HarnessAuthStatus::Unknown,
                     account: None,
@@ -2496,7 +2641,7 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
                     } else if out.status.success() {
                         HarnessAuthInfo {
                             status: HarnessAuthStatus::Authenticated,
-                            account: None,
+                            account: Some("Claude".into()),
                             detail: None,
                         }
                     } else {
@@ -2515,6 +2660,43 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
             }
         }
         HarnessKind::Antigravity => {
+            // 1. Быстрая официальная проверка `agy login --status` (возвращает email/статус)
+            let mut status_cmd =
+                build_profile_cli_command(&bin, profile, &["login".into(), "--status".into()]);
+            status_cmd.stdin(Stdio::null());
+            let status_out =
+                tokio::time::timeout(Duration::from_secs(6), status_cmd.output()).await;
+
+            let mut status_email: Option<String> = None;
+            let mut status_line: Option<String> = None;
+            let mut status_signed_in: Option<bool> = None;
+            if let Ok(Ok(out)) = status_out {
+                let s_out = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+                let s_err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+                let combined = format!("{s_out}\n{s_err}");
+                status_email = extract_first_email(&combined);
+                status_line = s_out
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(ToString::to_string);
+                let low = combined.to_ascii_lowercase();
+                if low.contains("not signed in") || low.contains("please sign in") {
+                    status_signed_in = Some(false);
+                } else if out.status.success() {
+                    status_signed_in = Some(true);
+                }
+            }
+
+            if status_signed_in == Some(false) {
+                return HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unauthenticated,
+                    account: None,
+                    detail: Some("Требуется вход в Antigravity".into()),
+                };
+            }
+
+            // 2. Подтягиваем квоты/тариф через `agy usage --json`
             let mut cmd =
                 build_profile_cli_command(&bin, profile, &["usage".into(), "--json".into()]);
             cmd.stdin(Stdio::null());
@@ -2536,16 +2718,27 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
                         q.harness_id = profile.id.clone();
                         q.harness_name = profile.name.clone();
                         let plan = q.plan.clone();
+                        let summary = summarize_quota_windows(&q.windows);
                         record_live_harness_quota(q);
+                        let saved_label = read_saved_account_label(&profile.id);
+                        let account = match (status_email.or(saved_label), plan, status_line) {
+                            (Some(em), Some(pl), _) => Some(format!("{em} ({pl})")),
+                            (Some(em), None, _) => Some(em),
+                            (None, Some(pl), _) => Some(format!("Google · {pl}")),
+                            (None, None, Some(line)) => Some(line),
+                            (None, None, None) => Some("Google / Antigravity".into()),
+                        };
                         HarnessAuthInfo {
                             status: HarnessAuthStatus::Authenticated,
-                            account: plan.or_else(|| Some("Google / Antigravity".into())),
-                            detail: None,
+                            account,
+                            detail: summary,
                         }
-                    } else if out.status.success() {
+                    } else if out.status.success() || status_signed_in == Some(true) {
                         HarnessAuthInfo {
                             status: HarnessAuthStatus::Authenticated,
-                            account: Some("Antigravity".into()),
+                            account: status_email
+                                .or(status_line)
+                                .or_else(|| Some("Google / Antigravity".into())),
                             detail: None,
                         }
                     } else {
@@ -2556,11 +2749,23 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
                         }
                     }
                 }
-                _ => HarnessAuthInfo {
-                    status: HarnessAuthStatus::Unknown,
-                    account: None,
-                    detail: Some("Таймаут проверки Antigravity".into()),
-                },
+                _ => {
+                    if status_signed_in == Some(true) {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: status_email
+                                .or(status_line)
+                                .or_else(|| Some("Google / Antigravity".into())),
+                            detail: None,
+                        }
+                    } else {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unknown,
+                            account: None,
+                            detail: Some("Таймаут проверки Antigravity".into()),
+                        }
+                    }
+                }
             }
         }
         HarnessKind::Opencode => {
@@ -2694,16 +2899,24 @@ where
     );
 
     let on_output = std::sync::Arc::new(on_output);
+    let captured_email: std::sync::Arc<Mutex<Option<String>>> =
+        std::sync::Arc::new(Mutex::new(None));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
     let cb_out = on_output.clone();
+    let email_out = captured_email.clone();
     let out_task = tokio::spawn(async move {
         if let Some(s) = stdout {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let clean = strip_ansi(&line).trim().to_string();
                 if !clean.is_empty() {
+                    if let Some(em) = extract_first_email(&clean) {
+                        if let Ok(mut g) = email_out.lock() {
+                            *g = Some(em);
+                        }
+                    }
                     let url = extract_first_url(&clean);
                     cb_out(clean, url);
                 }
@@ -2712,12 +2925,18 @@ where
     });
 
     let cb_err = on_output.clone();
+    let email_err = captured_email.clone();
     let err_task = tokio::spawn(async move {
         if let Some(s) = stderr {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let clean = strip_ansi(&line).trim().to_string();
                 if !clean.is_empty() && !clean.starts_with("WARNING:") {
+                    if let Some(em) = extract_first_email(&clean) {
+                        if let Ok(mut g) = email_err.lock() {
+                            *g = Some(em);
+                        }
+                    }
                     let url = extract_first_url(&clean);
                     cb_err(clean, url);
                 }
@@ -2748,7 +2967,19 @@ where
     let _ = err_task.await;
 
     let status = wait_res?;
-    let auth = check_harness_auth(profile).await;
+    if let Ok(g) = captured_email.lock() {
+        if let Some(ref em) = *g {
+            save_account_label(&profile.id, em);
+        }
+    }
+    let mut auth = check_harness_auth(profile).await;
+    if auth.status == HarnessAuthStatus::Authenticated && auth.account.is_none() {
+        if let Ok(g) = captured_email.lock() {
+            if let Some(ref em) = *g {
+                auth.account = Some(em.clone());
+            }
+        }
+    }
     if !status.success() && auth.status != HarnessAuthStatus::Authenticated {
         return Err(format!(
             "Вход для «{}» завершился с кодом {}",
@@ -2825,6 +3056,7 @@ pub async fn run_harness_logout(profile: &HarnessProfile) -> Result<HarnessAuthI
     let kind = profile.resolved_kind();
     let dir = harness_profile_dir(&profile.id);
     clear_live_harness_quota(&profile.id);
+    clear_saved_account_label(&profile.id);
 
     if let Some(bin) = resolve_harness_binary(profile) {
         let args: Option<Vec<String>> = match kind {
@@ -3089,7 +3321,15 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
         assert_eq!(claude_env[0].0, "CLAUDE_CONFIG_DIR");
 
         let agy_env = profile_env_vars_for_dir(HarnessKind::Antigravity, &fake_dir);
-        assert_eq!(agy_env[0].0, "ANTIGRAVITY_APP_DATA_DIR");
+        assert!(agy_env.iter().any(|(k, _)| k == "ANTIGRAVITY_APP_DATA_DIR"));
+        assert!(agy_env.iter().any(|(k, _)| k == "GEMINI_HOME"));
+        assert!(agy_env
+            .iter()
+            .any(|(k, v)| k == "AGY_ACP_FORCE_FILE_STORAGE" && v == "1"));
+        assert_eq!(
+            extract_first_email("Signed in as alice.dev@gmail.com (Pro)"),
+            Some("alice.dev@gmail.com".to_string())
+        );
 
         let oc_env = profile_env_vars_for_dir(HarnessKind::Opencode, &fake_dir);
         assert_eq!(oc_env.len(), 4);

@@ -1579,13 +1579,18 @@ export function SettingsDrawer() {
                           {/* Account login / status row */}
                           {h.installed ? (
                             <div className="harness-auth-row">
-                              <span className="hud-muted" style={{ fontSize: 11, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {h.auth_account
-                                  ? `Аккаунт: ${h.auth_account}`
-                                  : h.auth_detail
+                              <div className="harness-account-info" data-testid={`harness-account-info-${h.id}`}>
+                                <span className="harness-account-primary">
+                                  {h.auth_status === "authenticated"
+                                    ? (h.auth_account ?? "Аккаунт подключён")
+                                    : "Аккаунт не подключён"}
+                                </span>
+                                <span className="harness-account-detail">
+                                  {h.auth_detail
                                     ? h.auth_detail
-                                    : "Изолированный профиль ReTR"}
-                              </span>
+                                    : "Изолированное хранилище профиля ReTR"}
+                                </span>
+                              </div>
                               <div style={{ display: "inline-flex", gap: 5, alignItems: "center", flexShrink: 0 }}>
                                 {authUi?.running ? (
                                   <button

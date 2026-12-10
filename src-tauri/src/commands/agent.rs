@@ -7,11 +7,12 @@ use std::sync::Arc;
 use retr_agent::harness::{resolve_harness_binary, resolve_harness_model_context_limit};
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
-    check_harness_auth, delete_harness_profile_dir, detect_harnesses, fetch_harness_quotas,
-    list_harness_models, run_harness_login, run_harness_logout, scan_harness_presets, AgentEvent,
-    AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver, EntryAttachment,
-    ExternalHarnessRunner, HarnessAuthInfo, HarnessDetectedInfo, HarnessModelInfo,
-    HarnessPresetInfo, HarnessProfile, HarnessQuotaInfo, InlineEditRequest,
+    check_harness_auth, delete_harness_profile_dir, detect_harnesses, detect_single_harness,
+    fetch_harness_quotas, harness_profile_dir, list_harness_models, run_harness_login,
+    run_harness_logout, scan_harness_presets, AgentEvent, AgentRunConfig, BatchConfig, BatchEngine,
+    BatchMode, BuiltinApiDriver, EntryAttachment, ExternalHarnessRunner, HarnessAuthInfo,
+    HarnessAuthStatus, HarnessDetectedInfo, HarnessModelInfo, HarnessPresetInfo, HarnessProfile,
+    HarnessQuotaInfo, InlineEditRequest,
 };
 use retr_mcp::{BatchTriggerFn, McpService, SubagentTriggerFn};
 use retr_project::{
@@ -482,15 +483,102 @@ pub async fn retr_endpoint_set_active(
 
 // ── 1b. External CLI/ACP Harnesses (RETR_ARCH §7.2–7.4) ──────────────────────
 
-async fn build_harnesses_list_ok(
-    saved: Vec<HarnessProfile>,
+fn build_fast_detected_info(
+    profile: &HarnessProfile,
+    presets: &[HarnessPresetInfo],
+) -> HarnessDetectedInfo {
+    let kind = profile.resolved_kind();
+    let preset = presets.iter().find(|p| p.kind == kind);
+    let (installed, binary_path, version) = if profile
+        .binary_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        let bin = resolve_harness_binary(profile);
+        (
+            bin.is_some(),
+            bin.map(|p| p.to_string_lossy().to_string()),
+            None,
+        )
+    } else if let Some(p) = preset {
+        (p.installed, p.binary_path.clone(), p.version.clone())
+    } else {
+        let bin = resolve_harness_binary(profile);
+        (
+            bin.is_some(),
+            bin.map(|p| p.to_string_lossy().to_string()),
+            None,
+        )
+    };
+    HarnessDetectedInfo {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        kind,
+        driver_kind: profile.driver_kind,
+        installed,
+        binary_path,
+        version,
+        auth_status: if installed {
+            HarnessAuthStatus::Unauthenticated
+        } else {
+            HarnessAuthStatus::NotInstalled
+        },
+        auth_account: None,
+        auth_detail: Some(if installed {
+            "Изолированный профиль — нажмите «Войти»".into()
+        } else {
+            kind.install_hint().to_string()
+        }),
+        install_hint: kind.install_hint().to_string(),
+        login_mode: kind.login_mode().to_string(),
+        profile_dir: harness_profile_dir(&profile.id)
+            .to_string_lossy()
+            .to_string(),
+        default_model: profile.default_model.clone(),
+        reasoning: profile.reasoning,
+        extra_args: profile.extra_args.clone(),
+        strict_isolation: profile.strict_isolation,
+        binary_override: profile.binary_override.clone(),
+        supports_model_listing: true,
+    }
+}
+
+fn assemble_cached_harnesses_list(
+    state: &AppState,
+    saved: &[HarnessProfile],
     active: Option<String>,
 ) -> HarnessesListOk {
-    let (harnesses, presets) = tokio::join!(detect_harnesses(&saved), scan_harness_presets());
+    let presets = lock(&state.harness_presets_cache).clone();
+    let cache = lock(&state.harness_detected_cache);
+    let harnesses = saved
+        .iter()
+        .map(|p| {
+            if let Some(cached) = cache.get(&p.id) {
+                let mut merged = cached.clone();
+                merged.name = p.name.clone();
+                merged.default_model = p.default_model.clone();
+                merged.reasoning = p.reasoning;
+                merged.extra_args = p.extra_args.clone();
+                merged.strict_isolation = p.strict_isolation;
+                merged.binary_override = p.binary_override.clone();
+                merged
+            } else {
+                build_fast_detected_info(p, &presets)
+            }
+        })
+        .collect();
     HarnessesListOk {
         harnesses,
         presets,
         active_harness_id: active,
+    }
+}
+
+fn update_cached_auth(state: &AppState, id: &str, auth: &HarnessAuthInfo) {
+    if let Some(entry) = lock(&state.harness_detected_cache).get_mut(id) {
+        entry.auth_status = auth.status;
+        entry.auth_account = auth.account.clone();
+        entry.auth_detail = auth.detail.clone();
     }
 }
 
@@ -502,7 +590,20 @@ pub async fn retr_harnesses_detect(
         let s = lock(&state.settings).get().clone();
         (s.external_harnesses, s.active_harness_id)
     };
-    Ok(build_harnesses_list_ok(saved, active).await)
+    let (harnesses, presets) = tokio::join!(detect_harnesses(&saved), scan_harness_presets());
+    {
+        let mut cache = lock(&state.harness_detected_cache);
+        cache.clear();
+        for h in &harnesses {
+            cache.insert(h.id.clone(), h.clone());
+        }
+    }
+    *lock(&state.harness_presets_cache) = presets.clone();
+    Ok(HarnessesListOk {
+        harnesses,
+        presets,
+        active_harness_id: active,
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -524,19 +625,48 @@ pub async fn retr_harness_upsert(
         profile.name = kind.default_name().to_string();
     }
 
-    let (saved, active) = {
+    let (saved, active, binary_changed) = {
         let mut store = lock(&state.settings);
         let mut list = store.get().external_harnesses.clone();
+        let prev_bin = list
+            .iter()
+            .find(|p| p.id == profile.id)
+            .and_then(|p| p.binary_override.clone());
+        let binary_changed = prev_bin != profile.binary_override;
         if let Some(slot) = list.iter_mut().find(|p| p.id == profile.id) {
-            *slot = profile;
+            *slot = profile.clone();
         } else {
-            list.push(profile);
+            list.push(profile.clone());
         }
         store.patch(serde_json::json!({ "external_harnesses": list }))?;
         let s = store.get();
-        (s.external_harnesses.clone(), s.active_harness_id.clone())
+        (
+            s.external_harnesses.clone(),
+            s.active_harness_id.clone(),
+            binary_changed,
+        )
     };
-    Ok(build_harnesses_list_ok(saved, active).await)
+
+    let has_cached = lock(&state.harness_detected_cache).contains_key(&profile.id);
+    if !has_cached {
+        // Новый профиль: если путь не переопределён, используем кэш пресетов (мгновенно, 0 подпроцессов!)
+        let info = if profile
+            .binary_override
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            detect_single_harness(profile.clone(), false).await
+        } else {
+            let presets = lock(&state.harness_presets_cache).clone();
+            build_fast_detected_info(&profile, &presets)
+        };
+        lock(&state.harness_detected_cache).insert(profile.id.clone(), info);
+    } else if binary_changed {
+        let info = detect_single_harness(profile.clone(), true).await;
+        lock(&state.harness_detected_cache).insert(profile.id.clone(), info);
+    }
+
+    Ok(assemble_cached_harnesses_list(&state, &saved, active))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -548,6 +678,7 @@ pub async fn retr_harness_delete(
     if let Some(tok) = lock(&state.harness_auth_cancels).remove(&id) {
         tok.cancel();
     }
+    lock(&state.harness_detected_cache).remove(&id);
     if wipe_profile_data.unwrap_or(true) {
         let _ = delete_harness_profile_dir(&id);
     }
@@ -567,7 +698,7 @@ pub async fn retr_harness_delete(
         let s = store.get();
         (s.external_harnesses.clone(), s.active_harness_id.clone())
     };
-    Ok(build_harnesses_list_ok(saved, active).await)
+    Ok(assemble_cached_harnesses_list(&state, &saved, active))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -593,7 +724,7 @@ pub async fn retr_harness_set_active(
         let s = store.get();
         (s.external_harnesses.clone(), s.active_harness_id.clone())
     };
-    Ok(build_harnesses_list_ok(saved, active).await)
+    Ok(assemble_cached_harnesses_list(&state, &saved, active))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -627,7 +758,9 @@ pub async fn retr_harness_auth_check(
         let s = lock(&state.settings).get().clone();
         resolve_harness_by_id(&s, &id)?
     };
-    Ok(check_harness_auth(&profile).await)
+    let auth = check_harness_auth(&profile).await;
+    update_cached_auth(&state, &id, &auth);
+    Ok(auth)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -697,6 +830,7 @@ pub async fn retr_harness_auth_login<R: Runtime>(
 
         match res {
             Ok(auth) => {
+                update_cached_auth(&st, &hid, &auth);
                 let _ = app_bg.emit(
                     "harness://auth-event",
                     &HarnessAuthEvent {
@@ -747,9 +881,11 @@ pub async fn retr_harness_auth_logout(
         let s = lock(&state.settings).get().clone();
         resolve_harness_by_id(&s, &id)?
     };
-    run_harness_logout(&profile)
+    let auth = run_harness_logout(&profile)
         .await
-        .map_err(AppError::Internal)
+        .map_err(AppError::Internal)?;
+    update_cached_auth(&state, &id, &auth);
+    Ok(auth)
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -12,7 +12,15 @@ import {
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
 import { IconPlus, IconTrash } from "../common/Icons";
 
-type Step = 1 | 2 | 3;
+type Step = 1 | 2;
+
+const PROVIDER_MONOGRAM: Record<HarnessKind, { code: string; accent: string }> = {
+  antigravity: { code: "AG", accent: "#7ea8d8" },
+  codex: { code: "CX", accent: "#78b594" },
+  claude_code: { code: "CC", accent: "#c7926f" },
+  opencode: { code: "OC", accent: "#a695c9" },
+  pi: { code: "π", accent: "#b8a36e" },
+};
 
 export function OnboardingWizard() {
   const open = useRetrStore((s) => s.onboardingOpen);
@@ -37,7 +45,6 @@ export function OnboardingWizard() {
 
   const [step, setStep] = useState<Step>(1);
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
-  const [busyAdd, setBusyAdd] = useState<HarnessKind | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -62,14 +69,9 @@ export function OnboardingWizard() {
 
   const logoVariant = settings?.logo_variant || DEFAULT_LOGO_VARIANT;
 
-  const handleAddPreset = async (kind: HarnessKind) => {
-    setBusyAdd(kind);
-    try {
-      const profile = makeNewHarnessProfile(kind, harnesses);
-      await upsertHarness(profile, { silent: true });
-    } finally {
-      setBusyAdd(null);
-    }
+  const handleAddPreset = (kind: HarnessKind) => {
+    const profile = makeNewHarnessProfile(kind, harnesses);
+    void upsertHarness(profile, { silent: true });
   };
 
   const commitNameIfChanged = async (h: HarnessDetectedInfo) => {
@@ -96,7 +98,9 @@ export function OnboardingWizard() {
       await commitNameIfChanged(h);
     }
     if (!activeHarnessId) {
-      const firstReady = harnesses.find((h) => h.installed);
+      const firstReady =
+        harnesses.find((h) => h.installed && h.auth_status === "authenticated") ??
+        harnesses.find((h) => h.installed);
       if (firstReady) {
         await setActiveHarness(firstReady.id);
       }
@@ -113,48 +117,58 @@ export function OnboardingWizard() {
     setOpen(false);
   };
 
-  const installedHarnesses = harnesses.filter((h) => h.installed);
-
   return (
-    <div className="settings-backdrop" data-testid="onboarding-wizard">
+    <div className="settings-backdrop ob-backdrop" data-testid="onboarding-wizard">
       <section
-        className="onboarding-modal"
+        className="ob-shell"
         role="dialog"
         aria-modal="true"
         aria-label="Первоначальная настройка ReTR"
       >
-        <header className="onboarding-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <RetrLogo variant={logoVariant} size={28} />
+        <header className="ob-hero">
+          <div className="ob-hero-brand">
+            <div className="ob-logo-halo">
+              <RetrLogo variant={logoVariant} size={36} />
+            </div>
             <div>
-              <strong style={{ fontSize: 15 }}>Первоначальная настройка ReTR</strong>
-              <div className="hud-muted">
-                Выберите внешние CLI-харнессы и настройте изолированные аккаунты
-              </div>
+              <h2 className="ob-title">Добро пожаловать в ReTR</h2>
+              <p className="ob-subtitle">
+                Подключите локальные CLI-харнессы — каждый аккаунт полностью изолирован и не
+                влияет на работу терминала
+              </p>
             </div>
           </div>
-          <div className="onboarding-steps" aria-label="Шаги настройки">
-            {([1, 2, 3] as const).map((n) => (
-              <span
-                key={n}
-                className={`onboarding-step-pill ${step === n ? "active" : step > n ? "done" : ""}`}
-              >
-                {n}. {n === 1 ? "Провайдеры" : n === 2 ? "Аккаунты" : "Готово"}
-              </span>
-            ))}
+
+          <div className="ob-stepper" aria-label="Шаги настройки">
+            <button
+              type="button"
+              className={`ob-step ${step === 1 ? "active" : "done"}`}
+              onClick={() => setStep(1)}
+            >
+              <span className="ob-step-num">1</span>
+              <span>Провайдеры</span>
+            </button>
+            <span className="ob-step-line" aria-hidden="true" />
+            <button
+              type="button"
+              className={`ob-step ${step === 2 ? "active" : ""}`}
+              onClick={() => setStep(2)}
+            >
+              <span className="ob-step-num">2</span>
+              <span>Аккаунты и старт</span>
+            </button>
           </div>
         </header>
 
-        <div className="onboarding-body">
+        <div className="ob-body">
           {step === 1 && (
-            <div className="onboarding-section">
-              <div className="hud-row">
+            <div className="ob-stage">
+              <div className="ob-stage-head">
                 <div>
-                  <strong>Шаг 1. Выберите CLI-харнессы для ReTR</strong>
-                  <div className="hud-muted">
-                    Можно добавить несколько подключений одного провайдера (для разных аккаунтов).
-                    Если программа ещё не установлена, подключение сохранится как нерабочее и
-                    оживёт после установки CLI.
+                  <div className="ob-stage-title">Выберите CLI-инструменты</div>
+                  <div className="ob-stage-desc">
+                    Нажмите «Добавить» на нужных провайдерах — можно добавить несколько аккаунтов
+                    одного CLI. Неустановленные сохранятся до установки программы.
                   </div>
                 </div>
                 <button
@@ -163,45 +177,64 @@ export function OnboardingWizard() {
                   disabled={harnessesLoading}
                   onClick={() => void loadHarnesses()}
                 >
-                  {harnessesLoading ? "Поиск…" : "↻ Найти CLI"}
+                  {harnessesLoading ? "Сканирую…" : "↻ Найти CLI"}
                 </button>
               </div>
 
-              <div className="onboarding-preset-grid">
+              <div className="ob-provider-grid">
                 {HARNESS_STATIC_PRESETS.map((p) => {
                   const live = presetForKind(p.kind, harnessPresets);
                   const count = harnesses.filter((h) => inferHarnessKind(h) === p.kind).length;
+                  const mono = PROVIDER_MONOGRAM[p.kind];
                   return (
                     <div
                       key={p.kind}
-                      className={`onboarding-preset-card ${live.installed ? "" : "muted"}`}
+                      className={`ob-provider-tile ${count > 0 ? "selected" : ""} ${live.installed ? "" : "missing"}`}
                       data-testid={`onboarding-preset-${p.kind}`}
                     >
-                      <div className="hud-row">
-                        <strong>{p.default_name}</strong>
-                        <span className={`badge ${live.installed ? "ok" : "warn"}`}>
-                          {live.installed
-                            ? live.version
-                              ? `v${live.version}`
-                              : "Установлен"
-                            : "Не найден"}
+                      <div className="ob-tile-top">
+                        <span
+                          className="ob-monogram"
+                          style={{
+                            borderColor: `color-mix(in srgb, ${mono.accent} 45%, transparent)`,
+                            color: mono.accent,
+                          }}
+                        >
+                          {mono.code}
                         </span>
+                        <div className="ob-tile-meta">
+                          <strong className="ob-tile-name">{p.default_name}</strong>
+                          <span className="ob-tile-status">
+                            <span
+                              className={`ob-dot ${live.installed ? "ok" : "off"}`}
+                              aria-hidden="true"
+                            />
+                            {live.installed
+                              ? live.version
+                                ? `Установлен · v${live.version}`
+                                : "Установлен"
+                              : "Не найден на ПК"}
+                          </span>
+                        </div>
                       </div>
-                      <div className="hud-muted" style={{ fontSize: 11.5 }}>
-                        {p.desc}
-                      </div>
-                      <div className="hud-row" style={{ marginTop: "auto" }}>
-                        <span className="hud-mono" style={{ fontSize: 10.5, opacity: 0.8 }}>
-                          {count > 0 ? `Добавлено: ${count}` : p.default_binary}
-                        </span>
+
+                      <div className="ob-tile-desc">{p.desc}</div>
+
+                      <div className="ob-tile-foot">
+                        {count > 0 ? (
+                          <span className="ob-count-pill">
+                            {count === 1 ? "1 подключение" : `${count} подключ.`}
+                          </span>
+                        ) : (
+                          <span className="hud-mono ob-bin-hint">{p.default_binary}</span>
+                        )}
                         <button
                           type="button"
-                          className="m3-btn tonal sm"
-                          disabled={busyAdd === p.kind}
-                          onClick={() => void handleAddPreset(p.kind)}
+                          className={`m3-btn ${count > 0 ? "ghost" : "tonal"} sm`}
+                          onClick={() => handleAddPreset(p.kind)}
                           data-testid={`onboarding-add-${p.kind}`}
                         >
-                          <IconPlus size={12} /> {count > 0 ? "Ещё аккаунт" : "Добавить"}
+                          <IconPlus size={12} /> {count > 0 ? "Ещё" : "Добавить"}
                         </button>
                       </div>
                     </div>
@@ -209,91 +242,112 @@ export function OnboardingWizard() {
                 })}
               </div>
 
-              {harnesses.length > 0 && (
-                <div className="onboarding-added-list">
-                  <div className="set-section-title">
-                    Добавленные подключения ({harnesses.length})
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {harnesses.map((h) => (
-                      <span
-                        key={h.id}
-                        className={`onboarding-chip ${h.installed ? "" : "unavailable"}`}
-                        data-testid={`onboarding-added-${h.id}`}
-                      >
-                        <span>{h.name}</span>
-                        {!h.installed && <span className="hud-muted">(не найден)</span>}
-                        <button
-                          type="button"
-                          className="ctx-chip-x"
-                          title="Убрать подключение"
-                          onClick={() => void deleteHarness(h.id, true)}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="bible-card">
-                <div className="hud-row">
-                  <div>
-                    <strong>Полная изоляция от системных CLI</strong>
-                    <div className="hud-muted">
-                      Каждый добавленный харнесс получает отдельную папку профиля ReTR и не
-                      затрагивает ваши обычные сессии или аккаунты в терминале. Если вы работаете
-                      только по API-ключам (Gemini / OpenRouter / Ollama), нажмите «Настроить API».
-                    </div>
-                  </div>
+              <div className="ob-tray">
+                <div className="ob-tray-head">
+                  <span>Подключения ReTR ({harnesses.length})</span>
                   <button
                     type="button"
-                    className="m3-btn ghost sm"
-                    style={{ flexShrink: 0 }}
+                    className="ob-link-btn"
                     onClick={() => void handleFinish(true)}
                     data-testid="onboarding-api-instead-btn"
                   >
-                    Настроить API →
+                    Работаете по API-ключу (Gemini / OpenRouter / Ollama)? Настроить API →
                   </button>
                 </div>
+
+                {harnesses.length === 0 ? (
+                  <div className="ob-tray-empty">
+                    Пока пусто — выберите провайдеры выше или пропустите, чтобы настроить позже.
+                  </div>
+                ) : (
+                  <div className="ob-tray-chips">
+                    {harnesses.map((h) => {
+                      const kind = inferHarnessKind(h);
+                      const mono = PROVIDER_MONOGRAM[kind];
+                      return (
+                        <span
+                          key={h.id}
+                          className={`ob-conn-chip ${h.installed ? "" : "unavailable"}`}
+                          data-testid={`onboarding-added-${h.id}`}
+                        >
+                          <span className="ob-chip-code" style={{ color: mono.accent }}>
+                            {mono.code}
+                          </span>
+                          <span>{h.name}</span>
+                          {!h.installed && <span className="ob-chip-warn">нет CLI</span>}
+                          <button
+                            type="button"
+                            className="ctx-chip-x"
+                            title="Убрать подключение"
+                            onClick={() => void deleteHarness(h.id, true)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}
 
           {step === 2 && (
-            <div className="onboarding-section">
-              <div>
-                <strong>Шаг 2. Назовите подключения и войдите в аккаунты</strong>
-                <div className="hud-muted">
-                  Дайте понятные имена подключениям (например, «Codex — личный» и «Codex —
-                  запасной») и войдите в изолированные профили. Этот шаг можно пропустить и войти
-                  позже в Настройках.
+            <div className="ob-stage">
+              <div className="ob-stage-head">
+                <div>
+                  <div className="ob-stage-title">Настройте названия и войдите в аккаунты</div>
+                  <div className="ob-stage-desc">
+                    Каждый профиль хранит авторизацию и историю строго отдельно в папке ReTR —
+                    вход в разные аккаунты не перезаписывает друг друга и системный CLI.
+                  </div>
                 </div>
               </div>
 
               {harnesses.length === 0 ? (
-                <div className="hud-muted">
-                  Вы не добавили ни одного CLI-харнесса — вернитесь на шаг 1 или продолжите, чтобы
-                  использовать API Endpoints.
+                <div className="ob-empty-card">
+                  <strong>Подключения CLI не выбраны</strong>
+                  <p className="hud-muted">
+                    Вы можете вернуться на шаг 1 и добавить харнессы, либо сразу начать работу и
+                    настроить API Endpoints в Настройках.
+                  </p>
+                  <button
+                    type="button"
+                    className="m3-btn tonal sm"
+                    onClick={() => setStep(1)}
+                  >
+                    ← Выбрать провайдеры
+                  </button>
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="ob-account-list">
                   {harnesses.map((h) => {
+                    const kind = inferHarnessKind(h);
+                    const mono = PROVIDER_MONOGRAM[kind];
                     const authUi = harnessAuthState[h.id];
                     const badge = h.installed
                       ? authStatusBadge(h.auth_status)
                       : { label: "✕ Не установлен", cls: "err" as const };
+                    const isActive = activeHarnessId === h.id;
+
                     return (
                       <div
                         key={h.id}
-                        className={`harness-card ${h.installed ? "" : "unavailable"}`}
+                        className={`ob-account-card ${isActive ? "active" : ""} ${h.installed ? "" : "unavailable"}`}
                         data-testid={`onboarding-account-card-${h.id}`}
                       >
-                        <div className="hud-row" style={{ gap: 8 }}>
+                        <div className="ob-acc-head">
+                          <span
+                            className="ob-monogram sm"
+                            style={{
+                              borderColor: `color-mix(in srgb, ${mono.accent} 45%, transparent)`,
+                              color: mono.accent,
+                            }}
+                          >
+                            {mono.code}
+                          </span>
                           <input
-                            className="m3-input"
-                            style={{ flex: 1, minWidth: 180 }}
+                            className="m3-input ob-name-input"
                             value={nameDrafts[h.id] ?? h.name}
                             onChange={(e) =>
                               setNameDrafts((prev) => ({ ...prev, [h.id]: e.target.value }))
@@ -302,6 +356,16 @@ export function OnboardingWizard() {
                             aria-label={`Название подключения ${h.id}`}
                             data-testid={`onboarding-name-${h.id}`}
                           />
+                          {h.installed && (
+                            <button
+                              type="button"
+                              className={`badge ${isActive ? "ok" : ""}`}
+                              onClick={() => void setActiveHarness(isActive ? null : h.id)}
+                              title="Использовать по умолчанию"
+                            >
+                              {isActive ? "★ Основной" : "Сделать основным"}
+                            </button>
+                          )}
                           <span className={`badge ${badge.cls}`}>{badge.label}</span>
                           <button
                             type="button"
@@ -314,13 +378,21 @@ export function OnboardingWizard() {
                         </div>
 
                         {h.installed ? (
-                          <div className="harness-auth-row">
-                            <span className="hud-muted" style={{ fontSize: 11 }}>
-                              {h.auth_account
-                                ? `Аккаунт: ${h.auth_account}`
-                                : "Изолированный профиль ReTR"}
-                            </span>
-                            <div style={{ display: "inline-flex", gap: 6 }}>
+                          <div className="ob-acc-body">
+                            <div className="ob-acc-info">
+                              <div className="ob-acc-primary">
+                                {h.auth_status === "authenticated"
+                                  ? (h.auth_account ?? "Аккаунт подключён")
+                                  : "Аккаунт не подключён"}
+                              </div>
+                              <div className="ob-acc-sub">
+                                {h.auth_detail
+                                  ? h.auth_detail
+                                  : "Изолированное хранилище профиля ReTR"}
+                              </div>
+                            </div>
+
+                            <div className="ob-acc-actions">
                               {authUi?.running ? (
                                 <button
                                   type="button"
@@ -345,7 +417,7 @@ export function OnboardingWizard() {
                                 type="button"
                                 className="m3-btn ghost sm"
                                 onClick={() => void checkHarnessAuth(h.id)}
-                                title="Проверить статус входа"
+                                title="Проверить статус авторизации"
                               >
                                 ↻
                               </button>
@@ -353,7 +425,9 @@ export function OnboardingWizard() {
                           </div>
                         ) : (
                           <div className="harness-unavail-note">
-                            CLI не найден на ПК ({h.install_hint || presetForKind(inferHarnessKind(h)).install_hint}). Подключение останется в списке и заработает после установки.
+                            Программа не найдена на ПК (
+                            {h.install_hint || presetForKind(kind).install_hint}). Подключение
+                            останется в списке как нерабочее и оживёт после установки.
                           </div>
                         )}
 
@@ -379,85 +453,35 @@ export function OnboardingWizard() {
               )}
             </div>
           )}
-
-          {step === 3 && (
-            <div className="onboarding-section">
-              <div>
-                <strong>Шаг 3. Всё готово к работе</strong>
-                <div className="hud-muted">
-                  Выберите основной CLI-харнесс по умолчанию (его всегда можно переключить в
-                  нижней панели чата или в Настройках).
-                </div>
-              </div>
-
-              {installedHarnesses.length > 0 ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {installedHarnesses.map((h) => {
-                    const isActive = activeHarnessId === h.id;
-                    const badge = authStatusBadge(h.auth_status);
-                    return (
-                      <button
-                        key={h.id}
-                        type="button"
-                        className={`theme-opt ${isActive ? "active" : ""}`}
-                        style={{ justifyContent: "space-between", width: "100%" }}
-                        onClick={() => void setActiveHarness(h.id)}
-                      >
-                        <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
-                          <strong>{nameDrafts[h.id] ?? h.name}</strong>
-                          <span className={`badge ${badge.cls}`}>{badge.label}</span>
-                        </span>
-                        <span className="hud-muted">{isActive ? "✓ Выбран" : "Выбрать"}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="bible-card">
-                  <div className="hud-muted">
-                    Активных установленных CLI-харнессов пока нет — вы сможете добавить API
-                    Endpoints или CLI-подключения в любой момент через Настройки (⚙).
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
-        <footer className="onboarding-footer">
+        <footer className="ob-footer">
           <button
             type="button"
             className="m3-btn ghost sm"
             onClick={() => void handleSkip()}
             data-testid="onboarding-skip-btn"
           >
-            Пропустить
+            Настроить позже
           </button>
           <div style={{ display: "flex", gap: 8 }}>
-            {step > 1 && (
+            {step === 2 && (
               <button
                 type="button"
                 className="m3-btn ghost sm"
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                onClick={() => setStep(1)}
               >
                 ← Назад
               </button>
             )}
-            {step < 3 ? (
+            {step === 1 ? (
               <button
                 type="button"
                 className="m3-btn primary sm"
-                onClick={async () => {
-                  if (step === 2) {
-                    for (const h of harnesses) {
-                      await commitNameIfChanged(h);
-                    }
-                  }
-                  setStep((s) => (s === 1 ? 2 : 3));
-                }}
+                onClick={() => setStep(2)}
                 data-testid="onboarding-next-btn"
               >
-                Далее →
+                {harnesses.length > 0 ? "Настроить аккаунты →" : "Далее →"}
               </button>
             ) : (
               <button
@@ -466,7 +490,7 @@ export function OnboardingWizard() {
                 onClick={() => void handleFinish(false)}
                 data-testid="onboarding-finish-btn"
               >
-                Начать работу
+                Начать работу →
               </button>
             )}
           </div>

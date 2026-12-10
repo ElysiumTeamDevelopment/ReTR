@@ -1455,7 +1455,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
       set((s) => ({
         harnesses: res.harnesses,
-        harnessPresets: res.presets ?? s.harnessPresets,
+        harnessPresets: res.presets?.length ? res.presets : s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         harnessesLoading: false,
         selectedModel: activeH ? activeH.default_model : s.selectedModel,
@@ -1506,7 +1506,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
       set((s) => ({
         harnesses: res.harnesses,
-        harnessPresets: res.presets ?? s.harnessPresets,
+        harnessPresets: res.presets?.length ? res.presets : s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         selectedModel: activeH ? activeH.default_model : s.selectedModel,
         selectedReasoning: activeH ? activeH.reasoning : s.selectedReasoning,
@@ -1526,11 +1526,69 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   },
 
   upsertHarness: async (profile, opts) => {
+    const prevHarnesses = get().harnesses;
+    const prevPresets = get().harnessPresets;
+    const kind = profile.kind ?? undefined;
+    const preset = kind ? prevPresets.find((p) => p.kind === kind) : undefined;
+    const exists = prevHarnesses.some((h) => h.id === profile.id);
+
+    // Оптимистичное мгновенное обновление UI (без задержки ожидания IPC!)
+    set((s) => {
+      const nextList = exists
+        ? s.harnesses.map((h) =>
+            h.id === profile.id
+              ? {
+                  ...h,
+                  name: profile.name,
+                  kind: profile.kind ?? h.kind,
+                  driver_kind: profile.driver_kind,
+                  binary_override: profile.binary_override ?? null,
+                  default_model: profile.default_model,
+                  reasoning: profile.reasoning,
+                  extra_args: profile.extra_args,
+                  strict_isolation: profile.strict_isolation,
+                }
+              : h,
+          )
+        : [
+            ...s.harnesses,
+            {
+              id: profile.id,
+              name: profile.name,
+              kind,
+              driver_kind: profile.driver_kind,
+              installed: preset?.installed ?? false,
+              binary_path: preset?.binary_path ?? null,
+              version: preset?.version ?? null,
+              auth_status: preset?.installed ? ("unauthenticated" as const) : ("not_installed" as const),
+              auth_account: null,
+              auth_detail: preset?.installed
+                ? "Изолированный профиль — нажмите «Войти»"
+                : (preset?.install_hint ?? null),
+              install_hint: preset?.install_hint,
+              login_mode: preset?.login_mode,
+              default_model: profile.default_model,
+              reasoning: profile.reasoning,
+              extra_args: profile.extra_args,
+              strict_isolation: profile.strict_isolation,
+              binary_override: profile.binary_override ?? null,
+              supports_model_listing: true,
+            },
+          ];
+      return {
+        harnesses: nextList,
+        selectedModel:
+          s.activeHarnessId === profile.id ? profile.default_model : s.selectedModel,
+        selectedReasoning:
+          s.activeHarnessId === profile.id ? profile.reasoning : s.selectedReasoning,
+      };
+    });
+
     try {
       const res = await api.retrHarnessUpsert(profile);
       set((s) => ({
         harnesses: res.harnesses,
-        harnessPresets: res.presets ?? s.harnessPresets,
+        harnessPresets: res.presets?.length ? res.presets : s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         selectedModel:
           s.activeHarnessId === profile.id ? profile.default_model : s.selectedModel,
@@ -1542,38 +1600,50 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       }
       return true;
     } catch (e) {
+      set({ harnesses: prevHarnesses });
       useUiStore.getState().pushToast("error", errMsg(e));
       return false;
     }
   },
 
   deleteHarness: async (id, wipeProfileData = true) => {
+    const prevHarnesses = get().harnesses;
+    const prevActive = get().activeHarnessId;
+    const target = prevHarnesses.find((h) => h.id === id);
+
+    // Оптимистичное мгновенное удаление из списка (0ms задержки)
+    set((s) => {
+      const nextModels = { ...s.harnessModels };
+      delete nextModels[id];
+      const nextAuth = { ...s.harnessAuthState };
+      delete nextAuth[id];
+      return {
+        harnesses: s.harnesses.filter((h) => h.id !== id),
+        activeHarnessId: s.activeHarnessId === id ? null : s.activeHarnessId,
+        harnessModels: nextModels,
+        harnessAuthState: nextAuth,
+        harnessQuotas: s.harnessQuotas.filter((q) => q.harness_id !== id),
+      };
+    });
+
     try {
-      const target = get().harnesses.find((h) => h.id === id);
       const res = await api.retrHarnessDelete(id, wipeProfileData);
       set((s) => {
-        const nextModels = { ...s.harnessModels };
-        delete nextModels[id];
-        const nextAuth = { ...s.harnessAuthState };
-        delete nextAuth[id];
         const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
         const activeEp =
           s.endpoints.find((e) => e.id === s.activeEndpointId) ?? s.endpoints[0] ?? null;
         return {
           harnesses: res.harnesses,
-          harnessPresets: res.presets ?? s.harnessPresets,
+          harnessPresets: res.presets?.length ? res.presets : s.harnessPresets,
           activeHarnessId: res.active_harness_id,
-          harnessModels: nextModels,
-          harnessAuthState: nextAuth,
-          harnessQuotas: s.harnessQuotas.filter((q) => q.harness_id !== id),
           selectedModel: activeH
             ? activeH.default_model
-            : s.activeHarnessId === id
+            : prevActive === id
               ? (activeEp?.default_model ?? "")
               : s.selectedModel,
           selectedReasoning: activeH
             ? activeH.reasoning
-            : s.activeHarnessId === id
+            : prevActive === id
               ? (activeEp?.reasoning ?? "auto")
               : s.selectedReasoning,
         };
@@ -1583,6 +1653,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
         .pushToast("info", `Подключение «${target?.name ?? id}» удалено`);
       return true;
     } catch (e) {
+      set({ harnesses: prevHarnesses, activeHarnessId: prevActive });
       useUiStore.getState().pushToast("error", errMsg(e));
       return false;
     }

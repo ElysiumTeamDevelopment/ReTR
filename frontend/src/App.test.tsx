@@ -1081,7 +1081,6 @@ describe("App (Stage 2 Compact M3)", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByTestId("onboarding-wizard")).toBeInTheDocument());
     fireEvent.click(screen.getByTestId("onboarding-next-btn"));
-    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
     fireEvent.click(screen.getByTestId("onboarding-finish-btn"));
 
     await waitFor(() => expect(apiMocks.settingsSet).toHaveBeenCalled());
