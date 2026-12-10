@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use retr_project::ProjectDb;
 use rpy_ai::Reasoning;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -389,13 +389,23 @@ pub fn harness_profile_dir(profile_id: &str) -> PathBuf {
     harness_profiles_base_dir().join(sanitize_profile_id(profile_id))
 }
 
+/// Единый путь `.gemini` внутри изолированного профиля Antigravity (`agy`).
+pub fn agy_profile_gemini_dir(dir: &Path) -> PathBuf {
+    dir.join("home").join(".gemini")
+}
+
+/// Единый путь `appDataDir` внутри изолированного профиля Antigravity (`agy login`, `agy usage`, `agy models`, `agy acp`).
+pub fn agy_profile_app_data_dir(dir: &Path) -> PathBuf {
+    agy_profile_gemini_dir(dir).join("antigravity-cli")
+}
+
 /// Создаёт структуру изолированного профиля для указанного `HarnessKind`.
 pub fn ensure_profile_dir(kind: HarnessKind, dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("не удалось создать каталог профиля {}: {e}", dir.display()))?;
     match kind {
         HarnessKind::Antigravity => {
-            for sub in ["home/.gemini", "antigravity-acp", "config", "data"] {
+            for sub in ["home/.gemini/antigravity-cli", "config", "data"] {
                 std::fs::create_dir_all(dir.join(sub))
                     .map_err(|e| format!("не удалось создать каталог профиля agy: {e}"))?;
             }
@@ -443,12 +453,17 @@ pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, S
         HarnessKind::ClaudeCode => vec![("CLAUDE_CONFIG_DIR".into(), ds)],
         HarnessKind::Antigravity => {
             let home_dir = dir.join("home").to_string_lossy().to_string();
-            let acp_dir = dir.join("antigravity-acp").to_string_lossy().to_string();
+            let app_data_dir = agy_profile_app_data_dir(dir).to_string_lossy().to_string();
             let mut vars = vec![
                 ("HOME".into(), home_dir.clone()),
                 ("GEMINI_HOME".into(), home_dir.clone()),
-                ("ANTIGRAVITY_APP_DATA_DIR".into(), acp_dir),
+                ("ANTIGRAVITY_APP_DATA_DIR".into(), app_data_dir),
                 ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+                ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
+                // Принудительно включает файловое хранилище токенов в `composite_token_storage`
+                // вместо глобального Windows Credential Manager / macOS Keychain,
+                // чтобы каждый профиль Antigravity в ReTR хранил свой независимый аккаунт.
+                ("SSH_CONNECTION".into(), "127.0.0.1 0 127.0.0.1 0".into()),
                 (
                     "XDG_CONFIG_HOME".into(),
                     dir.join("config").to_string_lossy().to_string(),
@@ -908,6 +923,179 @@ fn is_claude_short_alias(id: &str) -> bool {
         id.trim().to_ascii_lowercase().as_str(),
         "opus" | "sonnet" | "haiku" | "fable" | "default" | "best"
     )
+}
+
+/// Парсит ответ JSON-RPC `model/list` от `codex app-server` (`result.data[]`).
+fn parse_codex_app_server_models_response(
+    raw_line: &str,
+    cached_limits: &HashMap<String, i64>,
+) -> Option<Vec<HarnessModelInfo>> {
+    let v: serde_json::Value = serde_json::from_str(raw_line.trim()).ok()?;
+    let arr = v.pointer("/result/data").and_then(|d| d.as_array())?;
+    let mut out = Vec::new();
+    let mut default_id: Option<String> = None;
+
+    for m in arr {
+        if m.get("hidden").and_then(|b| b.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(id) = m
+            .get("id")
+            .or_else(|| m.get("model"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if m.get("isDefault")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            default_id = Some(id.to_string());
+        }
+        let display_name = m
+            .get("displayName")
+            .or_else(|| m.get("display_name"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let context_limit = m
+            .get("contextWindow")
+            .or_else(|| m.get("context_window"))
+            .and_then(|n| n.as_i64())
+            .filter(|&n| n > 0)
+            .or_else(|| cached_limits.get(id).copied())
+            .or_else(|| heuristic_context_limit(id));
+        let default_reasoning = m
+            .get("defaultReasoningEffort")
+            .or_else(|| m.get("default_reasoning_level"))
+            .and_then(|s| s.as_str())
+            .and_then(Reasoning::parse_strict)
+            .filter(|r| *r != Reasoning::Auto);
+
+        let mut reasoning_levels = Vec::new();
+        if let Some(effs) = m
+            .get("supportedReasoningEfforts")
+            .or_else(|| m.get("supported_reasoning_levels"))
+            .and_then(|a| a.as_array())
+        {
+            for lvl in effs {
+                let eff = lvl
+                    .get("reasoningEffort")
+                    .or_else(|| lvl.get("effort"))
+                    .and_then(|s| s.as_str())
+                    .or_else(|| lvl.as_str());
+                if let Some(val) = eff
+                    .and_then(Reasoning::parse_strict)
+                    .filter(|r| *r != Reasoning::Auto)
+                {
+                    let desc = lvl
+                        .get("description")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if !reasoning_levels
+                        .iter()
+                        .any(|o: &HarnessReasoningOption| o.value == val)
+                    {
+                        reasoning_levels.push(HarnessReasoningOption {
+                            value: val,
+                            description: desc,
+                            model_id_override: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let supports_reasoning = if reasoning_levels.is_empty() {
+            None
+        } else {
+            Some(true)
+        };
+
+        push_unique_model(
+            &mut out,
+            HarnessModelInfo {
+                id: id.to_string(),
+                display_name,
+                context_limit,
+                disabled: false,
+                badge: None,
+                supports_reasoning,
+                reasoning_levels,
+                default_reasoning,
+            },
+        );
+    }
+
+    if let Some(def) = default_id {
+        if let Some(pos) = out.iter().position(|m| m.id == def) {
+            if pos > 0 {
+                let item = out.remove(pos);
+                out.insert(0, item);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Запрашивает живой каталог моделей Codex через официальный `codex app-server` (`model/list`)
+/// строго в изолированном `CODEX_HOME` профиля (заодно прогревает `models_cache.json`).
+async fn fetch_codex_models_live(
+    bin: &Path,
+    profile: &HarnessProfile,
+) -> Option<Vec<HarnessModelInfo>> {
+    let mut cmd = build_profile_cli_command(bin, profile, &["app-server".to_string()]);
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let init_payload = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"retr","version":"1.0.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}"#,
+        "\n"
+    );
+    if stdin.write_all(init_payload.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        let _ = child.kill().await;
+        return None;
+    }
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut resp_line: Option<String> = None;
+    let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("\"id\":2") || line.contains("\"id\": 2") {
+                resp_line = Some(line);
+                break;
+            }
+        }
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+    read_res.ok()?;
+    let raw = resp_line?;
+
+    // `codex app-server` попутно обновляет `models_cache.json` — подтягиваем оттуда точные `context_window`.
+    let dir = harness_profile_dir(&profile.id);
+    let cached_limits: HashMap<String, i64> = read_codex_models_from_dir(&dir)
+        .into_iter()
+        .filter_map(|m| m.context_limit.map(|lim| (m.id, lim)))
+        .collect();
+    parse_codex_app_server_models_response(&raw, &cached_limits)
 }
 
 /// Читает каталог моделей Codex строго из изолированного профиля ReTR (`<profile_dir>/models_cache.json`).
@@ -1744,7 +1932,14 @@ pub async fn list_harness_models(
             Ok(parse_agy_models_output(&stdout))
         }
         HarnessKind::ClaudeCode => Ok(read_claude_models_for_profile(profile)),
-        HarnessKind::Codex => Ok(read_codex_models_for_profile(profile)),
+        HarnessKind::Codex => {
+            if let Some(live) = fetch_codex_models_live(&bin, profile).await {
+                if !live.is_empty() {
+                    return Ok(live);
+                }
+            }
+            Ok(read_codex_models_for_profile(profile))
+        }
     }
 }
 
@@ -1828,6 +2023,28 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn heuristic_context_limit(model_name: &str) -> Option<i64> {
+    let lower = model_name.trim().to_ascii_lowercase();
+    if lower.contains("gemini-")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-opus-5")
+        || lower.contains("claude-haiku-5")
+        || lower.contains("claude-fable-5")
+        || lower.contains("claude-sonnet-4-6")
+        || lower.contains("claude-opus-4-")
+    {
+        Some(1_000_000)
+    } else if lower.contains("claude") {
+        Some(200_000)
+    } else if lower.contains("gpt-6.2-sol") || lower.contains("gpt-6.1-terra") {
+        Some(500_000)
+    } else if lower.contains("gpt-6") || lower.contains("gpt-5") {
+        Some(272_000)
+    } else {
+        None
+    }
+}
+
 /// Определяет реальный `context_limit` модели внешнего CLI (из локального каталога профиля или безопасного фолбэка).
 pub fn resolve_harness_model_context_limit(
     profile: &HarnessProfile,
@@ -1871,25 +2088,7 @@ pub fn resolve_harness_model_context_limit(
         }
         _ => {}
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("gemini-")
-        || lower.contains("claude-sonnet-5")
-        || lower.contains("claude-opus-5")
-        || lower.contains("claude-haiku-5")
-        || lower.contains("claude-fable-5")
-        || lower.contains("claude-sonnet-4-6")
-        || lower.contains("claude-opus-4-")
-    {
-        Some(1_000_000)
-    } else if lower.contains("claude") {
-        Some(200_000)
-    } else if lower.contains("gpt-6.2-sol") || lower.contains("gpt-6.1-terra") {
-        Some(500_000)
-    } else if lower.contains("gpt-6") || lower.contains("gpt-5") {
-        Some(272_000)
-    } else {
-        None
-    }
+    heuristic_context_limit(trimmed)
 }
 
 fn format_window_label(window_minutes: i64) -> String {
@@ -2836,18 +3035,22 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
 }
 
 /// Запускает официальный вход в аккаунт для изолированного профиля harness'а.
-/// - Для `Codex` / `ClaudeCode` / `Antigravity` (и `Pi` с указанным `provider_arg`) запускает
-///   команду входа напрямую с изолированными env и стримит строки/URL в `on_output`.
+/// - Для `Antigravity` запускает `agy login --no-browser` с файловым хранилищем токенов (`SSH_CONNECTION`),
+///   чтобы `agy` никогда не открывал браузер с подменённым `USERPROFILE` и не писал в общий Windows Credential Manager;
+///   ReTR сам открывает полученный OAuth URL в реальном браузере пользователя и передаёт вставленный код через `stdin_rx`.
+/// - Для `Codex` / `ClaudeCode` (и `Pi` с указанным `provider_arg`) запускает команду входа напрямую
+///   с изолированными env и стримит строки/URL в `on_output`.
 /// - Для интерактивных TUI-мастеров (`Opencode` и `Pi` без указанного провайдера) открывает
-///   системное окно терминала с уже выставленными env-переменными этого профиля.
+///   системное окно терминала через `.cmd`-скрипт без ошибок экранирования кавычек.
 pub async fn run_harness_login<F>(
     profile: &HarnessProfile,
     provider_arg: Option<&str>,
+    stdin_rx: Option<tokio::sync::mpsc::Receiver<String>>,
     on_output: F,
     cancel: CancellationToken,
 ) -> Result<HarnessAuthInfo, String>
 where
-    F: Fn(String, Option<String>) + Send + Sync + 'static,
+    F: Fn(String, Option<String>, bool) + Send + Sync + 'static,
 {
     let kind = profile.resolved_kind();
     let bin = resolve_harness_binary(profile).ok_or_else(|| {
@@ -2868,14 +3071,16 @@ where
         on_output(
             "Открыто окно терминала для входа в изолированный профиль ReTR. Завершите вход в окне и нажмите «Проверить».".into(),
             None,
+            false,
         );
         return Ok(check_harness_auth(profile).await);
     }
 
+    let needs_code_input = kind == HarnessKind::Antigravity;
     let args: Vec<String> = match kind {
         HarnessKind::Codex => vec!["login".into()],
         HarnessKind::ClaudeCode => vec!["auth".into(), "login".into()],
-        HarnessKind::Antigravity => vec!["login".into()],
+        HarnessKind::Antigravity => vec!["login".into(), "--no-browser".into()],
         HarnessKind::Pi => vec![
             "auth".into(),
             "login".into(),
@@ -2885,17 +3090,45 @@ where
     };
 
     let mut cmd = build_profile_cli_command(&bin, profile, &args);
-    cmd.stdin(Stdio::null());
+    if !needs_code_input {
+        cmd.stdin(Stdio::null());
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("не удалось запустить вход для «{}»: {e}", profile.name))?;
 
+    let stdin_task = if needs_code_input {
+        let child_stdin = child.stdin.take();
+        let mut rx = stdin_rx;
+        Some(tokio::spawn(async move {
+            if let (Some(mut writer), Some(ref mut rx)) = (child_stdin, &mut rx) {
+                while let Some(code) = rx.recv().await {
+                    let line = format!("{}\n", code.trim());
+                    if writer.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     on_output(
-        format!(
-            "Запущен вход для «{}» (изолированный профиль). Подтвердите вход в браузере…",
-            profile.name
-        ),
+        if needs_code_input {
+            format!(
+                "Запрашиваю ссылку входа Google для изолированного профиля «{}»…",
+                profile.name
+            )
+        } else {
+            format!(
+                "Запущен вход для «{}» (изолированный профиль). Подтвердите вход в браузере…",
+                profile.name
+            )
+        },
         None,
+        false,
     );
 
     let on_output = std::sync::Arc::new(on_output);
@@ -2918,7 +3151,22 @@ where
                         }
                     }
                     let url = extract_first_url(&clean);
-                    cb_out(clean, url);
+                    if needs_code_input && url.is_some() {
+                        cb_out(
+                            "Ссылка входа открыта в вашем основном браузере. Войдите в нужный Google-аккаунт, скопируйте код авторизации (или полный URL страницы) и вставьте его ниже:".into(),
+                            url,
+                            true,
+                        );
+                    } else if needs_code_input
+                        && (clean.to_ascii_lowercase().starts_with("open this url")
+                            || clean
+                                .to_ascii_lowercase()
+                                .starts_with("paste the authorization"))
+                    {
+                        // Заменяем сырые английские подсказки CLI нашей локализованной подсказкой выше.
+                    } else {
+                        cb_out(clean, url, false);
+                    }
                 }
             }
         }
@@ -2938,7 +3186,8 @@ where
                         }
                     }
                     let url = extract_first_url(&clean);
-                    cb_err(clean, url);
+                    let ask_input = needs_code_input && url.is_some();
+                    cb_err(clean, url, ask_input);
                 }
             }
         }
@@ -2946,12 +3195,18 @@ where
 
     let wait_res = tokio::select! {
         _ = cancel.cancelled() => {
+            if let Some(t) = stdin_task {
+                t.abort();
+            }
             let _ = child.kill().await;
             let _ = out_task.await;
             let _ = err_task.await;
             return Err("Вход отменён пользователем".into());
         }
         status = tokio::time::timeout(Duration::from_secs(300), child.wait()) => {
+            if let Some(t) = stdin_task {
+                t.abort();
+            }
             match status {
                 Ok(Ok(s)) => Ok(s),
                 Ok(Err(e)) => Err(format!("ошибка процесса входа: {e}")),
@@ -2990,6 +3245,39 @@ where
     Ok(auth)
 }
 
+/// Генерирует чистый Windows `.cmd`-скрипт запуска интерактивного входа (без багов экранирования `\"` в `cmd.exe /K`).
+fn render_windows_login_cmd_script(
+    binary: &Path,
+    cli_args: &str,
+    title: &str,
+    envs: &[(String, String)],
+) -> String {
+    let clean_title = title
+        .replace(['"', '&', '|', '<', '>', '^', '%'], " ")
+        .trim()
+        .to_string();
+    let mut script = String::new();
+    script.push_str("@echo off\r\n");
+    script.push_str("chcp 65001 >nul\r\n");
+    script.push_str(&format!("title {clean_title}\r\n"));
+    for (k, v) in envs {
+        let safe_val = v.replace('%', "%%");
+        script.push_str(&format!("set \"{k}={safe_val}\"\r\n"));
+    }
+    let safe_bin = binary.to_string_lossy().replace('%', "%%");
+    let safe_args = cli_args.replace('%', "%%");
+    // `call` обязателен: если `binary` — это `.cmd`/`.bat` (например `pi.cmd`), без `call`
+    // интерпретатор не вернётся на строку `pause` и окно закроется мгновенно.
+    if safe_args.trim().is_empty() {
+        script.push_str(&format!("call \"{safe_bin}\"\r\n"));
+    } else {
+        script.push_str(&format!("call \"{safe_bin}\" {safe_args}\r\n"));
+    }
+    script.push_str("echo.\r\n");
+    script.push_str("pause\r\n");
+    script
+}
+
 fn spawn_interactive_login_terminal(
     binary: &Path,
     profile: &HarnessProfile,
@@ -3002,19 +3290,22 @@ fn spawn_interactive_login_terminal(
         HarnessKind::Pi => format!("--agent-dir \"{}\"", dir.display()),
         HarnessKind::Codex => "login".to_string(),
         HarnessKind::ClaudeCode => "auth login".to_string(),
-        HarnessKind::Antigravity => "login".to_string(),
+        HarnessKind::Antigravity => "login --no-browser".to_string(),
     };
 
     #[cfg(windows)]
     {
+        let title = format!("ReTR Login - {}", profile.name);
+        let script_content = render_windows_login_cmd_script(binary, &cli_args, &title, &envs);
+        let script_path = dir.join("retr-login.cmd");
+        std::fs::write(&script_path, script_content).map_err(|e| {
+            format!(
+                "не удалось создать скрипт входа {}: {e}",
+                script_path.display()
+            )
+        })?;
         let mut cmd = std::process::Command::new("cmd.exe");
-        let title = format!("ReTR Login - {}", profile.name.replace('"', ""));
-        let bin_str = binary.to_string_lossy();
-        let inner = format!("\"{bin_str}\" {cli_args} & pause");
-        cmd.args(["/C", "start", &title, "cmd.exe", "/K", &inner]);
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
+        cmd.args(["/C", "start", "", &script_path.to_string_lossy()]);
         cmd.spawn()
             .map_err(|e| format!("не удалось открыть окно терминала: {e}"))?;
         Ok(())
@@ -3326,10 +3617,39 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
         assert!(agy_env
             .iter()
             .any(|(k, v)| k == "AGY_ACP_FORCE_FILE_STORAGE" && v == "1"));
+        assert!(agy_env
+            .iter()
+            .any(|(k, v)| k == "SSH_CONNECTION" && !v.is_empty()));
         assert_eq!(
             extract_first_email("Signed in as alice.dev@gmail.com (Pro)"),
             Some("alice.dev@gmail.com".to_string())
         );
+
+        let win_script = render_windows_login_cmd_script(
+            Path::new(r"C:\Users\dev\scoop\shims\opencode.exe"),
+            "--standalone auth login",
+            "ReTR Login - OpenCode (ACP)",
+            &[("XDG_CONFIG_HOME".into(), r"C:\Users\dev\cfg".into())],
+        );
+        assert!(win_script.contains(
+            "call \"C:\\Users\\dev\\scoop\\shims\\opencode.exe\" --standalone auth login"
+        ));
+        assert!(!win_script.contains("\\\""));
+        assert!(win_script.contains("set \"XDG_CONFIG_HOME=C:\\Users\\dev\\cfg\""));
+
+        let mut limits = HashMap::new();
+        limits.insert("gpt-6.2-astra".to_string(), 272_000);
+        let live_codex = parse_codex_app_server_models_response(
+            r#"{"id":2,"result":{"data":[{"id":"gpt-hidden","hidden":true},{"id":"gpt-6.2-astra","displayName":"GPT-6.2-Astra","hidden":false,"isDefault":false,"defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Fast"},{"reasoningEffort":"ultra","description":"Deep"}]},{"id":"gpt-6.2-sol","displayName":"GPT-6.2-Sol","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]}}"#,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(live_codex.len(), 2);
+        assert_eq!(live_codex[0].id, "gpt-6.2-sol");
+        assert_eq!(live_codex[0].context_limit, Some(500_000));
+        assert_eq!(live_codex[1].id, "gpt-6.2-astra");
+        assert_eq!(live_codex[1].context_limit, Some(272_000));
+        assert_eq!(live_codex[1].reasoning_levels.len(), 2);
 
         let oc_env = profile_env_vars_for_dir(HarnessKind::Opencode, &fake_dir);
         assert_eq!(oc_env.len(), 4);

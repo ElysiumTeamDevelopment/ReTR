@@ -34,6 +34,8 @@ pub struct AppState {
     pub batch_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
     /// Токены отмены активных процессов входа в аккаунт внешних CLI harness'ов.
     pub harness_auth_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    /// Каналы stdin для процессов входа, ожидающих ввод кода/URL (напр. `agy login --no-browser`).
+    pub harness_auth_inputs: Mutex<HashMap<String, tokio::sync::mpsc::Sender<String>>>,
     /// Кэш результатов детекции/авторизации харнессов для мгновенных CRUD-операций.
     pub harness_detected_cache: Mutex<HashMap<String, retr_agent::HarnessDetectedInfo>>,
     /// Кэш 5 пресетов CLI в PATH (обновляется при `retr_harnesses_detect`).
@@ -63,6 +65,7 @@ impl AppState {
             chat_cancels: Mutex::new(HashMap::new()),
             batch_cancels: Mutex::new(HashMap::new()),
             harness_auth_cancels: Mutex::new(HashMap::new()),
+            harness_auth_inputs: Mutex::new(HashMap::new()),
             harness_detected_cache: Mutex::new(HashMap::new()),
             harness_presets_cache: Mutex::new(Vec::new()),
             keys,
@@ -298,6 +301,7 @@ pub fn run() {
             commands::agent::retr_harness_quotas,
             commands::agent::retr_harness_auth_check,
             commands::agent::retr_harness_auth_login,
+            commands::agent::retr_harness_auth_submit_input,
             commands::agent::retr_harness_auth_cancel,
             commands::agent::retr_harness_auth_logout,
             commands::agent::retr_resolve_qa_issue,

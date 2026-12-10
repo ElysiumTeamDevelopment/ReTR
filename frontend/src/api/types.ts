@@ -699,9 +699,10 @@ export interface HarnessPresetInfo {
 
 export interface HarnessAuthEvent {
   harness_id: string;
-  state: "running" | "output" | "done" | "error" | string;
+  state: "running" | "output" | "awaiting_input" | "done" | "error" | string;
   message?: string | null;
   url?: string | null;
+  needs_input?: boolean;
   auth?: HarnessAuthInfo | null;
 }
 

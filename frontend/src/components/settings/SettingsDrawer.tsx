@@ -29,6 +29,7 @@ import {
   presetForKind,
 } from "../../utils/harnessPresets";
 import { DEFAULT_LOGO_VARIANT, LOGO_VARIANTS, RetrLogo } from "../brand/RetrLogo";
+import { HarnessAuthBox } from "../common/HarnessAuthBox";
 import { IconClose, IconPlus, IconTrash } from "../common/Icons";
 
 type SettingsTab = "endpoints" | "agent" | "appearance" | "project" | "harnesses";
@@ -1640,24 +1641,7 @@ export function SettingsDrawer() {
                             </div>
                           )}
 
-                          {authUi && (authUi.message || authUi.error || authUi.url) && (
-                            <div
-                              className={authUi.error ? "ep-status-err" : "ep-status-ok"}
-                              data-testid={`harness-auth-log-${h.id}`}
-                            >
-                              <div>{authUi.error ?? authUi.message}</div>
-                              {authUi.url && (
-                                <a
-                                  href={authUi.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  style={{ color: "var(--primary)", wordBreak: "break-all" }}
-                                >
-                                  {authUi.url}
-                                </a>
-                              )}
-                            </div>
-                          )}
+                          <HarnessAuthBox harnessId={h.id} authUi={authUi} />
 
                           <div className="harness-path-row">
                             <span

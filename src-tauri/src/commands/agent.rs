@@ -2,6 +2,7 @@
 //! стриминговый BuiltinApiDriver, авто-сборка Библии, inline `Ctrl+K` и возобновляемый `BatchEngine`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use retr_agent::harness::{resolve_harness_binary, resolve_harness_model_context_limit};
@@ -23,6 +24,7 @@ use retr_project::{
 use rpy_ai::{ApiEndpoint, ApiProtocol, EndpointClient, ModelInfo, Reasoning};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +61,8 @@ pub struct HarnessAuthEvent {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default)]
+    pub needs_input: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HarnessAuthInfo>,
 }
@@ -678,6 +682,7 @@ pub async fn retr_harness_delete(
     if let Some(tok) = lock(&state.harness_auth_cancels).remove(&id) {
         tok.cancel();
     }
+    lock(&state.harness_auth_inputs).remove(&id);
     lock(&state.harness_detected_cache).remove(&id);
     if wipe_profile_data.unwrap_or(true) {
         let _ = delete_harness_profile_dir(&id);
@@ -789,6 +794,8 @@ pub async fn retr_harness_auth_login<R: Runtime>(
             prev.cancel();
         }
     }
+    let (stdin_tx, stdin_rx) = mpsc::channel::<String>(4);
+    lock(&state.harness_auth_inputs).insert(id.clone(), stdin_tx);
 
     let _ = app.emit(
         "harness://auth-event",
@@ -797,6 +804,7 @@ pub async fn retr_harness_auth_login<R: Runtime>(
             state: "running".into(),
             message: Some(format!("Запуск входа для «{}»…", profile.name)),
             url: None,
+            needs_input: false,
             auth: None,
         },
     );
@@ -806,17 +814,31 @@ pub async fn retr_harness_auth_login<R: Runtime>(
     tauri::async_runtime::spawn(async move {
         let app_cb = app_bg.clone();
         let hid_cb = hid.clone();
+        let opened_browser = Arc::new(AtomicBool::new(false));
         let res = run_harness_login(
             &profile,
             provider.as_deref(),
-            move |line, url| {
+            Some(stdin_rx),
+            move |line, url, needs_input| {
+                if needs_input {
+                    if let Some(ref u) = url {
+                        if !opened_browser.swap(true, Ordering::SeqCst) {
+                            let _ = app_cb.opener().open_url(u, None::<&str>);
+                        }
+                    }
+                }
                 let _ = app_cb.emit(
                     "harness://auth-event",
                     &HarnessAuthEvent {
                         harness_id: hid_cb.clone(),
-                        state: "output".into(),
+                        state: if needs_input {
+                            "awaiting_input".into()
+                        } else {
+                            "output".into()
+                        },
                         message: Some(line),
                         url,
+                        needs_input,
                         auth: None,
                     },
                 );
@@ -827,6 +849,7 @@ pub async fn retr_harness_auth_login<R: Runtime>(
 
         let st = app_bg.state::<AppState>();
         lock(&st.harness_auth_cancels).remove(&hid);
+        lock(&st.harness_auth_inputs).remove(&hid);
 
         match res {
             Ok(auth) => {
@@ -838,6 +861,7 @@ pub async fn retr_harness_auth_login<R: Runtime>(
                         state: "done".into(),
                         message: auth.detail.clone(),
                         url: None,
+                        needs_input: false,
                         auth: Some(auth),
                     },
                 );
@@ -850,6 +874,7 @@ pub async fn retr_harness_auth_login<R: Runtime>(
                         state: "error".into(),
                         message: Some(err),
                         url: None,
+                        needs_input: false,
                         auth: None,
                     },
                 );
@@ -861,10 +886,35 @@ pub async fn retr_harness_auth_login<R: Runtime>(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_auth_submit_input(
+    state: State<'_, AppState>,
+    id: String,
+    input: String,
+) -> Result<(), AppError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation(
+            "Вставьте код авторизации или URL из браузера".into(),
+        ));
+    }
+    let tx = lock(&state.harness_auth_inputs)
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| {
+            AppError::NotFound("Нет активного процесса входа для этого профиля".into())
+        })?;
+    tx.send(trimmed.to_string())
+        .await
+        .map_err(|_| AppError::Internal("Процесс входа уже завершён".into()))?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn retr_harness_auth_cancel(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, AppError> {
+    lock(&state.harness_auth_inputs).remove(&id);
     if let Some(tok) = lock(&state.harness_auth_cancels).remove(&id) {
         tok.cancel();
         return Ok(true);

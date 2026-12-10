@@ -186,7 +186,13 @@ interface RetrState {
   harnessQuotasLoading: boolean;
   harnessAuthState: Record<
     string,
-    { running: boolean; message?: string | null; url?: string | null; error?: string | null }
+    {
+      running: boolean;
+      message?: string | null;
+      url?: string | null;
+      needsInput?: boolean;
+      error?: string | null;
+    }
   >;
   onboardingOpen: boolean;
   selectedModel: string;
@@ -292,6 +298,7 @@ interface RetrState {
   deleteHarness: (id: string, wipeProfileData?: boolean) => Promise<boolean>;
   checkHarnessAuth: (id: string) => Promise<HarnessAuthInfo | null>;
   loginHarness: (id: string, provider?: string | null) => Promise<void>;
+  submitHarnessAuthInput: (id: string, input: string) => Promise<boolean>;
   cancelHarnessLogin: (id: string) => Promise<void>;
   logoutHarness: (id: string) => Promise<void>;
   handleHarnessAuthEvent: (ev: HarnessAuthEvent) => void;
@@ -1690,7 +1697,13 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     set((s) => ({
       harnessAuthState: {
         ...s.harnessAuthState,
-        [id]: { running: true, message: "Запуск входа…", url: null, error: null },
+        [id]: {
+          running: true,
+          message: "Запуск входа…",
+          url: null,
+          needsInput: false,
+          error: null,
+        },
       },
     }));
     try {
@@ -1700,10 +1713,38 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       set((s) => ({
         harnessAuthState: {
           ...s.harnessAuthState,
-          [id]: { running: false, message: null, url: null, error: msg },
+          [id]: { running: false, message: null, url: null, needsInput: false, error: msg },
         },
       }));
       useUiStore.getState().pushToast("error", msg);
+    }
+  },
+
+  submitHarnessAuthInput: async (id, input) => {
+    const trimmed = input.trim();
+    if (!trimmed) return false;
+    try {
+      await api.retrHarnessAuthSubmitInput(id, trimmed);
+      set((s) => {
+        const prev = s.harnessAuthState[id];
+        return {
+          harnessAuthState: {
+            ...s.harnessAuthState,
+            [id]: {
+              running: true,
+              message: "Проверяю код авторизации…",
+              url: prev?.url ?? null,
+              needsInput: false,
+              error: null,
+            },
+          },
+        };
+      });
+      return true;
+    } catch (e) {
+      const msg = errMsg(e);
+      useUiStore.getState().pushToast("error", msg);
+      return false;
     }
   },
 
@@ -1716,7 +1757,13 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
     set((s) => ({
       harnessAuthState: {
         ...s.harnessAuthState,
-        [id]: { running: false, message: "Вход отменён", url: null, error: null },
+        [id]: {
+          running: false,
+          message: "Вход отменён",
+          url: null,
+          needsInput: false,
+          error: null,
+        },
       },
     }));
   },
@@ -1749,7 +1796,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   handleHarnessAuthEvent: (ev) => {
     const id = ev.harness_id;
-    if (ev.state === "running" || ev.state === "output") {
+    if (ev.state === "running" || ev.state === "output" || ev.state === "awaiting_input") {
       set((s) => {
         const prev = s.harnessAuthState[id];
         return {
@@ -1759,6 +1806,10 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
               running: true,
               message: ev.message ?? prev?.message ?? null,
               url: ev.url ?? prev?.url ?? null,
+              needsInput:
+                ev.state === "awaiting_input" || ev.needs_input === true
+                  ? true
+                  : (prev?.needsInput ?? false),
               error: null,
             },
           },
@@ -1779,6 +1830,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
                 ? `Авторизован${auth.account ? `: ${auth.account}` : ""}`
                 : (ev.message ?? "Завершено"),
             url: null,
+            needsInput: false,
             error: null,
           },
         },

@@ -4264,3 +4264,22 @@ button:disabled {
   border-top: 1px solid var(--outline);
   background: var(--s-low);
 }
+
+.harness-auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.harness-auth-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.harness-auth-code-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

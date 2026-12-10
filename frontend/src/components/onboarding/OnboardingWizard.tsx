@@ -10,6 +10,7 @@ import {
   presetForKind,
 } from "../../utils/harnessPresets";
 import { DEFAULT_LOGO_VARIANT, RetrLogo } from "../brand/RetrLogo";
+import { HarnessAuthBox } from "../common/HarnessAuthBox";
 import { IconPlus, IconTrash } from "../common/Icons";
 
 type Step = 1 | 2;
@@ -431,21 +432,7 @@ export function OnboardingWizard() {
                           </div>
                         )}
 
-                        {authUi && (authUi.message || authUi.error || authUi.url) && (
-                          <div className={authUi.error ? "ep-status-err" : "ep-status-ok"}>
-                            <div>{authUi.error ?? authUi.message}</div>
-                            {authUi.url && (
-                              <a
-                                href={authUi.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ color: "var(--primary)", wordBreak: "break-all" }}
-                              >
-                                {authUi.url}
-                              </a>
-                            )}
-                          </div>
-                        )}
+                        <HarnessAuthBox harnessId={h.id} authUi={authUi} />
                       </div>
                     );
                   })}

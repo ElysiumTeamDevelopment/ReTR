@@ -373,6 +373,8 @@ export const api = {
   retrHarnessAuthCheck: (id: string) => call<HarnessAuthInfo>("retr_harness_auth_check", { id }),
   retrHarnessAuthLogin: (id: string, provider?: string | null) =>
     call<void>("retr_harness_auth_login", { id, provider: provider ?? null }),
+  retrHarnessAuthSubmitInput: (id: string, input: string) =>
+    call<void>("retr_harness_auth_submit_input", { id, input }),
   retrHarnessAuthCancel: (id: string) => call<boolean>("retr_harness_auth_cancel", { id }),
   retrHarnessAuthLogout: (id: string) => call<HarnessAuthInfo>("retr_harness_auth_logout", { id }),
 

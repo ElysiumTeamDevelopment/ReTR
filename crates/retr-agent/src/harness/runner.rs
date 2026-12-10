@@ -17,10 +17,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{
-    build_profile_cli_command, detect_unauthorized_disk_edits, harness_profile_dir,
-    prepare_sandbox_dir, read_codex_rollout_telemetry_for_profile, record_live_harness_quota,
-    resolve_harness_binary, resolve_harness_model_context_limit, HarnessKind, HarnessProfile,
-    HarnessQuotaInfo, QuotaWindow,
+    agy_profile_app_data_dir, agy_profile_gemini_dir, build_profile_cli_command,
+    detect_unauthorized_disk_edits, harness_profile_dir, prepare_sandbox_dir,
+    read_codex_rollout_telemetry_for_profile, record_live_harness_quota, resolve_harness_binary,
+    resolve_harness_model_context_limit, HarnessKind, HarnessProfile, HarnessQuotaInfo,
+    QuotaWindow,
 };
 use crate::prompts::SYSTEM_PROMPT_TRANSLATOR;
 use crate::{AgentError, AgentEvent, DriverKind, EntryAttachment};
@@ -637,14 +638,13 @@ async fn run_acp_turn(
         let pdir = harness_profile_dir(&profile.id);
         args.push("--stdio".to_string());
         args.push("--app-data-dir".to_string());
-        args.push(pdir.join("antigravity-acp").to_string_lossy().to_string());
-        args.push("--gemini-dir".to_string());
         args.push(
-            pdir.join("home")
-                .join(".gemini")
+            agy_profile_app_data_dir(&pdir)
                 .to_string_lossy()
                 .to_string(),
         );
+        args.push("--gemini-dir".to_string());
+        args.push(agy_profile_gemini_dir(&pdir).to_string_lossy().to_string());
         if profile.strict_isolation {
             args.push("--sandbox".to_string());
         }
