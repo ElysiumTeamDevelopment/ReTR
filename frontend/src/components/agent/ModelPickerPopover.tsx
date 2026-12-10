@@ -85,7 +85,7 @@ function protocolReasoningHint(protocol: ApiProtocol): string {
 }
 
 function harnessReasoningHint(harness: HarnessDetectedInfo, usesVariantId: boolean): string {
-  if (harness.id === "antigravity" || usesVariantId) {
+  if (harness.kind === "antigravity" || harness.id === "antigravity" || usesVariantId) {
     return "Antigravity: вариант модели";
   }
   switch (harness.driver_kind) {
@@ -150,6 +150,9 @@ export function ModelPickerPopover({
   const harnessModelsLoading = useRetrStore((s) => s.harnessModelsLoading);
   const harnessModelsError = useRetrStore((s) => s.harnessModelsError);
 
+  const sessions = useRetrStore((s) => s.sessions);
+  const activeSessionId = useRetrStore((s) => s.activeSessionId);
+
   const selectedModel = useRetrStore((s) => s.selectedModel);
   const selectedReasoning = useRetrStore((s) => s.selectedReasoning);
 
@@ -170,6 +173,12 @@ export function ModelPickerPopover({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+
+  const activeSession = useMemo(
+    () => (activeSessionId !== null ? (sessions.find((s) => s.id === activeSessionId) ?? null) : null),
+    [sessions, activeSessionId],
+  );
+  const isChildSession = Boolean(activeSession && activeSession.kind !== "main");
 
   const activeHarness = useMemo(
     () => (activeHarnessId ? (harnesses.find((h) => h.id === activeHarnessId) ?? null) : null),
@@ -496,6 +505,51 @@ export function ModelPickerPopover({
 
   const triggerReasonLabel = reasoningSupported ? reasoningShortLabel(effectiveReasoning) : "—";
 
+  if (isChildSession && activeSession) {
+    const childProfileId = activeSession.profile_id ?? "";
+    const matchedH = childProfileId
+      ? (harnesses.find((h) => h.id === childProfileId) ?? null)
+      : null;
+    const matchedEp = childProfileId
+      ? (endpoints.find((e) => e.id === childProfileId) ?? null)
+      : null;
+    const childIsCli =
+      Boolean(matchedH) ||
+      (Boolean(activeSession.driver_kind) && activeSession.driver_kind !== "builtin_api");
+    const childSourceName =
+      matchedH?.name ??
+      matchedEp?.name ??
+      (childProfileId ||
+        (activeSession.driver_kind && activeSession.driver_kind !== "builtin_api"
+          ? activeSession.driver_kind
+          : "API"));
+    const childRawModel = activeSession.model?.trim() || "";
+    const childModelList = matchedH ? (harnessModels[matchedH.id] ?? []) : [];
+    const childMatchedModel = childRawModel
+      ? findMatchingHarnessModel(childModelList, childRawModel)
+      : null;
+    const childModelDisplay = childMatchedModel
+      ? childMatchedModel.model.display_name || childMatchedModel.model.id
+      : childRawModel || "По умолчанию";
+    const childKindBadge = activeSession.kind === "batch_worker" ? "Воркер" : "Субагент";
+
+    return (
+      <button
+        type="button"
+        disabled
+        className={`model-picker-trigger subagent-readonly ${compact ? "compact" : ""}`}
+        aria-label={`Модель сессии: ${childSourceName} · ${childModelDisplay}`}
+        title={`${childKindBadge}: ${childSourceName} · ${childRawModel || childModelDisplay}`}
+        data-testid={`${testIdPrefix}-subagent-display`}
+      >
+        <span className="mp-trig-badge">{childIsCli ? "CLI" : childKindBadge}</span>
+        {!compact && <span className="mp-trig-ep">{childSourceName}</span>}
+        {!compact && <span className="mp-trig-sep">·</span>}
+        <span className="mp-trig-model">{childModelDisplay}</span>
+      </button>
+    );
+  }
+
   return (
     <>
       <button
@@ -595,20 +649,24 @@ export function ModelPickerPopover({
                     {harnesses.map((h) => {
                       const isActive = activeHarness?.id === h.id;
                       const dotClass = isActive ? "on" : h.installed ? "installed" : "";
+                      const unauth = h.installed && h.auth_status === "unauthenticated";
                       return (
                         <button
                           key={h.id}
                           type="button"
                           role="option"
                           aria-selected={isActive}
-                          className={`mp-item ${isActive ? "active" : ""}`}
-                          style={h.installed ? undefined : { opacity: 0.65 }}
+                          disabled={!h.installed}
+                          className={`mp-item ${isActive ? "active" : ""} ${h.installed ? "" : "disabled"}`}
                           title={
-                            h.installed
-                              ? `${h.name} (${h.binary_path ?? "PATH"})${h.strict_isolation ? " · строгая изоляция" : ""}`
-                              : `${h.name}: CLI не найден в PATH`
+                            !h.installed
+                              ? `${h.name}: CLI не установлен на ПК (${h.install_hint ?? "укажите путь в Настройках"})`
+                              : unauth
+                                ? `${h.name}: требуется вход в аккаунт (Настройки → Внешние Harness'ы)`
+                                : `${h.name} (${h.binary_path ?? "PATH"})${h.strict_isolation ? " · строгая изоляция" : ""}`
                           }
                           onClick={() => {
+                            if (!h.installed) return;
                             setSearch("");
                             void setActiveHarness(h.id);
                           }}
@@ -618,7 +676,9 @@ export function ModelPickerPopover({
                             <span className={`mp-dot ${dotClass}`} />
                             <span className="mp-item-title">{h.name}</span>
                           </span>
-                          <span className="mp-item-meta">{formatHarnessVersion(h)}</span>
+                          <span className="mp-item-meta">
+                            {!h.installed ? "нет CLI" : unauth ? "⚠ вход" : formatHarnessVersion(h)}
+                          </span>
                         </button>
                       );
                     })}

@@ -4,13 +4,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use retr_agent::harness::resolve_harness_model_context_limit;
+use retr_agent::harness::{resolve_harness_binary, resolve_harness_model_context_limit};
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
-    detect_harnesses, fetch_harness_quotas, list_harness_models, merge_with_default_harnesses,
-    AgentEvent, AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver,
-    EntryAttachment, ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
-    HarnessQuotaInfo, InlineEditRequest,
+    check_harness_auth, delete_harness_profile_dir, detect_harnesses, fetch_harness_quotas,
+    list_harness_models, run_harness_login, run_harness_logout, scan_harness_presets, AgentEvent,
+    AgentRunConfig, BatchConfig, BatchEngine, BatchMode, BuiltinApiDriver, EntryAttachment,
+    ExternalHarnessRunner, HarnessAuthInfo, HarnessDetectedInfo, HarnessModelInfo,
+    HarnessPresetInfo, HarnessProfile, HarnessQuotaInfo, InlineEditRequest,
 };
 use retr_mcp::{BatchTriggerFn, McpService, SubagentTriggerFn};
 use retr_project::{
@@ -45,7 +46,20 @@ pub struct EndpointsListOk {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HarnessesListOk {
     pub harnesses: Vec<HarnessDetectedInfo>,
+    pub presets: Vec<HarnessPresetInfo>,
     pub active_harness_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HarnessAuthEvent {
+    pub harness_id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HarnessAuthInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,7 +120,8 @@ fn resolve_harness_profile(
     } else {
         None
     }?;
-    merge_with_default_harnesses(&settings.external_harnesses)
+    settings
+        .external_harnesses
         .into_iter()
         .find(|p| p.id == target_id)
 }
@@ -161,9 +176,11 @@ fn resolve_harness_by_id(
     settings: &crate::settings::Settings,
     harness_id: &str,
 ) -> Result<HarnessProfile, AppError> {
-    merge_with_default_harnesses(&settings.external_harnesses)
-        .into_iter()
+    settings
+        .external_harnesses
+        .iter()
         .find(|p| p.id == harness_id)
+        .cloned()
         .ok_or_else(|| AppError::NotFound(format!("внешний harness `{harness_id}` не найден")))
 }
 
@@ -465,6 +482,18 @@ pub async fn retr_endpoint_set_active(
 
 // ── 1b. External CLI/ACP Harnesses (RETR_ARCH §7.2–7.4) ──────────────────────
 
+async fn build_harnesses_list_ok(
+    saved: Vec<HarnessProfile>,
+    active: Option<String>,
+) -> HarnessesListOk {
+    let (harnesses, presets) = tokio::join!(detect_harnesses(&saved), scan_harness_presets());
+    HarnessesListOk {
+        harnesses,
+        presets,
+        active_harness_id: active,
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_harnesses_detect(
     state: State<'_, AppState>,
@@ -473,24 +502,31 @@ pub async fn retr_harnesses_detect(
         let s = lock(&state.settings).get().clone();
         (s.external_harnesses, s.active_harness_id)
     };
-    let harnesses = detect_harnesses(&saved).await;
-    Ok(HarnessesListOk {
-        harnesses,
-        active_harness_id: active,
-    })
+    Ok(build_harnesses_list_ok(saved, active).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_harness_upsert(
     state: State<'_, AppState>,
-    profile: HarnessProfile,
+    mut profile: HarnessProfile,
 ) -> Result<HarnessesListOk, AppError> {
-    if profile.id.trim().is_empty() {
-        return Err(AppError::Validation("harness id cannot be empty".into()));
+    profile.id = profile.id.trim().to_string();
+    profile.name = profile.name.trim().to_string();
+    if profile.id.is_empty() {
+        return Err(AppError::Validation(
+            "ID подключения не может быть пустым".into(),
+        ));
     }
+    let kind = profile.resolved_kind();
+    profile.kind = Some(kind);
+    profile.driver_kind = kind.default_driver_kind();
+    if profile.name.is_empty() {
+        profile.name = kind.default_name().to_string();
+    }
+
     let (saved, active) = {
         let mut store = lock(&state.settings);
-        let mut list = merge_with_default_harnesses(&store.get().external_harnesses);
+        let mut list = store.get().external_harnesses.clone();
         if let Some(slot) = list.iter_mut().find(|p| p.id == profile.id) {
             *slot = profile;
         } else {
@@ -500,11 +536,38 @@ pub async fn retr_harness_upsert(
         let s = store.get();
         (s.external_harnesses.clone(), s.active_harness_id.clone())
     };
-    let harnesses = detect_harnesses(&saved).await;
-    Ok(HarnessesListOk {
-        harnesses,
-        active_harness_id: active,
-    })
+    Ok(build_harnesses_list_ok(saved, active).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_delete(
+    state: State<'_, AppState>,
+    id: String,
+    wipe_profile_data: Option<bool>,
+) -> Result<HarnessesListOk, AppError> {
+    if let Some(tok) = lock(&state.harness_auth_cancels).remove(&id) {
+        tok.cancel();
+    }
+    if wipe_profile_data.unwrap_or(true) {
+        let _ = delete_harness_profile_dir(&id);
+    }
+    let (saved, active) = {
+        let mut store = lock(&state.settings);
+        let mut list = store.get().external_harnesses.clone();
+        list.retain(|p| p.id != id);
+        let next_active = if store.get().active_harness_id.as_deref() == Some(id.as_str()) {
+            None
+        } else {
+            store.get().active_harness_id.clone()
+        };
+        store.patch(serde_json::json!({
+            "external_harnesses": list,
+            "active_harness_id": next_active,
+        }))?;
+        let s = store.get();
+        (s.external_harnesses.clone(), s.active_harness_id.clone())
+    };
+    Ok(build_harnesses_list_ok(saved, active).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -512,17 +575,25 @@ pub async fn retr_harness_set_active(
     state: State<'_, AppState>,
     id: Option<String>,
 ) -> Result<HarnessesListOk, AppError> {
+    if let Some(ref hid) = id {
+        let profile = {
+            let s = lock(&state.settings).get().clone();
+            resolve_harness_by_id(&s, hid)?
+        };
+        if resolve_harness_binary(&profile).is_none() {
+            return Err(AppError::Validation(format!(
+                "CLI-программа для «{}» не установлена на ПК. Установите её или укажите путь к бинарнику.",
+                profile.name
+            )));
+        }
+    }
     let (saved, active) = {
         let mut store = lock(&state.settings);
         store.patch(serde_json::json!({ "active_harness_id": id }))?;
         let s = store.get();
         (s.external_harnesses.clone(), s.active_harness_id.clone())
     };
-    let harnesses = detect_harnesses(&saved).await;
-    Ok(HarnessesListOk {
-        harnesses,
-        active_harness_id: active,
-    })
+    Ok(build_harnesses_list_ok(saved, active).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -532,10 +603,7 @@ pub async fn retr_harness_list_models(
 ) -> Result<Vec<HarnessModelInfo>, AppError> {
     let profile = {
         let s = lock(&state.settings).get().clone();
-        merge_with_default_harnesses(&s.external_harnesses)
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| AppError::NotFound(format!("external harness `{id}` not found")))?
+        resolve_harness_by_id(&s, &id)?
     };
     list_harness_models(&profile)
         .await
@@ -548,6 +616,140 @@ pub async fn retr_harness_quotas(
 ) -> Result<Vec<HarnessQuotaInfo>, AppError> {
     let saved = lock(&state.settings).get().external_harnesses.clone();
     Ok(fetch_harness_quotas(&saved).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_auth_check(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<HarnessAuthInfo, AppError> {
+    let profile = {
+        let s = lock(&state.settings).get().clone();
+        resolve_harness_by_id(&s, &id)?
+    };
+    Ok(check_harness_auth(&profile).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_auth_login<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    id: String,
+    provider: Option<String>,
+) -> Result<(), AppError> {
+    let profile = {
+        let s = lock(&state.settings).get().clone();
+        resolve_harness_by_id(&s, &id)?
+    };
+    if resolve_harness_binary(&profile).is_none() {
+        return Err(AppError::Validation(format!(
+            "CLI-программа для «{}» не найдена на ПК. {}",
+            profile.name,
+            profile.resolved_kind().install_hint()
+        )));
+    }
+
+    let cancel = CancellationToken::new();
+    {
+        let mut cancels = lock(&state.harness_auth_cancels);
+        if let Some(prev) = cancels.insert(id.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let _ = app.emit(
+        "harness://auth-event",
+        &HarnessAuthEvent {
+            harness_id: id.clone(),
+            state: "running".into(),
+            message: Some(format!("Запуск входа для «{}»…", profile.name)),
+            url: None,
+            auth: None,
+        },
+    );
+
+    let app_bg = app.clone();
+    let hid = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_cb = app_bg.clone();
+        let hid_cb = hid.clone();
+        let res = run_harness_login(
+            &profile,
+            provider.as_deref(),
+            move |line, url| {
+                let _ = app_cb.emit(
+                    "harness://auth-event",
+                    &HarnessAuthEvent {
+                        harness_id: hid_cb.clone(),
+                        state: "output".into(),
+                        message: Some(line),
+                        url,
+                        auth: None,
+                    },
+                );
+            },
+            cancel,
+        )
+        .await;
+
+        let st = app_bg.state::<AppState>();
+        lock(&st.harness_auth_cancels).remove(&hid);
+
+        match res {
+            Ok(auth) => {
+                let _ = app_bg.emit(
+                    "harness://auth-event",
+                    &HarnessAuthEvent {
+                        harness_id: hid,
+                        state: "done".into(),
+                        message: auth.detail.clone(),
+                        url: None,
+                        auth: Some(auth),
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app_bg.emit(
+                    "harness://auth-event",
+                    &HarnessAuthEvent {
+                        harness_id: hid,
+                        state: "error".into(),
+                        message: Some(err),
+                        url: None,
+                        auth: None,
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_auth_cancel(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, AppError> {
+    if let Some(tok) = lock(&state.harness_auth_cancels).remove(&id) {
+        tok.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_harness_auth_logout(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<HarnessAuthInfo, AppError> {
+    let profile = {
+        let s = lock(&state.settings).get().clone();
+        resolve_harness_by_id(&s, &id)?
+    };
+    run_harness_logout(&profile)
+        .await
+        .map_err(AppError::Internal)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2045,7 +2247,8 @@ mod tests {
                             "context_limit": 1000000
                         }
                     ],
-                    "active_endpoint_id": "ep_gem"
+                    "active_endpoint_id": "ep_gem",
+                    "external_harnesses": retr_agent::default_harness_profiles()
                 }))
                 .unwrap();
         }

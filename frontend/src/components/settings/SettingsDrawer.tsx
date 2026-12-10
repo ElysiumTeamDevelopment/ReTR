@@ -7,6 +7,7 @@ import type {
   ApiProtocol,
   DriverKind,
   HarnessDetectedInfo,
+  HarnessKind,
   HarnessModelInfo,
   ModelSlot,
   ReasoningMode,
@@ -20,6 +21,13 @@ import {
   ENDPOINT_PRESETS,
   protocolShortLabel,
 } from "../../utils/endpointModels";
+import {
+  authStatusBadge,
+  HARNESS_STATIC_PRESETS,
+  inferHarnessKind,
+  makeNewHarnessProfile,
+  presetForKind,
+} from "../../utils/harnessPresets";
 import { DEFAULT_LOGO_VARIANT, LOGO_VARIANTS, RetrLogo } from "../brand/RetrLogo";
 import { IconClose, IconPlus, IconTrash } from "../common/Icons";
 
@@ -116,16 +124,24 @@ export function SettingsDrawer() {
   const setEndpointDefaultModel = useRetrStore((s) => s.setEndpointDefaultModel);
 
   const harnesses = useRetrStore((s) => s.harnesses);
+  const harnessPresets = useRetrStore((s) => s.harnessPresets);
   const activeHarnessId = useRetrStore((s) => s.activeHarnessId);
   const harnessesLoading = useRetrStore((s) => s.harnessesLoading);
   const harnessModels = useRetrStore((s) => s.harnessModels);
   const harnessModelsLoading = useRetrStore((s) => s.harnessModelsLoading);
   const harnessModelsError = useRetrStore((s) => s.harnessModelsError);
+  const harnessAuthState = useRetrStore((s) => s.harnessAuthState);
   const loadHarnesses = useRetrStore((s) => s.loadHarnesses);
   const setActiveHarness = useRetrStore((s) => s.setActiveHarness);
   const upsertHarness = useRetrStore((s) => s.upsertHarness);
+  const deleteHarness = useRetrStore((s) => s.deleteHarness);
+  const checkHarnessAuth = useRetrStore((s) => s.checkHarnessAuth);
+  const loginHarness = useRetrStore((s) => s.loginHarness);
+  const cancelHarnessLogin = useRetrStore((s) => s.cancelHarnessLogin);
+  const logoutHarness = useRetrStore((s) => s.logoutHarness);
   const fetchHarnessModels = useRetrStore((s) => s.fetchHarnessModels);
   const setHarnessDefaultModel = useRetrStore((s) => s.setHarnessDefaultModel);
+  const setOnboardingOpen = useRetrStore((s) => s.setOnboardingOpen);
 
   const settings = useSettingsStore((s) => s.settings);
   const setPatch = useSettingsStore((s) => s.setPatch);
@@ -157,8 +173,13 @@ export function SettingsDrawer() {
   const [expandedModelsEpId, setExpandedModelsEpId] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
 
-  // External harness inline editor & models panel
+  // External harness add/edit forms & models panel
+  const [newHarnessOpen, setNewHarnessOpen] = useState(false);
+  const [newHarnessKind, setNewHarnessKind] = useState<HarnessKind>("codex");
+  const [newHarnessName, setNewHarnessName] = useState("");
+  const [newHarnessBinary, setNewHarnessBinary] = useState("");
   const [editingHarnessId, setEditingHarnessId] = useState<string | null>(null);
+  const [hNameDraft, setHNameDraft] = useState("");
   const [hBinaryDraft, setHBinaryDraft] = useState("");
   const [hModelDraft, setHModelDraft] = useState("");
   const [hExtraArgsDraft, setHExtraArgsDraft] = useState("");
@@ -312,12 +333,33 @@ export function SettingsDrawer() {
     await fetchEndpointModels(ep.id);
   };
 
+  const openNewHarnessForm = (kind: HarnessKind) => {
+    const draft = makeNewHarnessProfile(kind, harnesses);
+    setNewHarnessKind(kind);
+    setNewHarnessName(draft.name);
+    setNewHarnessBinary("");
+    setNewHarnessOpen(true);
+  };
+
+  const handleCreateHarness = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const profile = makeNewHarnessProfile(newHarnessKind, harnesses, newHarnessName);
+    profile.binary_override = newHarnessBinary.trim() || null;
+    const ok = await upsertHarness(profile);
+    if (ok) {
+      setNewHarnessOpen(false);
+      setNewHarnessName("");
+      setNewHarnessBinary("");
+    }
+  };
+
   const openEditHarness = (h: HarnessDetectedInfo) => {
     if (editingHarnessId === h.id) {
       setEditingHarnessId(null);
       return;
     }
     setEditingHarnessId(h.id);
+    setHNameDraft(h.name);
     setHBinaryDraft(h.binary_override ?? "");
     setHModelDraft(h.default_model ?? "");
     setHExtraArgsDraft(h.extra_args.join(" "));
@@ -332,7 +374,8 @@ export function SettingsDrawer() {
       .filter((s) => s.length > 0);
     const ok = await upsertHarness({
       id: h.id,
-      name: h.name,
+      name: hNameDraft.trim() || h.name,
+      kind: inferHarnessKind(h),
       driver_kind: h.driver_kind,
       binary_override: hBinaryDraft.trim() || null,
       default_model: hModelDraft.trim(),
@@ -1259,7 +1302,7 @@ export function SettingsDrawer() {
                   <div className="hud-muted">
                     Integrated Translation Environment for Ren&apos;Py · SQLite WAL + FTS5 + MCP
                   </div>
-                  <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                  <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="m3-btn tonal sm"
@@ -1267,6 +1310,19 @@ export function SettingsDrawer() {
                     >
                       Проверить обновления
                     </button>
+                    {import.meta.env.DEV && (
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => {
+                          setOpen(false);
+                          setOnboardingOpen(true);
+                        }}
+                        data-testid="dev-open-onboarding-btn"
+                      >
+                        🛠 Первоначальная настройка (dev)
+                      </button>
+                    )}
                   </div>
                 </div>
               </section>
@@ -1276,33 +1332,158 @@ export function SettingsDrawer() {
               <section className="set-section">
                 <div className="hud-row">
                   <span className="set-section-title">Внешние CLI/ACP Harness&apos;ы</span>
-                  <button
-                    type="button"
-                    className="m3-btn tonal sm"
-                    disabled={harnessesLoading}
-                    onClick={() => void loadHarnesses()}
-                    data-testid="harnesses-redetect-btn"
-                  >
-                    {harnessesLoading ? "Поиск…" : "↻ Обновить детекцию"}
-                  </button>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="m3-btn tonal sm"
+                      onClick={() =>
+                        newHarnessOpen ? setNewHarnessOpen(false) : openNewHarnessForm("codex")
+                      }
+                      data-testid="add-harness-btn"
+                    >
+                      <IconPlus size={12} /> Добавить
+                    </button>
+                    <button
+                      type="button"
+                      className="m3-btn ghost sm"
+                      disabled={harnessesLoading}
+                      onClick={() => void loadHarnesses()}
+                      data-testid="harnesses-redetect-btn"
+                    >
+                      {harnessesLoading ? "Поиск…" : "↻ Обновить"}
+                    </button>
+                    {import.meta.env.DEV && (
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => {
+                          setOpen(false);
+                          setOnboardingOpen(true);
+                        }}
+                        title="Dev: открыть мастер первоначальной настройки"
+                        data-testid="harnesses-dev-onboarding-btn"
+                      >
+                        🛠 Мастер (dev)
+                      </button>
+                    )}
+                  </div>
                 </div>
 
+                <div className="chip-row">
+                  {HARNESS_STATIC_PRESETS.map((p) => {
+                    const live = presetForKind(p.kind, harnessPresets);
+                    return (
+                      <button
+                        key={p.kind}
+                        type="button"
+                        className="filter-chip"
+                        onClick={() => openNewHarnessForm(p.kind)}
+                        title={
+                          live.installed
+                            ? `${p.default_name}: найден (${live.version ?? "CLI"}) — нажмите, чтобы добавить подключение`
+                            : `${p.default_name}: CLI не найден на ПК (можно добавить сейчас и установить позже)`
+                        }
+                        data-testid={`add-harness-preset-${p.kind}`}
+                      >
+                        + {p.default_name.split(" ")[0]}
+                        {live.installed ? " ✓" : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {newHarnessOpen && (
+                  <form
+                    className="bible-form"
+                    onSubmit={(e) => void handleCreateHarness(e)}
+                    data-testid="new-harness-form"
+                  >
+                    <div className="hud-row">
+                      <strong>Новое подключение CLI Harness</strong>
+                      <span className="hud-muted">Изолированный профиль ReTR</span>
+                    </div>
+                    <div className="form-grid-2">
+                      <label className="harness-field">
+                        <span>Провайдер</span>
+                        <select
+                          className="m3-select"
+                          value={newHarnessKind}
+                          onChange={(e) => {
+                            const k = e.target.value as HarnessKind;
+                            setNewHarnessKind(k);
+                            setNewHarnessName(makeNewHarnessProfile(k, harnesses).name);
+                          }}
+                          data-testid="new-harness-kind-select"
+                        >
+                          {HARNESS_STATIC_PRESETS.map((p) => {
+                            const live = presetForKind(p.kind, harnessPresets);
+                            return (
+                              <option key={p.kind} value={p.kind}>
+                                {p.default_name}
+                                {live.installed ? " (установлен)" : " (не найден на ПК)"}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                      <label className="harness-field">
+                        <span>Название подключения</span>
+                        <input
+                          className="m3-input"
+                          placeholder="Напр. Codex — личный"
+                          value={newHarnessName}
+                          onChange={(e) => setNewHarnessName(e.target.value)}
+                          required
+                          data-testid="new-harness-name-input"
+                        />
+                      </label>
+                    </div>
+                    <label className="harness-field">
+                      <span>Путь к бинарнику (необязательно — по умолчанию из PATH)</span>
+                      <input
+                        className="m3-input"
+                        placeholder={presetForKind(newHarnessKind).default_binary}
+                        value={newHarnessBinary}
+                        onChange={(e) => setNewHarnessBinary(e.target.value)}
+                      />
+                    </label>
+                    <div className="hud-muted" style={{ fontSize: 11 }}>
+                      Для каждого подключения ReTR создаёт отдельную изолированную папку профиля —
+                      вход/выход и сессии перевода никак не затрагивают работу CLI вне программы.
+                    </div>
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="m3-btn ghost sm"
+                        onClick={() => setNewHarnessOpen(false)}
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="submit"
+                        className="m3-btn primary sm"
+                        data-testid="new-harness-submit-btn"
+                      >
+                        Добавить подключение
+                      </button>
+                    </div>
+                  </form>
+                )}
+
                 <div className="bible-card">
-                  <strong>Изолированное подключение через ReTR MCP</strong>
+                  <strong>Изолированные профили и ReTR MCP</strong>
                   <div className="hud-muted" style={{ lineHeight: 1.5 }}>
-                    ReTR запускает официальные локальные CLI-бинарники с их собственной
-                    авторизацией и подключает к ним локальный MCP-сервер (Streamable HTTP с
-                    одноразовым Bearer-токеном). В строгом режиме встроенные файловые/shell-инструменты
-                    CLI отключены, рабочий каталог изолирован в <code>.retr/sandbox/</code>, а все
-                    правки проходят только через <code>stage_edits</code> и QA-проверки.
+                    Каждое подключение работает в собственной изолированной папке профиля ReTR
+                    (можно добавлять сколько угодно аккаунтов одного CLI). Вход, выход и сессии
+                    перевода не влияют на обычную работу CLI на вашем ПК.
                   </div>
                 </div>
 
                 {harnesses.length === 0 ? (
-                  <div className="hud-muted">
+                  <div className="hud-muted" data-testid="harnesses-empty">
                     {harnessesLoading
-                      ? "Сканирую PATH на наличие agy, opencode, claude, codex и pi…"
-                      : "Список harness'ов пуст. Нажмите «Обновить детекцию»."}
+                      ? "Проверяю подключения…"
+                      : "Внешние харнессы ещё не добавлены. Выберите провайдер выше или нажмите «+ Добавить»."}
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1313,6 +1494,10 @@ export function SettingsDrawer() {
                       const loaded = harnessModels[h.id] ?? [];
                       const isLoadingModels = Boolean(harnessModelsLoading[h.id]);
                       const loadErr = harnessModelsError[h.id] ?? null;
+                      const authUi = harnessAuthState[h.id];
+                      const authBadge = h.installed
+                        ? authStatusBadge(h.auth_status)
+                        : { label: "✕ Не установлен", cls: "err" as const };
                       const filteredModels = loaded.filter((m) => {
                         const q = harnessModelSearch.trim().toLowerCase();
                         if (!q) return true;
@@ -1325,7 +1510,7 @@ export function SettingsDrawer() {
                       return (
                         <div
                           key={h.id}
-                          className={`harness-card ${isActive ? "active" : ""}`}
+                          className={`harness-card ${isActive ? "active" : ""} ${h.installed ? "" : "unavailable"}`}
                           data-testid={`harness-card-${h.id}`}
                         >
                           <div className="hud-row">
@@ -1333,22 +1518,29 @@ export function SettingsDrawer() {
                               <button
                                 type="button"
                                 className={`badge ${isActive ? "ok" : ""}`}
+                                disabled={!h.installed && !isActive}
+                                title={
+                                  !h.installed
+                                    ? "Недоступно: CLI-программа не найдена на ПК"
+                                    : isActive
+                                      ? "Снять активность"
+                                      : "Сделать активным"
+                                }
                                 onClick={() => void setActiveHarness(isActive ? null : h.id)}
                                 data-testid={`harness-activate-${h.id}`}
                               >
-                                {isActive ? "✓ Активен" : "Выбрать"}
+                                {isActive ? "✓ Активен" : h.installed ? "Выбрать" : "Нерабочий"}
                               </button>
                               <strong>{h.name}</strong>
                               <span className="badge">{driverKindLabel(h.driver_kind)}</span>
-                              <span className={`badge ${h.installed ? "ok" : "warn"}`}>
-                                {h.installed
-                                  ? h.version
-                                    ? `Установлен (${h.version})`
-                                    : "Установлен"
-                                  : "Не найден"}
+                              {h.installed && h.version && (
+                                <span className="badge">v{h.version}</span>
+                              )}
+                              <span className={`badge ${authBadge.cls}`} data-testid={`harness-auth-badge-${h.id}`}>
+                                {authBadge.label}
                               </span>
                             </div>
-                            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                            <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
                               {h.installed && h.supports_model_listing && (
                                 <button
                                   type="button"
@@ -1372,8 +1564,95 @@ export function SettingsDrawer() {
                               >
                                 {isEditing ? "Скрыть" : "Настроить"}
                               </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                title="Удалить подключение и его изолированный профиль"
+                                onClick={() => void deleteHarness(h.id, true)}
+                                data-testid={`harness-delete-btn-${h.id}`}
+                              >
+                                <IconTrash size={13} />
+                              </button>
                             </div>
                           </div>
+
+                          {/* Account login / status row */}
+                          {h.installed ? (
+                            <div className="harness-auth-row">
+                              <span className="hud-muted" style={{ fontSize: 11, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {h.auth_account
+                                  ? `Аккаунт: ${h.auth_account}`
+                                  : h.auth_detail
+                                    ? h.auth_detail
+                                    : "Изолированный профиль ReTR"}
+                              </span>
+                              <div style={{ display: "inline-flex", gap: 5, alignItems: "center", flexShrink: 0 }}>
+                                {authUi?.running ? (
+                                  <button
+                                    type="button"
+                                    className="m3-btn danger sm"
+                                    onClick={() => void cancelHarnessLogin(h.id)}
+                                    data-testid={`harness-login-cancel-${h.id}`}
+                                  >
+                                    Отменить вход
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className={`m3-btn ${h.auth_status === "authenticated" ? "ghost" : "tonal"} sm`}
+                                    onClick={() => void loginHarness(h.id)}
+                                    data-testid={`harness-login-btn-${h.id}`}
+                                  >
+                                    {h.auth_status === "authenticated" ? "Сменить аккаунт" : "Войти в аккаунт"}
+                                  </button>
+                                )}
+                                {h.auth_status === "authenticated" && !authUi?.running && (
+                                  <button
+                                    type="button"
+                                    className="m3-btn ghost sm"
+                                    onClick={() => void logoutHarness(h.id)}
+                                    data-testid={`harness-logout-btn-${h.id}`}
+                                  >
+                                    Выйти
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="m3-btn ghost sm"
+                                  title="Проверить статус авторизации"
+                                  onClick={() => void checkHarnessAuth(h.id)}
+                                  data-testid={`harness-auth-check-${h.id}`}
+                                >
+                                  ↻
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="harness-unavail-note">
+                              CLI-программа не найдена на ПК.{" "}
+                              {h.install_hint || presetForKind(inferHarnessKind(h)).install_hint} —
+                              или укажите путь к бинарнику через «Настроить».
+                            </div>
+                          )}
+
+                          {authUi && (authUi.message || authUi.error || authUi.url) && (
+                            <div
+                              className={authUi.error ? "ep-status-err" : "ep-status-ok"}
+                              data-testid={`harness-auth-log-${h.id}`}
+                            >
+                              <div>{authUi.error ?? authUi.message}</div>
+                              {authUi.url && (
+                                <a
+                                  href={authUi.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{ color: "var(--primary)", wordBreak: "break-all" }}
+                                >
+                                  {authUi.url}
+                                </a>
+                              )}
+                            </div>
+                          )}
 
                           <div className="harness-path-row">
                             <span
@@ -1381,7 +1660,7 @@ export function SettingsDrawer() {
                               style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                               title={h.binary_path ?? "Не найден в PATH"}
                             >
-                              {h.binary_path ?? "Не найден в PATH — установите CLI или укажите путь вручную"}
+                              {h.binary_path ?? "Не найден в PATH"}
                             </span>
                             <div style={{ display: "inline-flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
                               <span className="hud-mono">
@@ -1434,7 +1713,7 @@ export function SettingsDrawer() {
                               ) : filteredModels.length === 0 ? (
                                 <div className="hud-muted">
                                   {loaded.length === 0
-                                    ? "CLI не вернул список моделей (возможно, требуется авторизация в CLI)."
+                                    ? "CLI не вернул список моделей (выполните вход в аккаунт выше)."
                                     : "Ничего не найдено по фильтру."}
                                 </div>
                               ) : (
@@ -1508,6 +1787,17 @@ export function SettingsDrawer() {
                               onSubmit={(e) => void handleSaveHarness(h, e)}
                               data-testid={`harness-form-${h.id}`}
                             >
+                              <label className="harness-field">
+                                <span>Название подключения</span>
+                                <input
+                                  className="m3-input"
+                                  placeholder="Например: Codex — основной"
+                                  value={hNameDraft}
+                                  onChange={(e) => setHNameDraft(e.target.value)}
+                                  required
+                                  data-testid={`harness-name-input-${h.id}`}
+                                />
+                              </label>
                               <div className="form-grid-2">
                                 <label className="harness-field">
                                   <span>Путь к бинарнику (необязательно)</span>
@@ -1562,7 +1852,7 @@ export function SettingsDrawer() {
                                   Отмена
                                 </button>
                                 <button type="submit" className="m3-btn primary sm">
-                                  Сохранить профиль
+                                  Сохранить подключение
                                 </button>
                               </div>
                             </form>

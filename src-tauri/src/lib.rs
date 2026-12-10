@@ -32,6 +32,8 @@ pub struct AppState {
     pub chat_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
     /// Токены отмены активных задач BatchEngine (Stage 3).
     pub batch_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
+    /// Токены отмены активных процессов входа в аккаунт внешних CLI harness'ов.
+    pub harness_auth_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     /// API-ключи: keyring в проде, память в тестах (ARCH §6.6).
     pub keys: Box<dyn keystore::KeyStore>,
     /// Кэш списков моделей: provider -> (момент, модели).
@@ -46,6 +48,9 @@ impl AppState {
     }
 
     pub fn with_key_store(config_dir: Option<PathBuf>, keys: Box<dyn keystore::KeyStore>) -> Self {
+        if let Some(ref dir) = config_dir {
+            retr_agent::set_harness_profiles_base_dir(dir.join("harness-profiles"));
+        }
         Self {
             session: Mutex::new(session::Session::new()),
             settings: Mutex::new(settings::SettingsStore::load(config_dir)),
@@ -53,6 +58,7 @@ impl AppState {
             retr: Mutex::new(None),
             chat_cancels: Mutex::new(HashMap::new()),
             batch_cancels: Mutex::new(HashMap::new()),
+            harness_auth_cancels: Mutex::new(HashMap::new()),
             keys,
             model_cache: Mutex::new(HashMap::new()),
             exiting: AtomicBool::new(false),
@@ -280,9 +286,14 @@ pub fn run() {
             commands::agent::retr_endpoint_probe_models_info,
             commands::agent::retr_harnesses_detect,
             commands::agent::retr_harness_upsert,
+            commands::agent::retr_harness_delete,
             commands::agent::retr_harness_set_active,
             commands::agent::retr_harness_list_models,
             commands::agent::retr_harness_quotas,
+            commands::agent::retr_harness_auth_check,
+            commands::agent::retr_harness_auth_login,
+            commands::agent::retr_harness_auth_cancel,
+            commands::agent::retr_harness_auth_logout,
             commands::agent::retr_resolve_qa_issue,
             commands::agent::retr_clear_qa_resolution,
             commands::agent::retr_list_qa_rules,

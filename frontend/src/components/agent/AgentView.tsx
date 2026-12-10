@@ -563,16 +563,26 @@ export function AgentView() {
                     <span>Бесплатный TM pre-fill (100% совпадения до LLM)</span>
                   </label>
 
-                  {activeHarnessId &&
-                    ["claude_code", "codex", "antigravity"].includes(activeHarnessId) &&
-                    ov.untranslated_count > 300 && (
-                      <div className="batch-pop-warn">
-                        Выбран подписочный CLI (
-                        {harnesses.find((h) => h.id === activeHarnessId)?.name ?? activeHarnessId}).
-                        Для массового перевода {ov.untranslated_count} строк рекомендуем API Endpoint,
-                        чтобы избежать лимитов подписки.
-                      </div>
-                    )}
+                  {(() => {
+                    const activeH = activeHarnessId
+                      ? harnesses.find((h) => h.id === activeHarnessId)
+                      : null;
+                    const kind = activeH?.kind ?? activeHarnessId ?? "";
+                    if (
+                      activeH &&
+                      ["claude_code", "codex", "antigravity"].includes(kind) &&
+                      ov.untranslated_count > 300
+                    ) {
+                      return (
+                        <div className="batch-pop-warn">
+                          Выбран подписочный CLI ({activeH.name}). Для массового перевода{" "}
+                          {ov.untranslated_count} строк рекомендуем API Endpoint, чтобы избежать
+                          лимитов подписки.
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
 
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                     <button

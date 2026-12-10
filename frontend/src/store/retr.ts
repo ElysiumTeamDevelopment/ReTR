@@ -17,8 +17,11 @@ import type {
   EntryFilter,
   EntryRow,
   GlossaryTermInput,
+  HarnessAuthEvent,
+  HarnessAuthInfo,
   HarnessDetectedInfo,
   HarnessModelInfo,
+  HarnessPresetInfo,
   HarnessProfile,
   HarnessQuotaInfo,
   JobFinishedPayload,
@@ -171,8 +174,9 @@ interface RetrState {
   endpointModelLimits: Record<string, Record<string, number>>;
   endpointModelsLoading: Record<string, boolean>;
   endpointModelsError: Record<string, string | null>;
-  // Stage 4A: External CLI/ACP Harnesses
+  // Stage 4A: External CLI/ACP Harnesses (multi-account isolated instances)
   harnesses: HarnessDetectedInfo[];
+  harnessPresets: HarnessPresetInfo[];
   activeHarnessId: string | null;
   harnessesLoading: boolean;
   harnessModels: Record<string, HarnessModelInfo[]>;
@@ -180,6 +184,11 @@ interface RetrState {
   harnessModelsError: Record<string, string | null>;
   harnessQuotas: HarnessQuotaInfo[];
   harnessQuotasLoading: boolean;
+  harnessAuthState: Record<
+    string,
+    { running: boolean; message?: string | null; url?: string | null; error?: string | null }
+  >;
+  onboardingOpen: boolean;
   selectedModel: string;
   selectedReasoning: ReasoningMode;
   compactingSessionId: number | null;
@@ -199,6 +208,7 @@ interface RetrState {
   toggleHud: () => void;
   setBibleDrawerOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setOnboardingOpen: (open: boolean) => void;
   setWorkbenchTab: (tab: WorkbenchTab) => void;
   setInspectorOpen: (open: boolean) => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
@@ -279,6 +289,12 @@ interface RetrState {
   loadHarnesses: () => Promise<void>;
   setActiveHarness: (id: string | null) => Promise<void>;
   upsertHarness: (profile: HarnessProfile, opts?: { silent?: boolean }) => Promise<boolean>;
+  deleteHarness: (id: string, wipeProfileData?: boolean) => Promise<boolean>;
+  checkHarnessAuth: (id: string) => Promise<HarnessAuthInfo | null>;
+  loginHarness: (id: string, provider?: string | null) => Promise<void>;
+  cancelHarnessLogin: (id: string) => Promise<void>;
+  logoutHarness: (id: string) => Promise<void>;
+  handleHarnessAuthEvent: (ev: HarnessAuthEvent) => void;
   fetchHarnessModels: (id: string, opts?: { silent?: boolean }) => Promise<HarnessModelInfo[]>;
   loadHarnessQuotas: () => Promise<void>;
   setHarnessDefaultModel: (id: string, model: string) => Promise<boolean>;
@@ -381,6 +397,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   endpointModelsLoading: {},
   endpointModelsError: {},
   harnesses: [],
+  harnessPresets: [],
   activeHarnessId: null,
   harnessesLoading: false,
   harnessModels: {},
@@ -388,6 +405,8 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   harnessModelsError: {},
   harnessQuotas: [],
   harnessQuotasLoading: false,
+  harnessAuthState: {},
+  onboardingOpen: false,
   selectedModel: "",
   selectedReasoning: "auto",
   compactingSessionId: null,
@@ -423,6 +442,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
   },
 
   setSettingsOpen: (open) => set({ settingsOpen: open, hudOpen: false }),
+  setOnboardingOpen: (open) => set({ onboardingOpen: open, hudOpen: false }),
 
   setWorkbenchTab: (tab) => {
     set({ workbenchTab: tab });
@@ -1435,6 +1455,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
       set((s) => ({
         harnesses: res.harnesses,
+        harnessPresets: res.presets ?? s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         harnessesLoading: false,
         selectedModel: activeH ? activeH.default_model : s.selectedModel,
@@ -1456,6 +1477,15 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
 
   setActiveHarness: async (id) => {
     const prev = get().harnesses.find((h) => h.id === id) ?? null;
+    if (id !== null && prev && !prev.installed) {
+      useUiStore
+        .getState()
+        .pushToast(
+          "error",
+          `CLI для «${prev.name}» не установлен на ПК — установите программу или укажите путь к бинарнику в Настройках.`,
+        );
+      return;
+    }
     if (id !== null && prev) {
       set({
         activeHarnessId: id,
@@ -1476,6 +1506,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
       set((s) => ({
         harnesses: res.harnesses,
+        harnessPresets: res.presets ?? s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         selectedModel: activeH ? activeH.default_model : s.selectedModel,
         selectedReasoning: activeH ? activeH.reasoning : s.selectedReasoning,
@@ -1499,6 +1530,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       const res = await api.retrHarnessUpsert(profile);
       set((s) => ({
         harnesses: res.harnesses,
+        harnessPresets: res.presets ?? s.harnessPresets,
         activeHarnessId: res.active_harness_id,
         selectedModel:
           s.activeHarnessId === profile.id ? profile.default_model : s.selectedModel,
@@ -1506,12 +1538,212 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
           s.activeHarnessId === profile.id ? profile.reasoning : s.selectedReasoning,
       }));
       if (!opts?.silent) {
-        useUiStore.getState().pushToast("info", `Профиль «${profile.name}» сохранён`);
+        useUiStore.getState().pushToast("info", `Подключение «${profile.name}» сохранено`);
       }
       return true;
     } catch (e) {
       useUiStore.getState().pushToast("error", errMsg(e));
       return false;
+    }
+  },
+
+  deleteHarness: async (id, wipeProfileData = true) => {
+    try {
+      const target = get().harnesses.find((h) => h.id === id);
+      const res = await api.retrHarnessDelete(id, wipeProfileData);
+      set((s) => {
+        const nextModels = { ...s.harnessModels };
+        delete nextModels[id];
+        const nextAuth = { ...s.harnessAuthState };
+        delete nextAuth[id];
+        const activeH = res.harnesses.find((h) => h.id === res.active_harness_id) ?? null;
+        const activeEp =
+          s.endpoints.find((e) => e.id === s.activeEndpointId) ?? s.endpoints[0] ?? null;
+        return {
+          harnesses: res.harnesses,
+          harnessPresets: res.presets ?? s.harnessPresets,
+          activeHarnessId: res.active_harness_id,
+          harnessModels: nextModels,
+          harnessAuthState: nextAuth,
+          harnessQuotas: s.harnessQuotas.filter((q) => q.harness_id !== id),
+          selectedModel: activeH
+            ? activeH.default_model
+            : s.activeHarnessId === id
+              ? (activeEp?.default_model ?? "")
+              : s.selectedModel,
+          selectedReasoning: activeH
+            ? activeH.reasoning
+            : s.activeHarnessId === id
+              ? (activeEp?.reasoning ?? "auto")
+              : s.selectedReasoning,
+        };
+      });
+      useUiStore
+        .getState()
+        .pushToast("info", `Подключение «${target?.name ?? id}» удалено`);
+      return true;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return false;
+    }
+  },
+
+  checkHarnessAuth: async (id) => {
+    if (typeof api.retrHarnessAuthCheck !== "function") return null;
+    try {
+      const auth = await api.retrHarnessAuthCheck(id);
+      set((s) => ({
+        harnesses: s.harnesses.map((h) =>
+          h.id === id
+            ? {
+                ...h,
+                auth_status: auth.status,
+                auth_account: auth.account ?? null,
+                auth_detail: auth.detail ?? null,
+              }
+            : h,
+        ),
+      }));
+      if (auth.status === "authenticated") {
+        void get().fetchHarnessModels(id, { silent: true });
+        void get().loadHarnessQuotas();
+      }
+      return auth;
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+      return null;
+    }
+  },
+
+  loginHarness: async (id, provider) => {
+    set((s) => ({
+      harnessAuthState: {
+        ...s.harnessAuthState,
+        [id]: { running: true, message: "Запуск входа…", url: null, error: null },
+      },
+    }));
+    try {
+      await api.retrHarnessAuthLogin(id, provider);
+    } catch (e) {
+      const msg = errMsg(e);
+      set((s) => ({
+        harnessAuthState: {
+          ...s.harnessAuthState,
+          [id]: { running: false, message: null, url: null, error: msg },
+        },
+      }));
+      useUiStore.getState().pushToast("error", msg);
+    }
+  },
+
+  cancelHarnessLogin: async (id) => {
+    try {
+      await api.retrHarnessAuthCancel(id);
+    } catch {
+      /* noop */
+    }
+    set((s) => ({
+      harnessAuthState: {
+        ...s.harnessAuthState,
+        [id]: { running: false, message: "Вход отменён", url: null, error: null },
+      },
+    }));
+  },
+
+  logoutHarness: async (id) => {
+    try {
+      const auth = await api.retrHarnessAuthLogout(id);
+      set((s) => ({
+        harnesses: s.harnesses.map((h) =>
+          h.id === id
+            ? {
+                ...h,
+                auth_status: auth.status,
+                auth_account: auth.account ?? null,
+                auth_detail: auth.detail ?? null,
+              }
+            : h,
+        ),
+        harnessAuthState: {
+          ...s.harnessAuthState,
+          [id]: { running: false, message: "Выполнен выход из аккаунта", url: null, error: null },
+        },
+        harnessQuotas: s.harnessQuotas.filter((q) => q.harness_id !== id),
+      }));
+      useUiStore.getState().pushToast("info", "Выход из изолированного профиля выполнен");
+    } catch (e) {
+      useUiStore.getState().pushToast("error", errMsg(e));
+    }
+  },
+
+  handleHarnessAuthEvent: (ev) => {
+    const id = ev.harness_id;
+    if (ev.state === "running" || ev.state === "output") {
+      set((s) => {
+        const prev = s.harnessAuthState[id];
+        return {
+          harnessAuthState: {
+            ...s.harnessAuthState,
+            [id]: {
+              running: true,
+              message: ev.message ?? prev?.message ?? null,
+              url: ev.url ?? prev?.url ?? null,
+              error: null,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    if (ev.state === "done") {
+      const auth = ev.auth;
+      set((s) => ({
+        harnessAuthState: {
+          ...s.harnessAuthState,
+          [id]: {
+            running: false,
+            message:
+              auth?.status === "authenticated"
+                ? `Авторизован${auth.account ? `: ${auth.account}` : ""}`
+                : (ev.message ?? "Завершено"),
+            url: null,
+            error: null,
+          },
+        },
+        harnesses: auth
+          ? s.harnesses.map((h) =>
+              h.id === id
+                ? {
+                    ...h,
+                    auth_status: auth.status,
+                    auth_account: auth.account ?? null,
+                    auth_detail: auth.detail ?? null,
+                  }
+                : h,
+            )
+          : s.harnesses,
+      }));
+      if (auth?.status === "authenticated") {
+        useUiStore.getState().pushToast("info", "Вход в аккаунт выполнен");
+        void get().fetchHarnessModels(id, { silent: true });
+        void get().loadHarnessQuotas();
+      }
+      return;
+    }
+
+    if (ev.state === "error") {
+      set((s) => ({
+        harnessAuthState: {
+          ...s.harnessAuthState,
+          [id]: {
+            running: false,
+            message: null,
+            url: null,
+            error: ev.message ?? "Ошибка входа",
+          },
+        },
+      }));
     }
   },
 
@@ -1567,6 +1799,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       {
         id: h.id,
         name: h.name,
+        kind: h.kind ?? null,
         driver_kind: h.driver_kind,
         binary_override: h.binary_override,
         default_model: trimmed,
@@ -1589,6 +1822,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       {
         id: h.id,
         name: h.name,
+        kind: h.kind ?? null,
         driver_kind: h.driver_kind,
         binary_override: h.binary_override,
         default_model: h.default_model,
@@ -1615,6 +1849,7 @@ export const useRetrStore = create<RetrState>()((set, get) => ({
       {
         id: h.id,
         name: h.name,
+        kind: h.kind ?? null,
         driver_kind: h.driver_kind,
         binary_override: h.binary_override,
         default_model: trimmed,

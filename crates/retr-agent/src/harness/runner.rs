@@ -17,9 +17,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{
-    build_cli_command, detect_unauthorized_disk_edits, prepare_sandbox_dir,
-    read_codex_rollout_telemetry, record_live_harness_quota, resolve_harness_binary,
-    resolve_harness_model_context_limit, HarnessProfile, HarnessQuotaInfo, QuotaWindow,
+    build_profile_cli_command, detect_unauthorized_disk_edits, prepare_sandbox_dir,
+    read_codex_rollout_telemetry_for_profile, record_live_harness_quota, resolve_harness_binary,
+    resolve_harness_model_context_limit, HarnessKind, HarnessProfile, HarnessQuotaInfo,
+    QuotaWindow,
 };
 use crate::prompts::SYSTEM_PROMPT_TRANSLATOR;
 use crate::{AgentError, AgentEvent, DriverKind, EntryAttachment};
@@ -40,6 +41,8 @@ pub struct HarnessTurnOutput {
 
 struct TurnAccumulator<'a> {
     session_id: i64,
+    profile_id: String,
+    profile_name: String,
     events_tx: &'a mpsc::Sender<AgentEvent>,
     final_text: String,
     timeline_blocks: Vec<Value>,
@@ -55,6 +58,8 @@ impl<'a> TurnAccumulator<'a> {
     fn new(session_id: i64, events_tx: &'a mpsc::Sender<AgentEvent>) -> Self {
         Self {
             session_id,
+            profile_id: "claude_code".to_string(),
+            profile_name: "Claude Code".to_string(),
             events_tx,
             final_text: String::new(),
             timeline_blocks: Vec::new(),
@@ -65,6 +70,12 @@ impl<'a> TurnAccumulator<'a> {
             context_used: None,
             context_limit: 200_000,
         }
+    }
+
+    fn with_profile(mut self, id: impl Into<String>, name: impl Into<String>) -> Self {
+        self.profile_id = id.into();
+        self.profile_name = name.into();
+        self
     }
 
     async fn push_text(&mut self, delta: &str) {
@@ -489,7 +500,8 @@ impl ExternalHarnessRunner {
             .map_err(|e| AgentError::Other(format!("не удалось запустить ReTR MCP HTTP: {e}")))?;
 
         let started = Instant::now();
-        let mut acc = TurnAccumulator::new(session_id, events_tx);
+        let mut acc =
+            TurnAccumulator::new(session_id, events_tx).with_profile(&profile.id, &profile.name);
         if let Some(lim) = resolve_harness_model_context_limit(
             profile,
             model_override.unwrap_or(profile.default_model.as_str()),
@@ -573,7 +585,10 @@ impl ExternalHarnessRunner {
         // Для Codex подтягиваем точный `last_token_usage` и `model_context_window` из локального rollout-лога,
         // чтобы контекстное окно показывало реальное заполнение, а не сумму всех промежуточных tool-шагов.
         if profile.driver_kind == DriverKind::Codex {
-            if let Some(tel) = read_codex_rollout_telemetry(acc.external_session_id.as_deref()) {
+            if let Some(tel) = read_codex_rollout_telemetry_for_profile(
+                profile,
+                acc.external_session_id.as_deref(),
+            ) {
                 if let Some(last_ctx) = tel.last_context_tokens {
                     acc.context_used = Some(last_ctx);
                 }
@@ -618,7 +633,7 @@ async fn run_acp_turn(
     cancel: CancellationToken,
 ) -> Result<(), AgentError> {
     let mut args = vec!["acp".to_string()];
-    if profile.id == "antigravity" {
+    if profile.resolved_kind() == HarnessKind::Antigravity {
         args.push("--stdio".to_string());
         if profile.strict_isolation {
             args.push("--sandbox".to_string());
@@ -626,7 +641,7 @@ async fn run_acp_turn(
     }
     args.extend(profile.extra_args.iter().cloned());
 
-    let mut cmd = build_cli_command(binary, &args);
+    let mut cmd = build_profile_cli_command(binary, profile, &args);
     cmd.current_dir(sandbox_dir);
     let mut child = cmd.spawn().map_err(|e| {
         AgentError::Other(format!("не удалось запустить {} acp: {e}", profile.name))
@@ -791,7 +806,7 @@ async fn run_acp_turn(
         .await;
     }
 
-    if reasoning != Reasoning::Auto && profile.id != "antigravity" {
+    if reasoning != Reasoning::Auto && profile.resolved_kind() != HarnessKind::Antigravity {
         if let Some(effort) = map_codex_reasoning_effort(reasoning) {
             let req_id = next_id;
             next_id += 1;
@@ -1155,7 +1170,7 @@ async fn run_claude_turn(
     }
     args.extend(profile.extra_args.iter().cloned());
 
-    let mut cmd = build_cli_command(binary, &args);
+    let mut cmd = build_profile_cli_command(binary, profile, &args);
     cmd.current_dir(sandbox_dir);
     let mut child = cmd
         .spawn()
@@ -1346,8 +1361,8 @@ async fn parse_claude_stream_event(
                     other => other.replace('_', " "),
                 };
                 record_live_harness_quota(HarnessQuotaInfo {
-                    harness_id: "claude_code".into(),
-                    harness_name: "Claude Code".into(),
+                    harness_id: acc.profile_id.clone(),
+                    harness_name: acc.profile_name.clone(),
                     plan: None,
                     windows: vec![QuotaWindow {
                         label,
@@ -1486,7 +1501,7 @@ async fn run_codex_turn(
             )
         };
 
-    let mut cmd = build_cli_command(binary, &args);
+    let mut cmd = build_profile_cli_command(binary, profile, &args);
     cmd.current_dir(sandbox_dir);
     let mut child = cmd
         .spawn()
@@ -1724,7 +1739,7 @@ async fn run_pi_turn(
     args.push("--".to_string());
     args.push(prompt.to_string());
 
-    let mut cmd = build_cli_command(binary, &args);
+    let mut cmd = build_profile_cli_command(binary, profile, &args);
     cmd.stdin(std::process::Stdio::null());
     cmd.current_dir(sandbox_dir);
     let mut child = cmd

@@ -225,6 +225,7 @@ export interface Settings {
   subagent_fast_slot?: ModelSlot;
   subagent_strong_slot?: ModelSlot;
   subagent_allow_model_override?: boolean;
+  onboarding_completed?: boolean;
   check_updates_on_start: boolean;
   crash_reports: boolean;
   recent_projects: RecentProjectEntry[];
@@ -670,9 +671,44 @@ export interface EndpointsListOk {
 
 export type DriverKind = "builtin_api" | "acp" | "claude_code" | "codex" | "pi_rpc";
 
+export type HarnessKind = "antigravity" | "opencode" | "claude_code" | "codex" | "pi";
+
+export type HarnessAuthStatus =
+  | "not_installed"
+  | "authenticated"
+  | "unauthenticated"
+  | "unknown";
+
+export interface HarnessAuthInfo {
+  status: HarnessAuthStatus;
+  account?: string | null;
+  detail?: string | null;
+}
+
+export interface HarnessPresetInfo {
+  kind: HarnessKind;
+  driver_kind: DriverKind;
+  default_name: string;
+  default_binary: string;
+  install_hint: string;
+  login_mode: string;
+  installed: boolean;
+  binary_path: string | null;
+  version: string | null;
+}
+
+export interface HarnessAuthEvent {
+  harness_id: string;
+  state: "running" | "output" | "done" | "error" | string;
+  message?: string | null;
+  url?: string | null;
+  auth?: HarnessAuthInfo | null;
+}
+
 export interface HarnessProfile {
   id: string;
   name: string;
+  kind?: HarnessKind | null;
   driver_kind: DriverKind;
   binary_override?: string | null;
   default_model: string;
@@ -684,10 +720,17 @@ export interface HarnessProfile {
 export interface HarnessDetectedInfo {
   id: string;
   name: string;
+  kind?: HarnessKind;
   driver_kind: DriverKind;
   installed: boolean;
   binary_path: string | null;
   version: string | null;
+  auth_status?: HarnessAuthStatus;
+  auth_account?: string | null;
+  auth_detail?: string | null;
+  install_hint?: string;
+  login_mode?: string;
+  profile_dir?: string;
   default_model: string;
   reasoning: ReasoningMode;
   extra_args: string[];
@@ -715,6 +758,7 @@ export interface HarnessModelInfo {
 
 export interface HarnessesListOk {
   harnesses: HarnessDetectedInfo[];
+  presets?: HarnessPresetInfo[];
   active_harness_id: string | null;
 }
 

@@ -87,9 +87,14 @@ const apiMocks = vi.hoisted(() => ({
   retrEndpointProbeModels: vi.fn(),
   retrHarnessesDetect: vi.fn(),
   retrHarnessUpsert: vi.fn(),
+  retrHarnessDelete: vi.fn(),
   retrHarnessSetActive: vi.fn(),
   retrHarnessListModels: vi.fn(),
   retrHarnessQuotas: vi.fn(),
+  retrHarnessAuthCheck: vi.fn(),
+  retrHarnessAuthLogin: vi.fn(),
+  retrHarnessAuthCancel: vi.fn(),
+  retrHarnessAuthLogout: vi.fn(),
   retrListSessions: vi.fn(),
   retrCreateSession: vi.fn(),
   retrRenameSession: vi.fn(),
@@ -123,6 +128,7 @@ vi.mock("./api/events", () => ({
   onJobProgress: vi.fn(async () => () => undefined),
   onJobFinished: vi.fn(async () => () => undefined),
   onAgentEvent: vi.fn(async () => () => undefined),
+  onHarnessAuthEvent: vi.fn(async () => () => undefined),
 }));
 
 vi.mock("./api/dialogs", () => ({
@@ -174,18 +180,30 @@ beforeEach(() => {
   apiMocks.retrEndpointProbeModels.mockResolvedValue([]);
   apiMocks.retrHarnessesDetect.mockResolvedValue({
     harnesses: [],
+    presets: [],
     active_harness_id: null,
   });
   apiMocks.retrHarnessUpsert.mockResolvedValue({
     harnesses: [],
+    presets: [],
+    active_harness_id: null,
+  });
+  apiMocks.retrHarnessDelete.mockResolvedValue({
+    harnesses: [],
+    presets: [],
     active_harness_id: null,
   });
   apiMocks.retrHarnessSetActive.mockResolvedValue({
     harnesses: [],
+    presets: [],
     active_harness_id: null,
   });
   apiMocks.retrHarnessListModels.mockResolvedValue([]);
   apiMocks.retrHarnessQuotas.mockResolvedValue([]);
+  apiMocks.retrHarnessAuthCheck.mockResolvedValue({ status: "unauthenticated" });
+  apiMocks.retrHarnessAuthLogin.mockResolvedValue(undefined);
+  apiMocks.retrHarnessAuthCancel.mockResolvedValue(true);
+  apiMocks.retrHarnessAuthLogout.mockResolvedValue({ status: "unauthenticated" });
   apiMocks.retrAgentSend.mockResolvedValue(undefined);
   apiMocks.retrListSessions.mockResolvedValue([
     {
@@ -962,5 +980,189 @@ describe("App (Stage 2 Compact M3)", () => {
       endpoint_id: null,
       model: "gpt-6.2-sol",
     });
+  });
+
+  it("supports custom-named harness CRUD, unavailable uninstalled cards, and account login", async () => {
+    const installedCodex = {
+      id: "codex-work",
+      name: "Codex Рабочий",
+      kind: "codex" as const,
+      driver_kind: "codex" as const,
+      installed: true,
+      binary_path: "C:/scoop/shims/codex.exe",
+      version: "0.174.0",
+      auth_status: "unauthenticated" as const,
+      default_model: "",
+      reasoning: "auto" as const,
+      extra_args: [],
+      strict_isolation: true,
+      binary_override: null,
+      supports_model_listing: true,
+    };
+    const missingClaude = {
+      id: "claude-missing",
+      name: "Claude Личный",
+      kind: "claude_code" as const,
+      driver_kind: "claude_code" as const,
+      installed: false,
+      binary_path: null,
+      version: null,
+      auth_status: "not_installed" as const,
+      default_model: "",
+      reasoning: "auto" as const,
+      extra_args: [],
+      strict_isolation: true,
+      binary_override: null,
+      supports_model_listing: true,
+    };
+
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [installedCodex, missingClaude],
+      presets: [],
+      active_harness_id: null,
+    });
+    apiMocks.retrHarnessUpsert.mockImplementation(async (profile) => ({
+      harnesses: [
+        installedCodex,
+        missingClaude,
+        {
+          ...installedCodex,
+          id: profile.id,
+          name: profile.name,
+          kind: profile.kind ?? "codex",
+        },
+      ],
+      presets: [],
+      active_harness_id: null,
+    }));
+    apiMocks.retrHarnessDelete.mockResolvedValue({
+      harnesses: [installedCodex],
+      presets: [],
+      active_harness_id: null,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("settings-toggle-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    await waitFor(() => expect(screen.getByTestId("settings-tab-harnesses")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+
+    // Uninstalled harness remains visible as unavailable & activate button is disabled
+    await waitFor(() => expect(screen.getByTestId("harness-card-claude-missing")).toBeInTheDocument());
+    expect(screen.getByTestId("harness-card-claude-missing").className).toContain("unavailable");
+    expect(screen.getByTestId("harness-activate-claude-missing")).toBeDisabled();
+
+    // Add a new custom-named connection
+    fireEvent.click(screen.getByTestId("add-harness-preset-codex"));
+    const nameInput = screen.getByTestId("new-harness-name-input");
+    fireEvent.change(nameInput, { target: { value: "Codex Запасной" } });
+    fireEvent.click(screen.getByTestId("new-harness-submit-btn"));
+    await waitFor(() => expect(apiMocks.retrHarnessUpsert).toHaveBeenCalled());
+    expect(apiMocks.retrHarnessUpsert.mock.calls[0]?.[0]).toMatchObject({
+      name: "Codex Запасной",
+      kind: "codex",
+    });
+
+    // Trigger account login on installed connection
+    fireEvent.click(screen.getByTestId("harness-login-btn-codex-work"));
+    await waitFor(() => expect(apiMocks.retrHarnessAuthLogin).toHaveBeenCalledWith("codex-work", undefined));
+
+    // Delete unavailable connection
+    fireEvent.click(screen.getByTestId("harness-delete-btn-claude-missing"));
+    await waitFor(() => expect(apiMocks.retrHarnessDelete).toHaveBeenCalledWith("claude-missing", true));
+  });
+
+  it("opens OnboardingWizard on first launch (onboarding_completed=false) and saves completion", async () => {
+    useRetrStore.setState({ onboardingOpen: false });
+    apiMocks.settingsGet.mockResolvedValue({
+      settings: { ...defaultSettings, onboarding_completed: false },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("onboarding-wizard")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+    fireEvent.click(screen.getByTestId("onboarding-finish-btn"));
+
+    await waitFor(() => expect(apiMocks.settingsSet).toHaveBeenCalled());
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({ onboarding_completed: true });
+    await waitFor(() => expect(screen.queryByTestId("onboarding-wizard")).not.toBeInTheDocument());
+  });
+
+  it("displays the subagent's actual running model and provider in ModelPickerPopover", async () => {
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [
+        {
+          id: "codex-work",
+          name: "Codex Рабочий",
+          kind: "codex",
+          driver_kind: "codex",
+          installed: true,
+          binary_path: "C:/scoop/shims/codex.exe",
+          version: "0.174.0",
+          auth_status: "authenticated",
+          default_model: "gpt-6.2-sol",
+          reasoning: "low",
+          extra_args: [],
+          strict_isolation: true,
+          binary_override: null,
+          supports_model_listing: true,
+        },
+      ],
+      presets: [],
+      active_harness_id: null,
+    });
+    apiMocks.retrListSessions.mockResolvedValue([
+      {
+        id: 1,
+        title: "Основная сессия",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: "ep1",
+        model: "gemini-2.5-flash",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 128000,
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      {
+        id: 42,
+        title: "Вычитка сцены 1",
+        kind: "subagent",
+        parent_session_id: 1,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "codex",
+        profile_id: "codex-work",
+        model: "gpt-6.2-sol",
+        external_session_id: null,
+        status: "running",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 500000,
+        created_at: 1001,
+        updated_at: 1001,
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Вычитка сцены 1/)).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/Вычитка сцены 1/));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-subagent-display")).toBeInTheDocument(),
+    );
+    const badge = screen.getByTestId("agent-model-picker-subagent-display");
+    expect(badge).toBeDisabled();
+    expect(badge.textContent).toContain("Codex Рабочий");
+    expect(badge.textContent).toContain("gpt-6.2-sol");
   });
 });

@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use retr_project::ProjectDb;
 use rpy_ai::Reasoning;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::DriverKind;
 
@@ -23,11 +25,156 @@ fn default_true() -> bool {
     true
 }
 
-/// Сохранённый профиль внешнего CLI/ACP harness'а (`Settings.external_harnesses`).
+/// Поддерживаемый тип внешнего CLI/ACP harness'а (не зависит от пользовательского `id` или имени аккаунта).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Antigravity,
+    Opencode,
+    ClaudeCode,
+    Codex,
+    Pi,
+}
+
+impl HarnessKind {
+    pub fn all() -> &'static [HarnessKind] {
+        &[
+            HarnessKind::Antigravity,
+            HarnessKind::Opencode,
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Pi,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HarnessKind::Antigravity => "antigravity",
+            HarnessKind::Opencode => "opencode",
+            HarnessKind::ClaudeCode => "claude_code",
+            HarnessKind::Codex => "codex",
+            HarnessKind::Pi => "pi",
+        }
+    }
+
+    pub fn default_driver_kind(self) -> DriverKind {
+        match self {
+            HarnessKind::Antigravity | HarnessKind::Opencode => DriverKind::Acp,
+            HarnessKind::ClaudeCode => DriverKind::ClaudeCode,
+            HarnessKind::Codex => DriverKind::Codex,
+            HarnessKind::Pi => DriverKind::PiRpc,
+        }
+    }
+
+    pub fn default_name(self) -> &'static str {
+        match self {
+            HarnessKind::Antigravity => "Antigravity (agy)",
+            HarnessKind::Opencode => "OpenCode (ACP)",
+            HarnessKind::ClaudeCode => "Claude Code",
+            HarnessKind::Codex => "OpenAI Codex",
+            HarnessKind::Pi => "pi (Coding Agent)",
+        }
+    }
+
+    pub fn default_binary(self) -> &'static str {
+        match self {
+            HarnessKind::Antigravity => "agy",
+            HarnessKind::Opencode => "opencode",
+            HarnessKind::ClaudeCode => "claude",
+            HarnessKind::Codex => "codex",
+            HarnessKind::Pi => "pi",
+        }
+    }
+
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            HarnessKind::Antigravity => "Установите Antigravity CLI (`agy`) и добавьте его в PATH",
+            HarnessKind::Opencode => "Установите OpenCode CLI (`opencode`) и добавьте его в PATH",
+            HarnessKind::ClaudeCode => "npm i -g @anthropic-ai/claude-code",
+            HarnessKind::Codex => "npm i -g @openai/codex",
+            HarnessKind::Pi => "npm i -g @earendil-works/pi-coding-agent",
+        }
+    }
+
+    /// `"oauth"` — браузерный OAuth прямо из ReTR; `"interactive"` — интерактивный TUI-мастер в терминале.
+    pub fn login_mode(self) -> &'static str {
+        match self {
+            HarnessKind::Antigravity | HarnessKind::ClaudeCode | HarnessKind::Codex => "oauth",
+            HarnessKind::Opencode | HarnessKind::Pi => "interactive",
+        }
+    }
+
+    /// Обратно-совместимое определение `HarnessKind` для старых профилей без поля `kind`.
+    pub fn infer(id: &str, driver_kind: DriverKind) -> Self {
+        let lower = id.trim().to_ascii_lowercase();
+        if lower == "antigravity" || lower.starts_with("antigravity-") || lower.starts_with("agy") {
+            return HarnessKind::Antigravity;
+        }
+        if lower == "opencode" || lower.starts_with("opencode-") {
+            return HarnessKind::Opencode;
+        }
+        if lower == "claude_code" || lower.starts_with("claude") {
+            return HarnessKind::ClaudeCode;
+        }
+        if lower == "codex" || lower.starts_with("codex-") {
+            return HarnessKind::Codex;
+        }
+        if lower == "pi" || lower.starts_with("pi-") {
+            return HarnessKind::Pi;
+        }
+        match driver_kind {
+            DriverKind::Acp => HarnessKind::Opencode,
+            DriverKind::ClaudeCode => HarnessKind::ClaudeCode,
+            DriverKind::Codex => HarnessKind::Codex,
+            DriverKind::PiRpc => HarnessKind::Pi,
+            DriverKind::BuiltinApi => HarnessKind::Opencode,
+        }
+    }
+}
+
+/// Статус авторизации изолированного профиля harness'а.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAuthStatus {
+    NotInstalled,
+    Authenticated,
+    Unauthenticated,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessAuthInfo {
+    pub status: HarnessAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Информация о доступности каждого из 5 пресетов CLI на машине (для Onboarding и кнопки «+ Добавить»).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessPresetInfo {
+    pub kind: HarnessKind,
+    pub driver_kind: DriverKind,
+    pub default_name: String,
+    pub default_binary: String,
+    pub install_hint: String,
+    pub login_mode: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Сохранённый профиль (экземпляр/аккаунт) внешнего CLI/ACP harness'а (`Settings.external_harnesses`).
+/// Каждый экземпляр работает строго в собственной изолированной директории `<app_config>/harness-profiles/<id>/`,
+/// не затрагивая обычную работу CLI вне ReTR.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessProfile {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HarnessKind>,
     pub driver_kind: DriverKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_override: Option<String>,
@@ -39,6 +186,27 @@ pub struct HarnessProfile {
     pub extra_args: Vec<String>,
     #[serde(default = "default_true")]
     pub strict_isolation: bool,
+}
+
+impl HarnessProfile {
+    pub fn resolved_kind(&self) -> HarnessKind {
+        self.kind
+            .unwrap_or_else(|| HarnessKind::infer(&self.id, self.driver_kind))
+    }
+
+    pub fn from_kind(kind: HarnessKind, id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            kind: Some(kind),
+            driver_kind: kind.default_driver_kind(),
+            binary_override: None,
+            default_model: String::new(),
+            reasoning: Reasoning::Auto,
+            extra_args: Vec::new(),
+            strict_isolation: true,
+        }
+    }
 }
 
 /// Вариант уровня размышлений, поддерживаемый конкретной моделью внешнего harness'а.
@@ -89,15 +257,24 @@ impl HarnessModelInfo {
     }
 }
 
-/// Результат автодетекта harness'а для фронтенда (Настройки → Внешние Harness'ы и 3-колоночный селектор).
+/// Результат автодетекта и проверки статуса конкретного экземпляра harness'а для фронтенда.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessDetectedInfo {
     pub id: String,
     pub name: String,
+    pub kind: HarnessKind,
     pub driver_kind: DriverKind,
     pub installed: bool,
     pub binary_path: Option<String>,
     pub version: Option<String>,
+    pub auth_status: HarnessAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_detail: Option<String>,
+    pub install_hint: String,
+    pub login_mode: String,
+    pub profile_dir: String,
     pub default_model: String,
     pub reasoning: Reasoning,
     pub extra_args: Vec<String>,
@@ -106,63 +283,16 @@ pub struct HarnessDetectedInfo {
     pub supports_model_listing: bool,
 }
 
-/// Стартовая пятёрка поддерживаемых внешних harness'ов (RETR_ARCH §7.2).
+/// Стартовая пятёрка поддерживаемых внешних harness'ов (пресеты для онбординга и тестов).
 pub fn default_harness_profiles() -> Vec<HarnessProfile> {
-    vec![
-        HarnessProfile {
-            id: "antigravity".into(),
-            name: "Antigravity (agy)".into(),
-            driver_kind: DriverKind::Acp,
-            binary_override: None,
-            default_model: String::new(),
-            reasoning: Reasoning::Auto,
-            extra_args: Vec::new(),
-            strict_isolation: true,
-        },
-        HarnessProfile {
-            id: "opencode".into(),
-            name: "OpenCode (ACP)".into(),
-            driver_kind: DriverKind::Acp,
-            binary_override: None,
-            default_model: String::new(),
-            reasoning: Reasoning::Auto,
-            extra_args: Vec::new(),
-            strict_isolation: true,
-        },
-        HarnessProfile {
-            id: "claude_code".into(),
-            name: "Claude Code".into(),
-            driver_kind: DriverKind::ClaudeCode,
-            binary_override: None,
-            default_model: String::new(),
-            reasoning: Reasoning::Auto,
-            extra_args: Vec::new(),
-            strict_isolation: true,
-        },
-        HarnessProfile {
-            id: "codex".into(),
-            name: "OpenAI Codex".into(),
-            driver_kind: DriverKind::Codex,
-            binary_override: None,
-            default_model: String::new(),
-            reasoning: Reasoning::Auto,
-            extra_args: Vec::new(),
-            strict_isolation: true,
-        },
-        HarnessProfile {
-            id: "pi".into(),
-            name: "pi (Coding Agent)".into(),
-            driver_kind: DriverKind::PiRpc,
-            binary_override: None,
-            default_model: String::new(),
-            reasoning: Reasoning::Auto,
-            extra_args: Vec::new(),
-            strict_isolation: true,
-        },
-    ]
+    HarnessKind::all()
+        .iter()
+        .copied()
+        .map(|k| HarnessProfile::from_kind(k, k.as_str(), k.default_name()))
+        .collect()
 }
 
-/// Объединяет сохранённые профили пользователя со стартовой пятёркой (чтобы новые harness'ы не терялись).
+/// Объединяет сохранённые профили со стартовой пятёркой (оставлено для обратной совместимости/тестов).
 pub fn merge_with_default_harnesses(saved: &[HarnessProfile]) -> Vec<HarnessProfile> {
     let mut out = Vec::new();
     for def in default_harness_profiles() {
@@ -180,28 +310,194 @@ pub fn merge_with_default_harnesses(saved: &[HarnessProfile]) -> Vec<HarnessProf
     out
 }
 
-pub fn default_binary_name(profile: &HarnessProfile) -> &str {
-    match profile.id.as_str() {
-        "antigravity" => "agy",
-        "opencode" => "opencode",
-        "claude_code" => "claude",
-        "codex" => "codex",
-        "pi" => "pi",
-        _ => match profile.driver_kind {
-            DriverKind::Acp => "opencode",
-            DriverKind::ClaudeCode => "claude",
-            DriverKind::Codex => "codex",
-            DriverKind::PiRpc => "pi",
-            DriverKind::BuiltinApi => "",
-        },
+// ── Полная изоляция профилей внешних CLI (RETR_ARCH §7.2) ───────────────────
+
+fn profiles_base_dir_lock() -> &'static Mutex<Option<PathBuf>> {
+    static BASE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    BASE.get_or_init(|| Mutex::new(None))
+}
+
+/// Задаёт корневой каталог изолированных профилей (`<app_config_dir>/harness-profiles`).
+/// Вызывается при старте `AppState` в Tauri.
+pub fn set_harness_profiles_base_dir(dir: PathBuf) {
+    if let Ok(mut guard) = profiles_base_dir_lock().lock() {
+        *guard = Some(dir);
     }
 }
 
-pub fn supports_live_model_listing(profile: &HarnessProfile) -> bool {
-    matches!(
-        profile.id.as_str(),
-        "opencode" | "pi" | "antigravity" | "claude_code" | "codex"
-    )
+fn default_profiles_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            return PathBuf::from(app_data)
+                .join("ReTR")
+                .join("harness-profiles");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = user_home_dir() {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("ReTR")
+                .join("harness-profiles");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("ReTR").join("harness-profiles");
+        }
+        if let Some(home) = user_home_dir() {
+            return home.join(".config").join("ReTR").join("harness-profiles");
+        }
+    }
+    std::env::temp_dir().join("retr-harness-profiles")
+}
+
+pub fn harness_profiles_base_dir() -> PathBuf {
+    if let Ok(guard) = profiles_base_dir_lock().lock() {
+        if let Some(ref p) = *guard {
+            return p.clone();
+        }
+    }
+    default_profiles_base_dir()
+}
+
+pub fn sanitize_profile_id(id: &str) -> String {
+    let clean: String = id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Возвращает изолированный каталог конкретного профиля харнесса (`<base>/<id>`).
+pub fn harness_profile_dir(profile_id: &str) -> PathBuf {
+    harness_profiles_base_dir().join(sanitize_profile_id(profile_id))
+}
+
+/// Создаёт структуру изолированного профиля для указанного `HarnessKind`.
+pub fn ensure_profile_dir(kind: HarnessKind, dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("не удалось создать каталог профиля {}: {e}", dir.display()))?;
+    match kind {
+        HarnessKind::Opencode => {
+            for sub in ["config", "data", "state", "cache"] {
+                std::fs::create_dir_all(dir.join(sub))
+                    .map_err(|e| format!("не удалось создать каталог профиля: {e}"))?;
+            }
+        }
+        HarnessKind::Pi => {
+            std::fs::create_dir_all(dir.join("sessions"))
+                .map_err(|e| format!("не удалось создать каталог сессий pi: {e}"))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Удаляет изолированный каталог профиля при удалении подключения.
+pub fn delete_harness_profile_dir(profile_id: &str) -> Result<(), String> {
+    let dir = harness_profile_dir(profile_id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("не удалось удалить каталог профиля {}: {e}", dir.display()))?;
+    }
+    clear_live_harness_quota(profile_id);
+    Ok(())
+}
+
+/// Возвращает пары `(ENV_KEY, VALUE)` для полной изоляции CLI от системного профиля пользователя.
+pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, String)> {
+    let ds = dir.to_string_lossy().to_string();
+    match kind {
+        HarnessKind::Codex => vec![("CODEX_HOME".into(), ds)],
+        HarnessKind::ClaudeCode => vec![("CLAUDE_CONFIG_DIR".into(), ds)],
+        HarnessKind::Antigravity => vec![("ANTIGRAVITY_APP_DATA_DIR".into(), ds)],
+        HarnessKind::Opencode => vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                dir.join("config").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                dir.join("data").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME".into(),
+                dir.join("state").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_CACHE_HOME".into(),
+                dir.join("cache").to_string_lossy().to_string(),
+            ),
+        ],
+        HarnessKind::Pi => vec![
+            ("PI_CODING_AGENT_DIR".into(), ds),
+            (
+                "PI_CODING_AGENT_SESSION_DIR".into(),
+                dir.join("sessions").to_string_lossy().to_string(),
+            ),
+        ],
+    }
+}
+
+/// Создаёт `Command` для внешнего CLI с полной изоляцией профиля (env + `--standalone` / `--agent-dir`).
+pub fn build_profile_cli_command(
+    binary: &Path,
+    profile: &HarnessProfile,
+    args: &[String],
+) -> Command {
+    let kind = profile.resolved_kind();
+    let dir = harness_profile_dir(&profile.id);
+    let _ = ensure_profile_dir(kind, &dir);
+
+    let mut effective_args = Vec::with_capacity(args.len() + 3);
+    match kind {
+        HarnessKind::Opencode => {
+            if !args.iter().any(|a| a == "--standalone") {
+                effective_args.push("--standalone".to_string());
+            }
+            effective_args.extend(args.iter().cloned());
+        }
+        HarnessKind::Pi => {
+            if !args.iter().any(|a| a == "--agent-dir") {
+                effective_args.push("--agent-dir".to_string());
+                effective_args.push(dir.to_string_lossy().to_string());
+            }
+            effective_args.extend(args.iter().cloned());
+        }
+        _ => {
+            effective_args.extend(args.iter().cloned());
+        }
+    }
+
+    let mut cmd = build_cli_command(binary, &effective_args);
+    for (k, v) in profile_env_vars_for_dir(kind, &dir) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+pub fn default_binary_name(profile: &HarnessProfile) -> &str {
+    profile.resolved_kind().default_binary()
+}
+
+pub fn supports_live_model_listing(_profile: &HarnessProfile) -> bool {
+    true
 }
 
 /// Ищет исполняемый файл harness'а (учитывая `binary_override` и Windows `.exe` / `.cmd` / `.bat`).
@@ -409,25 +705,78 @@ fn extract_version_token(raw: &str) -> Option<String> {
     None
 }
 
-/// Автодетект всех настроенных harness'ов (параллельно, таймаут 4с на каждый `--version`).
+/// Сканирует 5 поддерживаемых CLI в PATH (для Onboarding Wizard и кнопки «+ Добавить»).
+pub async fn scan_harness_presets() -> Vec<HarnessPresetInfo> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, &kind) in HarnessKind::all().iter().enumerate() {
+        set.spawn(async move {
+            let bin = find_in_path(kind.default_binary());
+            let version = match &bin {
+                Some(path) => probe_cli_version(path).await,
+                None => None,
+            };
+            (
+                idx,
+                HarnessPresetInfo {
+                    kind,
+                    driver_kind: kind.default_driver_kind(),
+                    default_name: kind.default_name().to_string(),
+                    default_binary: kind.default_binary().to_string(),
+                    install_hint: kind.install_hint().to_string(),
+                    login_mode: kind.login_mode().to_string(),
+                    installed: bin.is_some(),
+                    binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                    version,
+                },
+            )
+        });
+    }
+    let mut collected = Vec::new();
+    while let Some(Ok(item)) = set.join_next().await {
+        collected.push(item);
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, info)| info).collect()
+}
+
+/// Детект и проверка статуса ТОЛЬКО сохранённых пользователем экземпляров harness'ов
+/// (без принудительного подмешивания отсутствующих пресетов).
 pub async fn detect_harnesses(saved: &[HarnessProfile]) -> Vec<HarnessDetectedInfo> {
-    let profiles = merge_with_default_harnesses(saved);
+    let profiles: Vec<HarnessProfile> = saved.to_vec();
     let mut set = tokio::task::JoinSet::new();
 
     for (idx, profile) in profiles.into_iter().enumerate() {
         set.spawn(async move {
+            let kind = profile.resolved_kind();
             let bin = resolve_harness_binary(&profile);
             let version = match &bin {
                 Some(path) => probe_cli_version(path).await,
                 None => None,
             };
+            let auth = if bin.is_some() {
+                check_harness_auth(&profile).await
+            } else {
+                HarnessAuthInfo {
+                    status: HarnessAuthStatus::NotInstalled,
+                    account: None,
+                    detail: Some(kind.install_hint().to_string()),
+                }
+            };
+            let profile_dir = harness_profile_dir(&profile.id);
             let info = HarnessDetectedInfo {
                 id: profile.id.clone(),
                 name: profile.name.clone(),
+                kind,
                 driver_kind: profile.driver_kind,
                 installed: bin.is_some(),
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                 version,
+                auth_status: auth.status,
+                auth_account: auth.account,
+                auth_detail: auth.detail,
+                install_hint: kind.install_hint().to_string(),
+                login_mode: kind.login_mode().to_string(),
+                profile_dir: profile_dir.to_string_lossy().to_string(),
                 default_model: profile.default_model.clone(),
                 reasoning: profile.reasoning,
                 extra_args: profile.extra_args.clone(),
@@ -468,6 +817,7 @@ async fn probe_cli_version(binary: &Path) -> Option<String> {
         })
 }
 
+#[cfg(not(windows))]
 fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -504,16 +854,73 @@ fn is_claude_short_alias(id: &str) -> bool {
     )
 }
 
-/// Читает актуальный каталог моделей Codex из `~/.codex/config.toml` и `~/.codex/models_cache.json`
-/// (без чтения каких-либо секретов или `auth.json`).
-fn read_codex_local_models() -> Vec<HarnessModelInfo> {
-    let codex_dir = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| user_home_dir().map(|h| h.join(".codex")));
-    let Some(dir) = codex_dir else {
-        return Vec::new();
-    };
-    read_codex_models_from_dir(&dir)
+/// Читает каталог моделей Codex строго из изолированного профиля ReTR (`<profile_dir>/models_cache.json`).
+/// Если профиль новый и кэш ещё не создан, возвращает аккуратный стартовый список моделей Codex.
+fn read_codex_models_for_profile(profile: &HarnessProfile) -> Vec<HarnessModelInfo> {
+    let dir = harness_profile_dir(&profile.id);
+    let models = read_codex_models_from_dir(&dir);
+    if !models.is_empty() {
+        return models;
+    }
+    vec![
+        HarnessModelInfo {
+            id: "gpt-5.3-codex".into(),
+            display_name: Some("GPT-5.3 Codex".into()),
+            context_limit: Some(272_000),
+            disabled: false,
+            badge: None,
+            supports_reasoning: Some(true),
+            reasoning_levels: vec![
+                HarnessReasoningOption {
+                    value: Reasoning::Low,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Medium,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::High,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Xhigh,
+                    description: None,
+                    model_id_override: None,
+                },
+            ],
+            default_reasoning: Some(Reasoning::Medium),
+        },
+        HarnessModelInfo {
+            id: "gpt-5.2-codex".into(),
+            display_name: Some("GPT-5.2 Codex".into()),
+            context_limit: Some(272_000),
+            disabled: false,
+            badge: None,
+            supports_reasoning: Some(true),
+            reasoning_levels: vec![
+                HarnessReasoningOption {
+                    value: Reasoning::Low,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Medium,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::High,
+                    description: None,
+                    model_id_override: None,
+                },
+            ],
+            default_reasoning: Some(Reasoning::Medium),
+        },
+    ]
 }
 
 fn read_codex_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
@@ -648,16 +1055,104 @@ fn read_codex_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
     out
 }
 
-/// Читает актуальный каталог моделей Claude Code из `~/.claude/cache/model-catalog/*-cc.json`,
-/// `~/.claude/settings.json` и `~/.claude/stats-cache.json` (без чтения `.credentials.json`).
-fn read_claude_local_models() -> Vec<HarnessModelInfo> {
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| user_home_dir().map(|h| h.join(".claude")));
-    let Some(dir) = claude_dir else {
-        return Vec::new();
-    };
-    read_claude_models_from_dir(&dir)
+/// Читает каталог моделей Claude Code строго из изолированного профиля ReTR (`<profile_dir>/cache/model-catalog`).
+/// Если профиль новый и кэш ещё не создан, возвращает актуальный стартовый список моделей Claude.
+fn read_claude_models_for_profile(profile: &HarnessProfile) -> Vec<HarnessModelInfo> {
+    let dir = harness_profile_dir(&profile.id);
+    let models = read_claude_models_from_dir(&dir);
+    if !models.is_empty() {
+        return models;
+    }
+    vec![
+        HarnessModelInfo {
+            id: "claude-sonnet-4-6".into(),
+            display_name: Some("Claude Sonnet 4.6".into()),
+            context_limit: Some(200_000),
+            disabled: false,
+            badge: None,
+            supports_reasoning: Some(true),
+            reasoning_levels: vec![
+                HarnessReasoningOption {
+                    value: Reasoning::Low,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Medium,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::High,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Max,
+                    description: None,
+                    model_id_override: None,
+                },
+            ],
+            default_reasoning: Some(Reasoning::Medium),
+        },
+        HarnessModelInfo {
+            id: "claude-opus-4-6".into(),
+            display_name: Some("Claude Opus 4.6".into()),
+            context_limit: Some(200_000),
+            disabled: false,
+            badge: None,
+            supports_reasoning: Some(true),
+            reasoning_levels: vec![
+                HarnessReasoningOption {
+                    value: Reasoning::Low,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Medium,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::High,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Max,
+                    description: None,
+                    model_id_override: None,
+                },
+            ],
+            default_reasoning: Some(Reasoning::High),
+        },
+        HarnessModelInfo {
+            id: "claude-haiku-4-5".into(),
+            display_name: Some("Claude Haiku 4.5".into()),
+            context_limit: Some(200_000),
+            disabled: false,
+            badge: None,
+            supports_reasoning: Some(true),
+            reasoning_levels: vec![
+                HarnessReasoningOption {
+                    value: Reasoning::Low,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::Medium,
+                    description: None,
+                    model_id_override: None,
+                },
+                HarnessReasoningOption {
+                    value: Reasoning::High,
+                    description: None,
+                    model_id_override: None,
+                },
+            ],
+            default_reasoning: Some(Reasoning::Low),
+        },
+    ]
 }
 
 fn read_claude_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
@@ -864,9 +1359,9 @@ fn read_claude_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
     out
 }
 
-fn read_opencode_default_model() -> Option<String> {
-    let cfg_path = user_home_dir()?
-        .join(".config")
+fn read_opencode_default_model_for_profile(profile: &HarnessProfile) -> Option<String> {
+    let cfg_path = harness_profile_dir(&profile.id)
+        .join("config")
         .join("opencode")
         .join("opencode.json");
     let raw = std::fs::read_to_string(cfg_path).ok()?;
@@ -1093,7 +1588,8 @@ fn insert_agy_model_row(
     }
 }
 
-/// Загружает структурированный список доступных моделей для выбранного внешнего harness'а.
+/// Загружает структурированный список доступных моделей для выбранного экземпляра внешнего harness'а
+/// строго в его изолированном профиле.
 pub async fn list_harness_models(
     profile: &HarnessProfile,
 ) -> Result<Vec<HarnessModelInfo>, String> {
@@ -1104,9 +1600,9 @@ pub async fn list_harness_models(
         )
     })?;
 
-    match profile.id.as_str() {
-        "opencode" => {
-            let mut cmd = build_cli_command(&bin, &["models".to_string()]);
+    match profile.resolved_kind() {
+        HarnessKind::Opencode => {
+            let mut cmd = build_profile_cli_command(&bin, profile, &["models".to_string()]);
             cmd.stdin(Stdio::null());
             let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
                 .await
@@ -1125,7 +1621,7 @@ pub async fn list_harness_models(
             let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
             let mut primary = Vec::new();
             let mut openrouter = Vec::new();
-            if let Some(def) = read_opencode_default_model() {
+            if let Some(def) = read_opencode_default_model_for_profile(profile) {
                 push_unique_model(&mut primary, HarnessModelInfo::simple(def));
             }
             for line in text.lines() {
@@ -1148,8 +1644,8 @@ pub async fn list_harness_models(
             }
             Ok(primary)
         }
-        "pi" => {
-            let mut cmd = build_cli_command(&bin, &["--list-models".to_string()]);
+        HarnessKind::Pi => {
+            let mut cmd = build_profile_cli_command(&bin, profile, &["--list-models".to_string()]);
             cmd.stdin(Stdio::null());
             let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
                 .await
@@ -1167,8 +1663,8 @@ pub async fn list_harness_models(
             }
             Ok(models)
         }
-        "antigravity" => {
-            let mut cmd = build_cli_command(&bin, &["models".to_string()]);
+        HarnessKind::Antigravity => {
+            let mut cmd = build_profile_cli_command(&bin, profile, &["models".to_string()]);
             cmd.stdin(Stdio::null());
             let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
                 .await
@@ -1178,10 +1674,10 @@ pub async fn list_harness_models(
             let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
             let combined = format!("{stdout}\n{stderr}");
             if combined.to_ascii_lowercase().contains("please sign in") {
-                return Err(
-                    "Antigravity CLI не авторизован — выполните `agy` в терминале для входа (или оставьте «По умолчанию CLI»)."
-                        .into(),
-                );
+                return Err(format!(
+                    "Профиль «{}» не авторизован — нажмите «Войти» в Настройках → Внешние Harness'ы.",
+                    profile.name
+                ));
             }
             if !out.status.success() {
                 let msg = stderr.trim();
@@ -1191,9 +1687,8 @@ pub async fn list_harness_models(
             }
             Ok(parse_agy_models_output(&stdout))
         }
-        "claude_code" => Ok(read_claude_local_models()),
-        "codex" => Ok(read_codex_local_models()),
-        _ => Ok(Vec::new()),
+        HarnessKind::ClaudeCode => Ok(read_claude_models_for_profile(profile)),
+        HarnessKind::Codex => Ok(read_codex_models_for_profile(profile)),
     }
 }
 
@@ -1264,6 +1759,12 @@ pub fn record_live_harness_quota(info: HarnessQuotaInfo) {
     }
 }
 
+pub fn clear_live_harness_quota(harness_id: &str) {
+    if let Ok(mut map) = live_quota_cache().lock() {
+        map.remove(harness_id);
+    }
+}
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1271,15 +1772,15 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Определяет реальный `context_limit` модели внешнего CLI (из локального каталога или безопасного фолбэка).
+/// Определяет реальный `context_limit` модели внешнего CLI (из локального каталога профиля или безопасного фолбэка).
 pub fn resolve_harness_model_context_limit(
     profile: &HarnessProfile,
     model_name: &str,
 ) -> Option<i64> {
     let trimmed = model_name.trim();
-    match profile.id.as_str() {
-        "codex" => {
-            let models = read_codex_local_models();
+    match profile.resolved_kind() {
+        HarnessKind::Codex => {
+            let models = read_codex_models_for_profile(profile);
             if !trimmed.is_empty() {
                 if let Some(lim) = models
                     .iter()
@@ -1293,8 +1794,8 @@ pub fn resolve_harness_model_context_limit(
                 return Some(lim);
             }
         }
-        "claude_code" => {
-            let models = read_claude_local_models();
+        HarnessKind::ClaudeCode => {
+            let models = read_claude_models_for_profile(profile);
             if !trimmed.is_empty() {
                 if let Some(lim) = models
                     .iter()
@@ -1493,17 +1994,22 @@ fn find_codex_rollout_files(dir: &Path, thread_id: Option<&str>) -> Vec<(SystemT
     files
 }
 
-/// Читает локальную телеметрию (последний `token_count` и `rate_limits`) из `~/.codex/sessions/**/rollout-*.jsonl`
-/// без чтения секретов или `auth.json`.
-pub fn read_codex_rollout_telemetry(thread_id: Option<&str>) -> Option<CodexRolloutTelemetry> {
-    let codex_dir = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| user_home_dir().map(|h| h.join(".codex")))?;
-    let sessions_dir = codex_dir.join("sessions");
+/// Читает локальную телеметрию (последний `token_count` и `rate_limits`) строго из
+/// изолированного профиля Codex `<profile_dir>/sessions/**/rollout-*.jsonl` (без чтения `auth.json`).
+pub fn read_codex_rollout_telemetry_for_profile(
+    profile: &HarnessProfile,
+    thread_id: Option<&str>,
+) -> Option<CodexRolloutTelemetry> {
+    let sessions_dir = harness_profile_dir(&profile.id).join("sessions");
     if !sessions_dir.is_dir() {
         return None;
     }
-    read_codex_rollout_telemetry_from_dir(&sessions_dir, thread_id)
+    let mut tel = read_codex_rollout_telemetry_from_dir(&sessions_dir, thread_id)?;
+    if let Some(ref mut q) = tel.quota {
+        q.harness_id = profile.id.clone();
+        q.harness_name = profile.name.clone();
+    }
+    Some(tel)
 }
 
 fn read_codex_rollout_telemetry_from_dir(
@@ -1740,15 +2246,17 @@ fn parse_agy_usage_json(raw: &str) -> Option<HarnessQuotaInfo> {
     })
 }
 
-fn read_claude_local_usage_summary() -> Option<HarnessQuotaInfo> {
+fn read_claude_local_usage_summary_for_profile(
+    profile: &HarnessProfile,
+) -> Option<HarnessQuotaInfo> {
     if let Ok(cache) = live_quota_cache().lock() {
-        if let Some(live) = cache.get("claude_code") {
-            return Some(live.clone());
+        if let Some(live) = cache.get(&profile.id) {
+            let mut out = live.clone();
+            out.harness_name = profile.name.clone();
+            return Some(out);
         }
     }
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| user_home_dir().map(|h| h.join(".claude")))?;
+    let claude_dir = harness_profile_dir(&profile.id);
     let raw = std::fs::read_to_string(claude_dir.join("stats-cache.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let last_day = v
@@ -1772,8 +2280,8 @@ fn read_claude_local_usage_summary() -> Option<HarnessQuotaInfo> {
         format!("{total_tokens} ток.")
     };
     Some(HarnessQuotaInfo {
-        harness_id: "claude_code".into(),
-        harness_name: "Claude Code".into(),
+        harness_id: profile.id.clone(),
+        harness_name: profile.name.clone(),
         plan: None,
         windows: vec![QuotaWindow {
             label: format!("Активность ({date})"),
@@ -1781,62 +2289,567 @@ fn read_claude_local_usage_summary() -> Option<HarnessQuotaInfo> {
             resets_at: None,
             detail: Some(formatted_toks),
         }],
-        note: Some("Живые % лимита обновятся после хода в Claude Code".into()),
+        note: Some("Живые % лимита обновятся после хода в этом профиле".into()),
         updated_at: Some(now_unix_secs()),
     })
 }
 
-/// Собирает актуальные лимиты аккаунтов / квоты по установленным внешним CLI (без чтения секретов).
+/// Собирает актуальные лимиты аккаунтов / квоты по КАЖДОМУ настроенному пользователем экземпляру CLI
+/// (строго в его изолированном профиле, без чтения секретов).
 pub async fn fetch_harness_quotas(saved: &[HarnessProfile]) -> Vec<HarnessQuotaInfo> {
-    let profiles = merge_with_default_harnesses(saved);
-    let mut out = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
 
-    // 1. Codex — мгновенно из локального rollout-лога (5ч + 7д лимиты + план)
-    if let Some(codex_prof) = profiles.iter().find(|p| p.id == "codex") {
-        if resolve_harness_binary(codex_prof).is_some() {
-            if let Some(tel) = read_codex_rollout_telemetry(None) {
-                if let Some(q) = tel.quota {
-                    out.push(q);
+    for (idx, profile) in saved.iter().cloned().enumerate() {
+        set.spawn(async move {
+            let Some(bin) = resolve_harness_binary(&profile) else {
+                return (idx, None);
+            };
+            let quota = match profile.resolved_kind() {
+                HarnessKind::Codex => {
+                    read_codex_rollout_telemetry_for_profile(&profile, None).and_then(|t| t.quota)
                 }
+                HarnessKind::ClaudeCode => read_claude_local_usage_summary_for_profile(&profile),
+                HarnessKind::Antigravity => {
+                    let mut cmd = build_profile_cli_command(
+                        &bin,
+                        &profile,
+                        &["usage".into(), "--json".into()],
+                    );
+                    cmd.stdin(Stdio::null());
+                    if let Ok(Ok(res)) =
+                        tokio::time::timeout(Duration::from_secs(10), cmd.output()).await
+                    {
+                        let stdout = String::from_utf8_lossy(&res.stdout);
+                        let stderr = String::from_utf8_lossy(&res.stderr);
+                        let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                        if combined_lower.contains("please sign in") {
+                            Some(HarnessQuotaInfo {
+                                harness_id: profile.id.clone(),
+                                harness_name: profile.name.clone(),
+                                plan: None,
+                                windows: Vec::new(),
+                                note: Some(
+                                    "Требуется вход в аккаунт (Настройки → Внешние Harness'ы)"
+                                        .into(),
+                                ),
+                                updated_at: Some(now_unix_secs()),
+                            })
+                        } else {
+                            parse_agy_usage_json(&stdout).map(|mut q| {
+                                q.harness_id = profile.id.clone();
+                                q.harness_name = profile.name.clone();
+                                q
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                }
+                HarnessKind::Opencode | HarnessKind::Pi => None,
+            };
+            (idx, quota)
+        });
+    }
+
+    let mut collected = Vec::new();
+    while let Some(Ok((idx, q))) = set.join_next().await {
+        if let Some(info) = q {
+            collected.push((idx, info));
+        }
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, info)| info).collect()
+}
+
+// ── Авторизация изолированных профилей (status / login / logout) ────────────
+
+/// Извлекает первый `https://...` / `http://...` URL из строки вывода CLI (напр. при OAuth-входе).
+pub fn extract_first_url(text: &str) -> Option<String> {
+    let clean = strip_ansi(text);
+    for tok in clean.split_whitespace() {
+        let trimmed =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let trimmed = trimmed.trim_end_matches('.');
+            if trimmed.len() > 10 {
+                return Some(trimmed.to_string());
             }
         }
     }
+    None
+}
 
-    // 2. Claude Code — живой rate_limit_event (если был ход) или локальный stats-cache.json
-    if let Some(cc_prof) = profiles.iter().find(|p| p.id == "claude_code") {
-        if resolve_harness_binary(cc_prof).is_some() {
-            if let Some(q) = read_claude_local_usage_summary() {
-                out.push(q);
-            }
-        }
+fn parse_claude_auth_status_json(raw: &str) -> Option<HarnessAuthInfo> {
+    let clean = strip_ansi(raw);
+    let v: serde_json::Value = serde_json::from_str(clean.trim()).ok()?;
+    let logged_in = v.get("loggedIn").and_then(|b| b.as_bool())?;
+    if !logged_in {
+        return Some(HarnessAuthInfo {
+            status: HarnessAuthStatus::Unauthenticated,
+            account: None,
+            detail: Some("Не авторизован".into()),
+        });
     }
+    let email = v
+        .get("email")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let sub = v
+        .get("subscriptionType")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(title_case_plan);
+    let method = v
+        .get("authMethod")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .map(ToString::to_string);
+    let account = match (email, sub) {
+        (Some(e), Some(s)) => Some(format!("{e} ({s})")),
+        (Some(e), None) => Some(e),
+        (None, Some(s)) => Some(s),
+        (None, None) => method.clone(),
+    };
+    Some(HarnessAuthInfo {
+        status: HarnessAuthStatus::Authenticated,
+        account,
+        detail: method,
+    })
+}
 
-    // 3. Antigravity — штатная команда `agy usage --json`
-    if let Some(agy_prof) = profiles.iter().find(|p| p.id == "antigravity") {
-        if let Some(bin) = resolve_harness_binary(agy_prof) {
-            let mut cmd = build_cli_command(&bin, &["usage".into(), "--json".into()]);
+fn parse_codex_auth_status(stdout: &str, stderr: &str, success: bool) -> HarnessAuthInfo {
+    let combined = format!("{}\n{}", strip_ansi(stdout), strip_ansi(stderr));
+    let meaningful: Vec<String> = combined
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("WARNING:"))
+        .map(ToString::to_string)
+        .collect();
+    let lower = meaningful.join("\n").to_ascii_lowercase();
+    if lower.contains("not logged in") || lower.contains("logged out") {
+        return HarnessAuthInfo {
+            status: HarnessAuthStatus::Unauthenticated,
+            account: None,
+            detail: Some("Не авторизован".into()),
+        };
+    }
+    if success || lower.contains("logged in") {
+        let line = meaningful.into_iter().next();
+        return HarnessAuthInfo {
+            status: HarnessAuthStatus::Authenticated,
+            account: line.clone(),
+            detail: line,
+        };
+    }
+    HarnessAuthInfo {
+        status: HarnessAuthStatus::Unauthenticated,
+        account: None,
+        detail: meaningful.into_iter().next(),
+    }
+}
+
+/// Проверяет статус авторизации конкретного изолированного профиля через официальную CLI-команду.
+pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
+    let kind = profile.resolved_kind();
+    let Some(bin) = resolve_harness_binary(profile) else {
+        return HarnessAuthInfo {
+            status: HarnessAuthStatus::NotInstalled,
+            account: None,
+            detail: Some(kind.install_hint().to_string()),
+        };
+    };
+
+    match kind {
+        HarnessKind::Codex => {
+            let mut cmd =
+                build_profile_cli_command(&bin, profile, &["login".into(), "status".into()]);
             cmd.stdin(Stdio::null());
-            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-                if combined_lower.contains("please sign in") {
-                    out.push(HarnessQuotaInfo {
-                        harness_id: "antigravity".into(),
-                        harness_name: "Antigravity (agy)".into(),
-                        plan: None,
-                        windows: Vec::new(),
-                        note: Some("Требуется вход через `agy` в терминале".into()),
-                        updated_at: Some(now_unix_secs()),
-                    });
-                } else if let Some(q) = parse_agy_usage_json(&stdout) {
-                    out.push(q);
+            match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+                Ok(Ok(out)) => parse_codex_auth_status(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                    out.status.success(),
+                ),
+                _ => HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unknown,
+                    account: None,
+                    detail: Some("Не удалось проверить статус Codex".into()),
+                },
+            }
+        }
+        HarnessKind::ClaudeCode => {
+            let mut cmd = build_profile_cli_command(
+                &bin,
+                profile,
+                &["auth".into(), "status".into(), "--json".into()],
+            );
+            cmd.stdin(Stdio::null());
+            match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(parsed) = parse_claude_auth_status_json(&stdout) {
+                        parsed
+                    } else if out.status.success() {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: None,
+                            detail: None,
+                        }
+                    } else {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unauthenticated,
+                            account: None,
+                            detail: Some("Не авторизован".into()),
+                        }
+                    }
                 }
+                _ => HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unknown,
+                    account: None,
+                    detail: Some("Не удалось проверить статус Claude Code".into()),
+                },
+            }
+        }
+        HarnessKind::Antigravity => {
+            let mut cmd =
+                build_profile_cli_command(&bin, profile, &["usage".into(), "--json".into()]);
+            cmd.stdin(Stdio::null());
+            match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+                    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+                    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                    if combined_lower.contains("please sign in")
+                        || combined_lower.contains("not signed in")
+                        || combined_lower.contains("unauthenticated")
+                    {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unauthenticated,
+                            account: None,
+                            detail: Some("Требуется вход в Antigravity".into()),
+                        }
+                    } else if let Some(mut q) = parse_agy_usage_json(&stdout) {
+                        q.harness_id = profile.id.clone();
+                        q.harness_name = profile.name.clone();
+                        let plan = q.plan.clone();
+                        record_live_harness_quota(q);
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: plan.or_else(|| Some("Google / Antigravity".into())),
+                            detail: None,
+                        }
+                    } else if out.status.success() {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: Some("Antigravity".into()),
+                            detail: None,
+                        }
+                    } else {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unauthenticated,
+                            account: None,
+                            detail: stderr.lines().next().map(ToString::to_string),
+                        }
+                    }
+                }
+                _ => HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unknown,
+                    account: None,
+                    detail: Some("Таймаут проверки Antigravity".into()),
+                },
+            }
+        }
+        HarnessKind::Opencode => {
+            let mut cmd = build_profile_cli_command(&bin, profile, &["auth".into(), "list".into()]);
+            cmd.stdin(Stdio::null());
+            match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+                    let lower = stdout.to_ascii_lowercase();
+                    let lines: Vec<&str> = stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if lines.is_empty()
+                        || lower.contains("no authenticated")
+                        || lower.contains("0 credentials")
+                    {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unauthenticated,
+                            account: None,
+                            detail: Some("Нет подключённых аккаунтов OpenCode".into()),
+                        }
+                    } else {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: Some(lines[0].chars().take(64).collect()),
+                            detail: Some(format!("Провайдеров: {}", lines.len())),
+                        }
+                    }
+                }
+                _ => HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unknown,
+                    account: None,
+                    detail: Some("Не удалось проверить статус OpenCode".into()),
+                },
+            }
+        }
+        HarnessKind::Pi => {
+            let mut cmd = build_profile_cli_command(&bin, profile, &["--list-models".into()]);
+            cmd.stdin(Stdio::null());
+            match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let models = parse_pi_models_output(&stdout);
+                    if !models.is_empty() {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Authenticated,
+                            account: Some(format!("Готово моделей: {}", models.len())),
+                            detail: None,
+                        }
+                    } else {
+                        HarnessAuthInfo {
+                            status: HarnessAuthStatus::Unauthenticated,
+                            account: None,
+                            detail: Some("Нет авторизованных провайдеров в профиле pi".into()),
+                        }
+                    }
+                }
+                _ => HarnessAuthInfo {
+                    status: HarnessAuthStatus::Unknown,
+                    account: None,
+                    detail: Some("Не удалось проверить статус pi".into()),
+                },
             }
         }
     }
+}
 
-    out
+/// Запускает официальный вход в аккаунт для изолированного профиля harness'а.
+/// - Для `Codex` / `ClaudeCode` / `Antigravity` (и `Pi` с указанным `provider_arg`) запускает
+///   команду входа напрямую с изолированными env и стримит строки/URL в `on_output`.
+/// - Для интерактивных TUI-мастеров (`Opencode` и `Pi` без указанного провайдера) открывает
+///   системное окно терминала с уже выставленными env-переменными этого профиля.
+pub async fn run_harness_login<F>(
+    profile: &HarnessProfile,
+    provider_arg: Option<&str>,
+    on_output: F,
+    cancel: CancellationToken,
+) -> Result<HarnessAuthInfo, String>
+where
+    F: Fn(String, Option<String>) + Send + Sync + 'static,
+{
+    let kind = profile.resolved_kind();
+    let bin = resolve_harness_binary(profile).ok_or_else(|| {
+        format!(
+            "CLI-бинарник для «{}» не найден. {}",
+            profile.name,
+            kind.install_hint()
+        )
+    })?;
+    let dir = harness_profile_dir(&profile.id);
+    ensure_profile_dir(kind, &dir)?;
+
+    let clean_prov = provider_arg.map(str::trim).filter(|s| !s.is_empty());
+
+    // Интерактивный TUI в отдельном терминале для OpenCode и pi (если провайдер не указан)
+    if matches!(kind, HarnessKind::Opencode) || (kind == HarnessKind::Pi && clean_prov.is_none()) {
+        spawn_interactive_login_terminal(&bin, profile, &dir)?;
+        on_output(
+            "Открыто окно терминала для входа в изолированный профиль ReTR. Завершите вход в окне и нажмите «Проверить».".into(),
+            None,
+        );
+        return Ok(check_harness_auth(profile).await);
+    }
+
+    let args: Vec<String> = match kind {
+        HarnessKind::Codex => vec!["login".into()],
+        HarnessKind::ClaudeCode => vec!["auth".into(), "login".into()],
+        HarnessKind::Antigravity => vec!["login".into()],
+        HarnessKind::Pi => vec![
+            "auth".into(),
+            "login".into(),
+            clean_prov.unwrap_or("anthropic").to_string(),
+        ],
+        HarnessKind::Opencode => vec!["auth".into(), "login".into()],
+    };
+
+    let mut cmd = build_profile_cli_command(&bin, profile, &args);
+    cmd.stdin(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("не удалось запустить вход для «{}»: {e}", profile.name))?;
+
+    on_output(
+        format!(
+            "Запущен вход для «{}» (изолированный профиль). Подтвердите вход в браузере…",
+            profile.name
+        ),
+        None,
+    );
+
+    let on_output = std::sync::Arc::new(on_output);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let cb_out = on_output.clone();
+    let out_task = tokio::spawn(async move {
+        if let Some(s) = stdout {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clean = strip_ansi(&line).trim().to_string();
+                if !clean.is_empty() {
+                    let url = extract_first_url(&clean);
+                    cb_out(clean, url);
+                }
+            }
+        }
+    });
+
+    let cb_err = on_output.clone();
+    let err_task = tokio::spawn(async move {
+        if let Some(s) = stderr {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clean = strip_ansi(&line).trim().to_string();
+                if !clean.is_empty() && !clean.starts_with("WARNING:") {
+                    let url = extract_first_url(&clean);
+                    cb_err(clean, url);
+                }
+            }
+        }
+    });
+
+    let wait_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = out_task.await;
+            let _ = err_task.await;
+            return Err("Вход отменён пользователем".into());
+        }
+        status = tokio::time::timeout(Duration::from_secs(300), child.wait()) => {
+            match status {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(e)) => Err(format!("ошибка процесса входа: {e}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err("Таймаут ожидания входа (5 минут)".into())
+                }
+            }
+        }
+    };
+
+    let _ = out_task.await;
+    let _ = err_task.await;
+
+    let status = wait_res?;
+    let auth = check_harness_auth(profile).await;
+    if !status.success() && auth.status != HarnessAuthStatus::Authenticated {
+        return Err(format!(
+            "Вход для «{}» завершился с кодом {}",
+            profile.name,
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(auth)
+}
+
+fn spawn_interactive_login_terminal(
+    binary: &Path,
+    profile: &HarnessProfile,
+    dir: &Path,
+) -> Result<(), String> {
+    let kind = profile.resolved_kind();
+    let envs = profile_env_vars_for_dir(kind, dir);
+    let cli_args = match kind {
+        HarnessKind::Opencode => "--standalone auth login".to_string(),
+        HarnessKind::Pi => format!("--agent-dir \"{}\"", dir.display()),
+        HarnessKind::Codex => "login".to_string(),
+        HarnessKind::ClaudeCode => "auth login".to_string(),
+        HarnessKind::Antigravity => "login".to_string(),
+    };
+
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        let title = format!("ReTR Login - {}", profile.name.replace('"', ""));
+        let bin_str = binary.to_string_lossy();
+        let inner = format!("\"{bin_str}\" {cli_args} & pause");
+        cmd.args(["/C", "start", &title, "cmd.exe", "/K", &inner]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("не удалось открыть окно терминала: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut env_prefix = String::new();
+        for (k, v) in envs {
+            env_prefix.push_str(&format!("{k}='{}' ", v.replace('\'', "'\\''")));
+        }
+        let script_cmd = format!("{env_prefix}'{}' {cli_args}", binary.display());
+        let apple_script = format!(
+            "tell application \"Terminal\" to do script \"{}\"",
+            script_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        std::process::Command::new("osascript")
+            .args(["-e", &apple_script])
+            .spawn()
+            .map_err(|e| format!("не удалось открыть Terminal.app: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("x-terminal-emulator");
+        cmd.args(["-e", &format!("'{}' {cli_args}", binary.display())]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("не удалось открыть терминал: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Выход из аккаунта строго внутри изолированного профиля ReTR (системный CLI на ПК не затрагивается).
+pub async fn run_harness_logout(profile: &HarnessProfile) -> Result<HarnessAuthInfo, String> {
+    let kind = profile.resolved_kind();
+    let dir = harness_profile_dir(&profile.id);
+    clear_live_harness_quota(&profile.id);
+
+    if let Some(bin) = resolve_harness_binary(profile) {
+        let args: Option<Vec<String>> = match kind {
+            HarnessKind::Codex => Some(vec!["logout".into()]),
+            HarnessKind::ClaudeCode => Some(vec!["auth".into(), "logout".into()]),
+            HarnessKind::Antigravity => Some(vec!["logout".into()]),
+            HarnessKind::Opencode => Some(vec!["auth".into(), "logout".into()]),
+            HarnessKind::Pi => None,
+        };
+        if let Some(args) = args {
+            let mut cmd = build_profile_cli_command(&bin, profile, &args);
+            cmd.stdin(Stdio::null());
+            let _ = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
+        }
+    }
+
+    // Для `pi` и `opencode` (где logout может требовать интерактивного выбора провайдера)
+    // очищаем auth-файл строго внутри изолированного каталога профиля ReTR.
+    if kind == HarnessKind::Pi {
+        let _ = std::fs::remove_file(dir.join("auth.json"));
+    } else if kind == HarnessKind::Opencode {
+        let _ = std::fs::remove_file(dir.join("data").join("opencode").join("auth.json"));
+    }
+
+    Ok(check_harness_auth(profile).await)
 }
 
 #[cfg(test)]
@@ -2043,5 +3056,71 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
                 Err(e) => println!("  MODELS ERR: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn isolated_profile_env_and_auth_parsers_work_for_all_kinds() {
+        assert_eq!(sanitize_profile_id("codex / work #2!"), "codex___work__2_");
+        assert_eq!(sanitize_profile_id("   "), "default");
+
+        let p_legacy = HarnessProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            kind: None,
+            driver_kind: DriverKind::Acp,
+            binary_override: None,
+            default_model: String::new(),
+            reasoning: Reasoning::Auto,
+            extra_args: Vec::new(),
+            strict_isolation: true,
+        };
+        assert_eq!(p_legacy.resolved_kind(), HarnessKind::Antigravity);
+
+        let p_multi =
+            HarnessProfile::from_kind(HarnessKind::Codex, "codex-alt-2", "Codex Запасной");
+        assert_eq!(p_multi.resolved_kind(), HarnessKind::Codex);
+        assert_eq!(p_multi.driver_kind, DriverKind::Codex);
+
+        let fake_dir = PathBuf::from("/tmp/retr-test-prof");
+        let codex_env = profile_env_vars_for_dir(HarnessKind::Codex, &fake_dir);
+        assert_eq!(codex_env[0].0, "CODEX_HOME");
+
+        let claude_env = profile_env_vars_for_dir(HarnessKind::ClaudeCode, &fake_dir);
+        assert_eq!(claude_env[0].0, "CLAUDE_CONFIG_DIR");
+
+        let agy_env = profile_env_vars_for_dir(HarnessKind::Antigravity, &fake_dir);
+        assert_eq!(agy_env[0].0, "ANTIGRAVITY_APP_DATA_DIR");
+
+        let oc_env = profile_env_vars_for_dir(HarnessKind::Opencode, &fake_dir);
+        assert_eq!(oc_env.len(), 4);
+        assert!(oc_env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"));
+        assert!(oc_env.iter().any(|(k, _)| k == "XDG_DATA_HOME"));
+
+        let pi_env = profile_env_vars_for_dir(HarnessKind::Pi, &fake_dir);
+        assert!(pi_env.iter().any(|(k, _)| k == "PI_CODING_AGENT_DIR"));
+        assert!(pi_env
+            .iter()
+            .any(|(k, _)| k == "PI_CODING_AGENT_SESSION_DIR"));
+
+        let cc_ok = parse_claude_auth_status_json(
+            r#"{"loggedIn":true,"email":"alice@example.com","subscriptionType":"max","authMethod":"claude.ai"}"#,
+        )
+        .unwrap();
+        assert_eq!(cc_ok.status, HarnessAuthStatus::Authenticated);
+        assert_eq!(cc_ok.account.as_deref(), Some("alice@example.com (Max)"));
+
+        let cc_no =
+            parse_claude_auth_status_json(r#"{"loggedIn":false,"authMethod":"none"}"#).unwrap();
+        assert_eq!(cc_no.status, HarnessAuthStatus::Unauthenticated);
+
+        let cx_no = parse_codex_auth_status("Not logged in\n", "", false);
+        assert_eq!(cx_no.status, HarnessAuthStatus::Unauthenticated);
+        let cx_ok = parse_codex_auth_status("Logged in using ChatGPT\n", "", true);
+        assert_eq!(cx_ok.status, HarnessAuthStatus::Authenticated);
+
+        assert_eq!(
+            extract_first_url("Open https://auth.openai.com/device?code=1234 in your browser."),
+            Some("https://auth.openai.com/device?code=1234".to_string())
+        );
     }
 }

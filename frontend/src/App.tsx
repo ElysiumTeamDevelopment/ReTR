@@ -1,10 +1,16 @@
 import { useEffect } from "react";
-import { onAgentEvent, onJobFinished, onJobProgress } from "./api/events";
+import {
+  onAgentEvent,
+  onHarnessAuthEvent,
+  onJobFinished,
+  onJobProgress,
+} from "./api/events";
 import { AgentView } from "./components/agent/AgentView";
 import { ProjectsSidebar } from "./components/agent/ProjectsSidebar";
 import { BibleDrawer } from "./components/bible/BibleEditor";
 import { Toasts } from "./components/common/Toasts";
 import { FloatingHud } from "./components/hud/FloatingHud";
+import { OnboardingWizard } from "./components/onboarding/OnboardingWizard";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { TitleBar } from "./components/shell/TitleBar";
 import { WorkbenchView } from "./components/workbench/WorkbenchView";
@@ -23,7 +29,11 @@ export default function App() {
       .getState()
       .load()
       .then(() => {
-        if (settingsRef()?.check_updates_on_start) void checkForUpdatesOnStart();
+        const s = settingsRef();
+        if (s?.check_updates_on_start) void checkForUpdatesOnStart();
+        if (s && s.onboarding_completed === false) {
+          useRetrStore.getState().setOnboardingOpen(true);
+        }
       });
     void useRetrStore.getState().loadEndpoints();
     void useRetrStore.getState().loadHarnesses();
@@ -41,6 +51,11 @@ export default function App() {
     register(onJobProgress((payload) => useRetrStore.getState().handleJobProgress(payload)));
     register(onJobFinished((payload) => useRetrStore.getState().handleJobFinished(payload)));
     register(onAgentEvent((payload) => useRetrStore.getState().handleAgentEvent(payload)));
+    if (typeof onHarnessAuthEvent === "function") {
+      register(
+        onHarnessAuthEvent((payload) => useRetrStore.getState().handleHarnessAuthEvent(payload)),
+      );
+    }
 
     return () => {
       alive = false;
@@ -64,6 +79,7 @@ export default function App() {
       </div>
       <BibleDrawer />
       <SettingsDrawer />
+      <OnboardingWizard />
       <Toasts />
     </div>
   );

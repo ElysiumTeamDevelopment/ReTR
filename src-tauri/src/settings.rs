@@ -102,7 +102,9 @@ pub struct Settings {
     pub api_endpoints: Vec<ApiEndpoint>,
     /// ID активного API Endpoint для чата и батч-перевода.
     pub active_endpoint_id: Option<String>,
-    /// Профили внешних CLI/ACP harness'ов (Antigravity, OpenCode, Claude Code, Codex, pi — RETR_ARCH §7.2).
+    /// Пройден ли мастер первоначальной настройки (выбор и вход в харнессы / API Endpoints).
+    pub onboarding_completed: bool,
+    /// Профили внешних CLI/ACP harness'ов (экземпляры/аккаунты с полной изоляцией — RETR_ARCH §7.2).
     pub external_harnesses: Vec<HarnessProfile>,
     /// ID активного внешнего harness'а (если `Some`, чат и батч идут через него вместо API Endpoint).
     pub active_harness_id: Option<String>,
@@ -147,6 +149,7 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             api_endpoints: Vec::new(),
             active_endpoint_id: None,
+            onboarding_completed: false,
             external_harnesses: Vec::new(),
             active_harness_id: None,
             subagent_fast_slot: ModelSlot::default(),
@@ -169,10 +172,23 @@ impl SettingsStore {
         let path = config_dir.map(|d| d.join("settings.json"));
         let settings = match path.as_ref() {
             Some(p) => match std::fs::read_to_string(p).ok() {
-                Some(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                    tracing::warn!("failed to parse settings, using defaults: {e}");
-                    Settings::default()
-                }),
+                Some(text) => {
+                    let raw_has_onboarding = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("onboarding_completed").cloned())
+                        .is_some();
+                    let mut parsed: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
+                        tracing::warn!("failed to parse settings, using defaults: {e}");
+                        Settings::default()
+                    });
+                    if !raw_has_onboarding
+                        && (!parsed.api_endpoints.is_empty()
+                            || !parsed.external_harnesses.is_empty())
+                    {
+                        parsed.onboarding_completed = true;
+                    }
+                    parsed
+                }
                 None => Self::migrate_legacy().unwrap_or_default(),
             },
             None => Settings::default(),

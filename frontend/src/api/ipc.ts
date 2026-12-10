@@ -27,6 +27,7 @@ import type {
   EntryRow,
   ExportTlResult,
   GlossaryTermInput,
+  HarnessAuthInfo,
   HarnessModelInfo,
   HarnessProfile,
   HarnessQuotaInfo,
@@ -363,10 +364,17 @@ export const api = {
   retrHarnessesDetect: () => call<HarnessesListOk>("retr_harnesses_detect"),
   retrHarnessUpsert: (profile: HarnessProfile) =>
     call<HarnessesListOk>("retr_harness_upsert", { profile }),
+  retrHarnessDelete: (id: string, wipeProfileData = true) =>
+    call<HarnessesListOk>("retr_harness_delete", { id, wipe_profile_data: wipeProfileData }),
   retrHarnessSetActive: (id: string | null) =>
     call<HarnessesListOk>("retr_harness_set_active", { id }),
   retrHarnessListModels: (id: string) => call<HarnessModelInfo[]>("retr_harness_list_models", { id }),
   retrHarnessQuotas: () => call<HarnessQuotaInfo[]>("retr_harness_quotas"),
+  retrHarnessAuthCheck: (id: string) => call<HarnessAuthInfo>("retr_harness_auth_check", { id }),
+  retrHarnessAuthLogin: (id: string, provider?: string | null) =>
+    call<void>("retr_harness_auth_login", { id, provider: provider ?? null }),
+  retrHarnessAuthCancel: (id: string) => call<boolean>("retr_harness_auth_cancel", { id }),
+  retrHarnessAuthLogout: (id: string) => call<HarnessAuthInfo>("retr_harness_auth_logout", { id }),
 
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
     call<QaResolveResult>("retr_resolve_qa_issue", {
