@@ -663,6 +663,8 @@ ReTR проектируется так, чтобы **минимизироват�
 - **Кросс-харнессное делегирование субагентов и батча (`API ↔ CLI ↔ другой CLI`):** ✅
   - В `spawn_harness_chat_turn` и `spawn_chat_turn` подключён единый маршрутизатор `resolve_routed_target` и общие триггеры `build_subagent_trigger` / `build_batch_trigger`: внешние CLI-харнессы (Codex, Claude Code, Antigravity, OpenCode, `pi`) запускают ReTR-субагентов, отображаемых в сайдбаре и HUD (с индивидуальной отменой и `spawn_blocking` в `McpHttpServer` для синхронных вызовов);
   - `ModelSlot` (`fast` / `strong` в `settings.rs` и `SettingsDrawer.tsx`) и MCP-инструменты `spawn_subagent` / `start_batch_translate` поддерживают `harness_id` наравне с `endpoint_id` (с защитой через `subagent_allow_model_override` и 4-слойной изоляцией).
+- **Управление фоновыми субагентами из MCP (TODO):**
+  - [ ] Добавить 16-й MCP-инструмент `cancel_subagent(session_id)` (с защитой — разрешено отменять только дочерние сессии `kind == "subagent"`), чтобы основной агент мог сам останавливать лишних или зависших фоновых субагентов через отмену их `CancellationToken` и обновление статуса в БД/UI.
 - **Переработка подключения и работы с внешними харнессами, мультиаккаунты (TODO):**
   - [ ] Переработать архитектуру подключения и управления внешними CLI/ACP-харнессами (единый жизненный цикл, диагностика, прозрачный статус и изоляция профилей);
   - [ ] Поддержка **нескольких аккаунтов / экземпляров одного харнесса** (например, несколько профилей Codex / Claude Code / Antigravity / OpenCode / `pi` через штатные изолированные директории/env-переменные каждого CLI вроде `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `ANTIGRAVITY_APP_DATA_DIR` и т.д., без ручного чтения секретов);
