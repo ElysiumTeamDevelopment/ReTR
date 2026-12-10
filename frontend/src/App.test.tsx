@@ -905,4 +905,62 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(screen.getByTestId("hud-quota-codex").textContent).toContain("5ч лимит");
     expect(screen.getByTestId("hud-quota-codex").textContent).toContain("3%");
   });
+
+  it("allows routing subagent fast/strong slots to external CLI harnesses or API endpoints in SettingsDrawer", async () => {
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [
+        {
+          id: "codex",
+          name: "OpenAI Codex",
+          driver_kind: "codex",
+          installed: true,
+          binary_path: "C:/scoop/shims/codex.exe",
+          version: "0.174.0",
+          default_model: "gpt-6.2-sol",
+          reasoning: "low",
+          extra_args: [],
+          strict_isolation: true,
+          binary_override: null,
+          supports_model_listing: true,
+        },
+      ],
+      active_harness_id: null,
+    });
+    apiMocks.retrHarnessListModels.mockResolvedValue([
+      {
+        id: "gpt-6.2-sol",
+        display_name: "GPT-6.2-Sol",
+        context_limit: 500_000,
+        disabled: false,
+        supports_reasoning: true,
+        reasoning_levels: [{ value: "low" }, { value: "high" }],
+        default_reasoning: "low",
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("batch-menu-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("batch-menu-btn"));
+    const seg = screen.getByRole("radiogroup", { name: "Режим батча" });
+    expect(seg.className).toContain("cols-3");
+
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    await waitFor(() => expect(screen.getByTestId("settings-tab-agent")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("settings-tab-agent"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("subagent_strong_slot-provider-select")).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByTestId("subagent_strong_slot-provider-select"), {
+      target: { value: "harness:codex" },
+    });
+
+    await waitFor(() => expect(apiMocks.settingsSet).toHaveBeenCalled());
+    const lastPatch = apiMocks.settingsSet.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(lastPatch.subagent_strong_slot).toMatchObject({
+      harness_id: "codex",
+      endpoint_id: null,
+      model: "gpt-6.2-sol",
+    });
+  });
 });

@@ -190,7 +190,19 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let response = dispatch_jsonrpc_with_run(&service, &session_id, run_id, &req);
+    let svc_blocking = service.clone();
+    let sid_blocking = session_id.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        dispatch_jsonrpc_with_run(&svc_blocking, &sid_blocking, run_id, &req)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32603, "message": format!("MCP worker panicked: {e}") }
+        })
+    });
     write_http(&mut stream, 200, &response.to_string(), Some(&session_id)).await?;
     Ok(())
 }

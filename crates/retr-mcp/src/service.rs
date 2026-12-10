@@ -36,6 +36,8 @@ pub struct BatchTriggerRequest {
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
+    pub harness_id: Option<String>,
+    #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -49,6 +51,8 @@ pub struct SubagentTriggerRequest {
     pub background: bool,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub harness_id: Option<String>,
     #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default)]
@@ -683,6 +687,7 @@ impl McpService {
                 concurrency: None,
                 prefill_tm: true,
                 profile: None,
+                harness_id: None,
                 endpoint_id: None,
                 model: None,
             });

@@ -471,7 +471,7 @@ export function AgentView() {
                   <div className="batch-pop-title">Батч-перевод (1 воркер = 1 файл)</div>
                   <div className="batch-pop-field">
                     <span>Режим воркеров</span>
-                    <div className="m3-segmented" role="radiogroup" aria-label="Режим батча">
+                    <div className="m3-segmented cols-3" role="radiogroup" aria-label="Режим батча">
                       {(
                         [
                           { id: "auto", label: "Авто" },

@@ -192,6 +192,7 @@ export interface RecentProjectEntry {
 }
 
 export interface ModelSlot {
+  harness_id?: string | null;
   endpoint_id?: string | null;
   model?: string | null;
   reasoning?: ReasoningMode | null;

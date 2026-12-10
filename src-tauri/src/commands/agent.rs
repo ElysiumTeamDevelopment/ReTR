@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use retr_agent::harness::resolve_harness_model_context_limit;
 use retr_agent::prompts::build_bible_prompt;
 use retr_agent::{
     detect_harnesses, fetch_harness_quotas, list_harness_models, merge_with_default_harnesses,
@@ -11,7 +12,7 @@ use retr_agent::{
     EntryAttachment, ExternalHarnessRunner, HarnessDetectedInfo, HarnessModelInfo, HarnessProfile,
     HarnessQuotaInfo, InlineEditRequest,
 };
-use retr_mcp::McpService;
+use retr_mcp::{BatchTriggerFn, McpService, SubagentTriggerFn};
 use retr_project::{
     BatchJobSummary, ChatMessageRow, ChatSessionRow, CheckpointRow, EntryRow, MessageRewindPreview,
     MessageRewindResult, ProjectDb, ProjectOverview, QaAction, QaResolutionRow,
@@ -137,46 +138,127 @@ fn resolve_endpoint_and_key(
     Ok((ep, key))
 }
 
-struct RoutedEndpoint {
-    endpoint: ApiEndpoint,
-    api_key: Option<String>,
-    model_override: Option<String>,
+#[derive(Clone, Debug)]
+enum ExecutionTarget {
+    Api {
+        endpoint: ApiEndpoint,
+        api_key: Option<String>,
+        model_override: Option<String>,
+    },
+    Harness {
+        profile: HarnessProfile,
+        model_override: Option<String>,
+        reasoning: Reasoning,
+    },
+}
+
+struct RoutedTarget {
+    target: ExecutionTarget,
     note: Option<String>,
 }
 
-fn resolve_routed_endpoint(
+fn resolve_harness_by_id(
+    settings: &crate::settings::Settings,
+    harness_id: &str,
+) -> Result<HarnessProfile, AppError> {
+    merge_with_default_harnesses(&settings.external_harnesses)
+        .into_iter()
+        .find(|p| p.id == harness_id)
+        .ok_or_else(|| AppError::NotFound(format!("внешний harness `{harness_id}` не найден")))
+}
+
+fn apply_model_and_reasoning(
+    parent: &ExecutionTarget,
+    model: Option<String>,
+    reasoning: Option<Reasoning>,
+) -> ExecutionTarget {
+    match parent.clone() {
+        ExecutionTarget::Api {
+            mut endpoint,
+            api_key,
+            model_override,
+        } => {
+            if let Some(r) = reasoning {
+                endpoint.reasoning = r;
+            }
+            ExecutionTarget::Api {
+                endpoint,
+                api_key,
+                model_override: model.or(model_override),
+            }
+        }
+        ExecutionTarget::Harness {
+            profile,
+            model_override,
+            reasoning: parent_reasoning,
+        } => ExecutionTarget::Harness {
+            profile,
+            model_override: model.or(model_override),
+            reasoning: reasoning.unwrap_or(parent_reasoning),
+        },
+    }
+}
+
+fn resolve_routed_target(
     state: &AppState,
-    parent_ep: &ApiEndpoint,
-    parent_key: Option<String>,
-    parent_model: Option<String>,
+    parent: &ExecutionTarget,
     profile: Option<&str>,
+    req_harness_id: Option<&str>,
     req_endpoint_id: Option<&str>,
     req_model: Option<&str>,
-) -> Result<RoutedEndpoint, AppError> {
+) -> Result<RoutedTarget, AppError> {
     let settings = lock(&state.settings).get().clone();
+    let clean_hid = req_harness_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_ep_id = req_endpoint_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_model = req_model.map(str::trim).filter(|s| !s.is_empty());
     let mut note: Option<String> = None;
 
-    if clean_ep_id.is_some() || clean_model.is_some() {
+    if clean_hid.is_some() || clean_ep_id.is_some() || clean_model.is_some() {
         if settings.subagent_allow_model_override {
-            let (endpoint, api_key) = if let Some(eid) = clean_ep_id {
-                resolve_endpoint_and_key(state, Some(eid))?
-            } else {
-                (parent_ep.clone(), parent_key)
-            };
-            let model_override = clean_model
-                .map(ToString::to_string)
-                .or_else(|| Some(endpoint.default_model.clone()));
-            return Ok(RoutedEndpoint {
-                endpoint,
-                api_key,
-                model_override,
+            if let Some(hid) = clean_hid {
+                let hp = resolve_harness_by_id(&settings, hid)?;
+                let model_override = clean_model.map(ToString::to_string).or_else(|| {
+                    if hp.default_model.trim().is_empty() {
+                        None
+                    } else {
+                        Some(hp.default_model.clone())
+                    }
+                });
+                let reasoning = hp.reasoning;
+                return Ok(RoutedTarget {
+                    target: ExecutionTarget::Harness {
+                        profile: hp,
+                        model_override,
+                        reasoning,
+                    },
+                    note: None,
+                });
+            }
+            if let Some(eid) = clean_ep_id {
+                let (endpoint, api_key) = resolve_endpoint_and_key(state, Some(eid))?;
+                let model_override = clean_model
+                    .map(ToString::to_string)
+                    .or_else(|| Some(endpoint.default_model.clone()));
+                return Ok(RoutedTarget {
+                    target: ExecutionTarget::Api {
+                        endpoint,
+                        api_key,
+                        model_override,
+                    },
+                    note: None,
+                });
+            }
+            return Ok(RoutedTarget {
+                target: apply_model_and_reasoning(
+                    parent,
+                    clean_model.map(ToString::to_string),
+                    None,
+                ),
                 note: None,
             });
         }
         note = Some(
-            "Явный выбор endpoint_id/model отключён в Настройках — использован настроенный профиль."
+            "Явный выбор harness_id/endpoint_id/model отключён в Настройках — использован настроенный профиль."
                 .to_string(),
         );
     }
@@ -193,6 +275,11 @@ fn resolve_routed_endpoint(
     };
 
     if let Some(slot) = slot {
+        let slot_hid = slot
+            .harness_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let slot_ep_id = slot
             .endpoint_id
             .as_deref()
@@ -204,48 +291,70 @@ fn resolve_routed_endpoint(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if let Some(eid) = slot_ep_id {
-            if let Ok((mut endpoint, api_key)) = resolve_endpoint_and_key(state, Some(eid)) {
-                if let Some(r) = slot.reasoning {
-                    endpoint.reasoning = r;
+        if let Some(hid) = slot_hid {
+            match resolve_harness_by_id(&settings, hid) {
+                Ok(hp) => {
+                    let reasoning = slot.reasoning.unwrap_or(hp.reasoning);
+                    let model_override = slot_model.map(ToString::to_string).or_else(|| {
+                        if hp.default_model.trim().is_empty() {
+                            None
+                        } else {
+                            Some(hp.default_model.clone())
+                        }
+                    });
+                    return Ok(RoutedTarget {
+                        target: ExecutionTarget::Harness {
+                            profile: hp,
+                            model_override,
+                            reasoning,
+                        },
+                        note,
+                    });
                 }
-                let model_override = slot_model
-                    .map(ToString::to_string)
-                    .or_else(|| Some(endpoint.default_model.clone()));
-                return Ok(RoutedEndpoint {
-                    endpoint,
-                    api_key,
-                    model_override,
-                    note,
-                });
+                Err(err) => {
+                    note = Some(format!(
+                        "Слот модели указывает на недоступный harness `{hid}` ({err}) — использован текущий драйвер."
+                    ));
+                }
             }
-        } else if let Some(m) = slot_model {
-            let mut endpoint = parent_ep.clone();
-            if let Some(r) = slot.reasoning {
-                endpoint.reasoning = r;
+        } else if let Some(eid) = slot_ep_id {
+            match resolve_endpoint_and_key(state, Some(eid)) {
+                Ok((mut endpoint, api_key)) => {
+                    if let Some(r) = slot.reasoning {
+                        endpoint.reasoning = r;
+                    }
+                    let model_override = slot_model
+                        .map(ToString::to_string)
+                        .or_else(|| Some(endpoint.default_model.clone()));
+                    return Ok(RoutedTarget {
+                        target: ExecutionTarget::Api {
+                            endpoint,
+                            api_key,
+                            model_override,
+                        },
+                        note,
+                    });
+                }
+                Err(err) => {
+                    note = Some(format!(
+                        "Слот модели указывает на недоступный эндпоинт `{eid}` ({err}) — использован текущий драйвер."
+                    ));
+                }
             }
-            return Ok(RoutedEndpoint {
-                endpoint,
-                api_key: parent_key,
-                model_override: Some(m.to_string()),
-                note,
-            });
-        } else if let Some(r) = slot.reasoning {
-            let mut endpoint = parent_ep.clone();
-            endpoint.reasoning = r;
-            return Ok(RoutedEndpoint {
-                endpoint,
-                api_key: parent_key,
-                model_override: parent_model,
+        } else if slot_model.is_some() || slot.reasoning.is_some() {
+            return Ok(RoutedTarget {
+                target: apply_model_and_reasoning(
+                    parent,
+                    slot_model.map(ToString::to_string),
+                    slot.reasoning,
+                ),
                 note,
             });
         }
     }
 
-    Ok(RoutedEndpoint {
-        endpoint: parent_ep.clone(),
-        api_key: parent_key,
-        model_override: parent_model,
+    Ok(RoutedTarget {
+        target: parent.clone(),
         note,
     })
 }
@@ -857,6 +966,343 @@ struct ChatTurnArgs {
     context_limit: Option<i64>,
 }
 
+/// Создаёт единый MCP-триггер `start_batch_translate`, поддерживающий кросс-харнессную маршрутизацию
+/// (API Endpoint ↔ внешний CLI/ACP Harness через слоты `fast`/`strong` или явный override).
+fn build_batch_trigger<R: Runtime>(
+    app: &AppHandle<R>,
+    db_path: PathBuf,
+    session_id: i64,
+    parent_target: ExecutionTarget,
+) -> BatchTriggerFn {
+    let app_batch = app.clone();
+    Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
+        let st = app_batch.state::<AppState>();
+        let RoutedTarget { target, note } = resolve_routed_target(
+            &st,
+            &parent_target,
+            req.profile.as_deref().or(Some("fast")),
+            req.harness_id.as_deref(),
+            req.endpoint_id.as_deref(),
+            req.model.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+        let mode = match req.mode.as_deref() {
+            Some("pipeline") => BatchMode::Pipeline,
+            Some("autonomous_agent") => BatchMode::AutonomousAgent,
+            _ => BatchMode::Auto,
+        };
+        let cfg = BatchConfig {
+            file_ids: req.file_ids,
+            scene_labels: req.scene_labels,
+            only_untranslated: req.only_untranslated,
+            chunk_size: req.chunk_size.unwrap_or(70),
+            mode,
+            concurrency: req.concurrency.unwrap_or(0),
+            prefill_tm: req.prefill_tm,
+            ..Default::default()
+        };
+
+        let job = match target {
+            ExecutionTarget::Api {
+                endpoint: target_ep,
+                api_key: target_key,
+                model_override: target_model,
+            } => {
+                let effective_model = target_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&target_ep.default_model)
+                    .to_string();
+                let job = BatchEngine::create_job(
+                    &mut db,
+                    "builtin_api",
+                    Some(&target_ep.id),
+                    Some(&effective_model),
+                    &cfg,
+                )
+                .map_err(|e| e.to_string())?;
+                spawn_batch_job_runner(
+                    &app_batch,
+                    &st,
+                    db_path.clone(),
+                    job.id,
+                    Some(session_id),
+                    target_ep,
+                    target_key,
+                    target_model,
+                );
+                job
+            }
+            ExecutionTarget::Harness {
+                profile: target_prof,
+                model_override: target_model,
+                reasoning: target_reason,
+            } => {
+                let eff_model = target_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(target_prof.default_model.as_str());
+                let job = BatchEngine::create_job(
+                    &mut db,
+                    target_prof.driver_kind.as_str(),
+                    Some(&target_prof.id),
+                    if eff_model.is_empty() {
+                        None
+                    } else {
+                        Some(eff_model)
+                    },
+                    &cfg,
+                )
+                .map_err(|e| e.to_string())?;
+                spawn_harness_batch_job_runner(
+                    &app_batch,
+                    &st,
+                    db_path.clone(),
+                    job.id,
+                    Some(session_id),
+                    target_prof,
+                    target_model,
+                    target_reason,
+                );
+                job
+            }
+        };
+
+        let mut out = serde_json::to_value(&job).map_err(|e| e.to_string())?;
+        if let Some(n) = note {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("note".into(), serde_json::json!(n));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Создаёт единый MCP-триггер `spawn_subagent` для встроенного API-чата и всех внешних CLI/ACP harness'ов.
+/// Поддерживает кросс-харнессное делегирование (API ↔ CLI ↔ другой CLI) с изоляцией,
+/// отображением в сайдбаре/HUD и индивидуальной отменой.
+#[allow(clippy::too_many_arguments)]
+fn build_subagent_trigger<R: Runtime>(
+    app: &AppHandle<R>,
+    db_path: PathBuf,
+    tl_dir: PathBuf,
+    session_id: i64,
+    parent_target: ExecutionTarget,
+    run_cfg: AgentRunConfig,
+    cancel_parent_for_sync: CancellationToken,
+) -> SubagentTriggerFn {
+    let app_sub = app.clone();
+    Arc::new(move |req: retr_mcp::SubagentTriggerRequest| {
+        let st = app_sub.state::<AppState>();
+        let RoutedTarget { target, note } = resolve_routed_target(
+            &st,
+            &parent_target,
+            req.profile.as_deref().or(Some("fast")),
+            req.harness_id.as_deref(),
+            req.endpoint_id.as_deref(),
+            req.model.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (driver_str, profile_id_str, effective_model, ctx_limit, target_meta) = match &target {
+            ExecutionTarget::Api {
+                endpoint,
+                model_override,
+                ..
+            } => {
+                let eff = model_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&endpoint.default_model)
+                    .to_string();
+                (
+                    "builtin_api".to_string(),
+                    endpoint.id.clone(),
+                    eff,
+                    endpoint.context_limit,
+                    ("endpoint_id", endpoint.id.clone()),
+                )
+            }
+            ExecutionTarget::Harness {
+                profile,
+                model_override,
+                ..
+            } => {
+                let eff = model_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(profile.default_model.trim())
+                    .to_string();
+                let ctx = resolve_harness_model_context_limit(profile, &eff);
+                (
+                    profile.driver_kind.as_str().to_string(),
+                    profile.id.clone(),
+                    eff,
+                    ctx,
+                    ("harness_id", profile.id.clone()),
+                )
+            }
+        };
+
+        let child_session = {
+            let db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+            let model_opt = (!effective_model.is_empty()).then_some(effective_model.as_str());
+            let sess = db
+                .create_chat_session(
+                    req.title.trim(),
+                    "subagent",
+                    Some(session_id),
+                    None,
+                    None,
+                    Some(&driver_str),
+                    Some(&profile_id_str),
+                    model_opt,
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = db.update_chat_session_telemetry(sess.id, "running", 0, 0, None, ctx_limit);
+            sess
+        };
+
+        let _ = app_sub.emit(
+            "agent://event",
+            &AgentEvent::SubagentCreated {
+                parent_session_id: Some(session_id),
+                child_session_id: child_session.id,
+                title: child_session.title.clone(),
+            },
+        );
+
+        // Вложенные субагенты намеренно отключены (без subagent_trigger), чтобы исключить бесконечную рекурсию.
+        let child_mcp = Arc::new(McpService::from_db_path(db_path.clone()));
+
+        // Независимый канал событий и токен отмены для каждого субагента —
+        // фоновый субагент продолжает жить и стримить даже после завершения родительского хода,
+        // и его можно остановить отдельно из сайдбара.
+        let child_cancel = if req.background {
+            CancellationToken::new()
+        } else {
+            cancel_parent_for_sync.child_token()
+        };
+        lock(&st.chat_cancels).insert(child_session.id, child_cancel.clone());
+
+        let (child_tx, mut child_rx) = mpsc::channel::<AgentEvent>(128);
+        let app_child_emit = app_sub.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(ev) = child_rx.recv().await {
+                let _ = app_child_emit.emit("agent://event", &ev);
+            }
+        });
+
+        let child_id = child_session.id;
+        let db_run = db_path.clone();
+        let tl_run = tl_dir.clone();
+        let task_run = req.task;
+        let eff_model_run = effective_model.clone();
+        let run_cfg_child = AgentRunConfig {
+            max_tool_turns: if run_cfg.max_tool_turns == 0 {
+                60
+            } else {
+                run_cfg.max_tool_turns.min(60)
+            },
+            context_limit: ctx_limit,
+            auto_compact_enabled: false,
+            auto_compact_threshold_pct: run_cfg.auto_compact_threshold_pct,
+        };
+
+        let fut = async move {
+            match target {
+                ExecutionTarget::Api {
+                    endpoint, api_key, ..
+                } => {
+                    BuiltinApiDriver::run_chat_turn_with_config(
+                        &db_run,
+                        child_mcp,
+                        endpoint,
+                        api_key,
+                        Some(eff_model_run),
+                        child_id,
+                        task_run,
+                        Vec::new(),
+                        None,
+                        run_cfg_child,
+                        child_tx,
+                        child_cancel,
+                    )
+                    .await
+                }
+                ExecutionTarget::Harness {
+                    profile, reasoning, ..
+                } => {
+                    let model_arg = (!eff_model_run.is_empty()).then_some(eff_model_run);
+                    ExternalHarnessRunner::run_chat_turn(
+                        &db_run,
+                        Some(&tl_run),
+                        child_mcp,
+                        profile,
+                        model_arg,
+                        Some(reasoning),
+                        ctx_limit,
+                        child_id,
+                        task_run,
+                        Vec::new(),
+                        None,
+                        child_tx,
+                        child_cancel,
+                    )
+                    .await
+                }
+            }
+        };
+
+        if req.background {
+            let app_bg_done = app_sub.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = fut.await;
+                let st_done = app_bg_done.state::<AppState>();
+                lock(&st_done.chat_cancels).remove(&child_id);
+            });
+
+            let mut out = serde_json::json!({
+                "ok": true,
+                "background": true,
+                "status": "running",
+                "session_id": child_session.id,
+                "title": child_session.title,
+                "driver": driver_str,
+                "model": effective_model,
+                "note": note,
+            });
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(target_meta.0.into(), serde_json::json!(target_meta.1));
+            }
+            return Ok(out);
+        }
+
+        let handle = tokio::runtime::Handle::current();
+        let child_result = handle.block_on(fut);
+        lock(&st.chat_cancels).remove(&child_id);
+        let final_text = child_result.map_err(|e| e.to_string())?;
+
+        let mut out = serde_json::json!({
+            "ok": true,
+            "background": false,
+            "status": "completed",
+            "session_id": child_session.id,
+            "title": child_session.title,
+            "driver": driver_str,
+            "model": effective_model,
+            "result": final_text,
+            "note": note,
+        });
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(target_meta.0.into(), serde_json::json!(target_meta.1));
+        }
+        Ok(out)
+    })
+}
+
 fn spawn_chat_turn<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -872,7 +1318,7 @@ fn spawn_chat_turn<R: Runtime>(
         reuse_user_message_id,
         context_limit,
     } = args;
-    let (db_path, _) = active_db_path_and_lang(state)?;
+    let (db_path, _, tl_dir) = active_db_path_lang_and_tl(state)?;
     let run_cfg = {
         let s = lock(&state.settings).get().clone();
         AgentRunConfig {
@@ -900,239 +1346,21 @@ fn spawn_chat_turn<R: Runtime>(
         }
     });
 
-    // Подключаем триггер `start_batch_translate` в McpService, чтобы агент мог запускать BatchEngine прямо из чата!
-    let app_batch = app.clone();
-    let ep_batch = endpoint.clone();
-    let key_batch = api_key.clone();
-    let model_batch = model_override.clone();
-    let db_batch = db_path.clone();
-    let trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
-        let st = app_batch.state::<AppState>();
-        let RoutedEndpoint {
-            endpoint: target_ep,
-            api_key: target_key,
-            model_override: target_model,
-            note,
-        } = resolve_routed_endpoint(
-            &st,
-            &ep_batch,
-            key_batch.clone(),
-            model_batch.clone(),
-            req.profile.as_deref().or(Some("fast")),
-            req.endpoint_id.as_deref(),
-            req.model.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
-        let mode = match req.mode.as_deref() {
-            Some("pipeline") => BatchMode::Pipeline,
-            Some("autonomous_agent") => BatchMode::AutonomousAgent,
-            _ => BatchMode::Auto,
-        };
-        let cfg = BatchConfig {
-            file_ids: req.file_ids,
-            scene_labels: req.scene_labels,
-            only_untranslated: req.only_untranslated,
-            chunk_size: req.chunk_size.unwrap_or(70),
-            mode,
-            concurrency: req.concurrency.unwrap_or(0),
-            prefill_tm: req.prefill_tm,
-            ..Default::default()
-        };
-        let effective_model = target_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&target_ep.default_model)
-            .to_string();
-        let job = BatchEngine::create_job(
-            &mut db,
-            "builtin_api",
-            Some(&target_ep.id),
-            Some(&effective_model),
-            &cfg,
-        )
-        .map_err(|e| e.to_string())?;
-        spawn_batch_job_runner(
-            &app_batch,
-            &st,
-            db_batch.clone(),
-            job.id,
-            Some(session_id),
-            target_ep,
-            target_key,
-            target_model,
-        );
-        let mut out = serde_json::to_value(&job).map_err(|e| e.to_string())?;
-        if let Some(n) = note {
-            if let Some(obj) = out.as_object_mut() {
-                obj.insert("note".into(), serde_json::json!(n));
-            }
-        }
-        Ok(out)
-    });
-
-    // Подключаем триггер `spawn_subagent`: по умолчанию запускает неограниченное число
-    // фоновых субагентов параллельно (без блокировки родительского чата), либо ждёт при `background: false`.
-    let app_sub = app.clone();
-    let ep_sub = endpoint.clone();
-    let key_sub = api_key.clone();
-    let model_sub = model_override.clone();
-    let db_sub = db_path.clone();
-    let cancel_parent_for_sync = cancel.clone();
-    let run_cfg_sub = run_cfg.clone();
-    let subagent_trigger = Arc::new(move |req: retr_mcp::SubagentTriggerRequest| {
-        let st = app_sub.state::<AppState>();
-        let RoutedEndpoint {
-            endpoint: target_ep,
-            api_key: target_key,
-            model_override: target_model,
-            note,
-        } = resolve_routed_endpoint(
-            &st,
-            &ep_sub,
-            key_sub.clone(),
-            model_sub.clone(),
-            req.profile.as_deref().or(Some("fast")),
-            req.endpoint_id.as_deref(),
-            req.model.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        let effective_model = target_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&target_ep.default_model)
-            .to_string();
-
-        let child_session = {
-            let db = ProjectDb::open(&db_sub).map_err(|e| e.to_string())?;
-            let sess = db
-                .create_chat_session(
-                    req.title.trim(),
-                    "subagent",
-                    Some(session_id),
-                    None,
-                    None,
-                    Some("builtin_api"),
-                    Some(&target_ep.id),
-                    Some(&effective_model),
-                )
-                .map_err(|e| e.to_string())?;
-            let _ = db.update_chat_session_telemetry(
-                sess.id,
-                "running",
-                0,
-                0,
-                None,
-                target_ep.context_limit,
-            );
-            sess
-        };
-
-        let _ = app_sub.emit(
-            "agent://event",
-            &AgentEvent::SubagentCreated {
-                parent_session_id: Some(session_id),
-                child_session_id: child_session.id,
-                title: child_session.title.clone(),
-            },
-        );
-
-        let child_mcp = Arc::new(McpService::from_db_path(db_sub.clone()));
-        let child_cfg = AgentRunConfig {
-            max_tool_turns: run_cfg_sub.max_tool_turns.min(60),
-            context_limit: target_ep.context_limit,
-            auto_compact_enabled: false,
-            auto_compact_threshold_pct: run_cfg_sub.auto_compact_threshold_pct,
-        };
-
-        // Независимый канал событий и токен отмены для каждого субагента —
-        // фоновый субагент продолжает жить и стримить даже после завершения родительского хода,
-        // и его можно остановить отдельно из сайдбара.
-        let child_cancel = if req.background {
-            CancellationToken::new()
-        } else {
-            cancel_parent_for_sync.child_token()
-        };
-        lock(&st.chat_cancels).insert(child_session.id, child_cancel.clone());
-
-        let (child_tx, mut child_rx) = mpsc::channel::<AgentEvent>(128);
-        let app_child_emit = app_sub.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(ev) = child_rx.recv().await {
-                let _ = app_child_emit.emit("agent://event", &ev);
-            }
-        });
-
-        if req.background {
-            let db_bg = db_sub.clone();
-            let app_bg_done = app_sub.clone();
-            let child_id = child_session.id;
-            let ep_bg = target_ep.clone();
-            let model_bg = effective_model.clone();
-            let task_bg = req.task;
-            tauri::async_runtime::spawn(async move {
-                let _ = BuiltinApiDriver::run_chat_turn_with_config(
-                    &db_bg,
-                    child_mcp,
-                    ep_bg,
-                    target_key,
-                    Some(model_bg),
-                    child_id,
-                    task_bg,
-                    Vec::new(),
-                    None,
-                    child_cfg,
-                    child_tx,
-                    child_cancel,
-                )
-                .await;
-                let st_done = app_bg_done.state::<AppState>();
-                lock(&st_done.chat_cancels).remove(&child_id);
-            });
-
-            return Ok(serde_json::json!({
-                "ok": true,
-                "background": true,
-                "status": "running",
-                "session_id": child_session.id,
-                "title": child_session.title,
-                "endpoint_id": target_ep.id,
-                "model": effective_model,
-                "note": note,
-            }));
-        }
-
-        let handle = tokio::runtime::Handle::current();
-        let child_result = handle.block_on(BuiltinApiDriver::run_chat_turn_with_config(
-            &db_sub,
-            child_mcp,
-            target_ep.clone(),
-            target_key,
-            Some(effective_model.clone()),
-            child_session.id,
-            req.task,
-            Vec::new(),
-            None,
-            child_cfg,
-            child_tx,
-            child_cancel,
-        ));
-        lock(&st.chat_cancels).remove(&child_session.id);
-        let final_text = child_result.map_err(|e| e.to_string())?;
-
-        Ok(serde_json::json!({
-            "ok": true,
-            "background": false,
-            "status": "completed",
-            "session_id": child_session.id,
-            "title": child_session.title,
-            "endpoint_id": target_ep.id,
-            "model": effective_model,
-            "result": final_text,
-            "note": note,
-        }))
-    });
+    let parent_target = ExecutionTarget::Api {
+        endpoint: endpoint.clone(),
+        api_key: api_key.clone(),
+        model_override: model_override.clone(),
+    };
+    let trigger = build_batch_trigger(app, db_path.clone(), session_id, parent_target.clone());
+    let subagent_trigger = build_subagent_trigger(
+        app,
+        db_path.clone(),
+        tl_dir,
+        session_id,
+        parent_target,
+        run_cfg.clone(),
+        cancel.clone(),
+    );
 
     let mcp = Arc::new(
         McpService::from_db_path(db_path.clone())
@@ -1189,6 +1417,15 @@ fn spawn_harness_chat_turn<R: Runtime>(
         reuse_user_message_id,
     } = args;
     let (db_path, _, tl_dir) = active_db_path_lang_and_tl(state)?;
+    let run_cfg = {
+        let s = lock(&state.settings).get().clone();
+        AgentRunConfig {
+            max_tool_turns: s.agent_max_tool_turns,
+            context_limit,
+            auto_compact_enabled: s.auto_compact_enabled,
+            auto_compact_threshold_pct: s.auto_compact_threshold_pct.clamp(50, 95),
+        }
+    };
 
     let cancel = CancellationToken::new();
     {
@@ -1206,60 +1443,28 @@ fn spawn_harness_chat_turn<R: Runtime>(
         }
     });
 
-    // Подключаем `start_batch_translate` через HarnessBatchWorker!
-    let app_batch = app.clone();
-    let prof_batch = profile.clone();
-    let model_batch = model_override.clone();
-    let reason_batch = reasoning_override.unwrap_or(profile.reasoning);
-    let db_batch = db_path.clone();
-    let batch_trigger = Arc::new(move |req: retr_mcp::BatchTriggerRequest| {
-        let mut db = ProjectDb::open(&db_batch).map_err(|e| e.to_string())?;
-        let mode = match req.mode.as_deref() {
-            Some("pipeline") => BatchMode::Pipeline,
-            Some("autonomous_agent") => BatchMode::AutonomousAgent,
-            _ => BatchMode::Auto,
-        };
-        let cfg = BatchConfig {
-            file_ids: req.file_ids,
-            scene_labels: req.scene_labels,
-            only_untranslated: req.only_untranslated,
-            chunk_size: req.chunk_size.unwrap_or(70),
-            mode,
-            concurrency: req.concurrency.unwrap_or(0),
-            prefill_tm: req.prefill_tm,
-            ..Default::default()
-        };
-        let eff_model = model_batch
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(prof_batch.default_model.as_str());
-        let job = BatchEngine::create_job(
-            &mut db,
-            prof_batch.driver_kind.as_str(),
-            Some(&prof_batch.id),
-            if eff_model.is_empty() {
-                None
-            } else {
-                Some(eff_model)
-            },
-            &cfg,
-        )
-        .map_err(|e| e.to_string())?;
-        let st = app_batch.state::<AppState>();
-        spawn_harness_batch_job_runner(
-            &app_batch,
-            &st,
-            db_batch.clone(),
-            job.id,
-            Some(session_id),
-            prof_batch.clone(),
-            model_batch.clone(),
-            reason_batch,
-        );
-        serde_json::to_value(&job).map_err(|e| e.to_string())
-    });
+    let parent_target = ExecutionTarget::Harness {
+        profile: profile.clone(),
+        model_override: model_override.clone(),
+        reasoning: reasoning_override.unwrap_or(profile.reasoning),
+    };
+    let batch_trigger =
+        build_batch_trigger(app, db_path.clone(), session_id, parent_target.clone());
+    let subagent_trigger = build_subagent_trigger(
+        app,
+        db_path.clone(),
+        tl_dir.clone(),
+        session_id,
+        parent_target,
+        run_cfg,
+        cancel.clone(),
+    );
 
-    let mcp = Arc::new(McpService::from_db_path(db_path.clone()).with_batch_trigger(batch_trigger));
+    let mcp = Arc::new(
+        McpService::from_db_path(db_path.clone())
+            .with_batch_trigger(batch_trigger)
+            .with_subagent_trigger(subagent_trigger),
+    );
     let app_done = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = ExternalHarnessRunner::run_chat_turn(
@@ -1813,4 +2018,197 @@ pub async fn retr_batch_cancel(
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
     proj.db.update_batch_job_status(job_id, "cancelled")?;
     Ok(proj.db.get_batch_job(job_id)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+    use crate::settings::ModelSlot;
+
+    fn test_state() -> AppState {
+        let state = AppState::with_key_store(None, Box::new(MemoryKeyStore::default()));
+        {
+            let mut store = lock(&state.settings);
+            store
+                .patch(serde_json::json!({
+                    "api_endpoints": [
+                        {
+                            "id": "ep_gem",
+                            "name": "Google Gemini",
+                            "protocol": "gemini_native",
+                            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                            "default_model": "gemini-2.5-flash",
+                            "reasoning": "auto",
+                            "max_concurrency": 4,
+                            "request_delay_ms": 0,
+                            "context_limit": 1000000
+                        }
+                    ],
+                    "active_endpoint_id": "ep_gem"
+                }))
+                .unwrap();
+        }
+        state
+    }
+
+    fn parent_api(state: &AppState) -> ExecutionTarget {
+        let (endpoint, api_key) = resolve_endpoint_and_key(state, Some("ep_gem")).unwrap();
+        ExecutionTarget::Api {
+            endpoint,
+            api_key,
+            model_override: Some("gemini-2.5-pro".into()),
+        }
+    }
+
+    fn parent_codex(state: &AppState) -> ExecutionTarget {
+        let settings = lock(&state.settings).get().clone();
+        let profile = resolve_harness_by_id(&settings, "codex").unwrap();
+        ExecutionTarget::Harness {
+            profile,
+            model_override: Some("gpt-5.3-codex".into()),
+            reasoning: Reasoning::High,
+        }
+    }
+
+    #[test]
+    fn routes_cross_harness_via_fast_and_strong_slots() {
+        let state = test_state();
+        {
+            let mut store = lock(&state.settings);
+            store
+                .patch(serde_json::json!({
+                    "subagent_fast_slot": ModelSlot {
+                        harness_id: None,
+                        endpoint_id: Some("ep_gem".into()),
+                        model: Some("gemini-2.5-flash".into()),
+                        reasoning: Some(Reasoning::Low),
+                    },
+                    "subagent_strong_slot": ModelSlot {
+                        harness_id: Some("claude_code".into()),
+                        endpoint_id: None,
+                        model: Some("claude-opus-4-6".into()),
+                        reasoning: Some(Reasoning::Max),
+                    }
+                }))
+                .unwrap();
+        }
+
+        // Harness parent (Codex) -> fast slot routes to API endpoint (Gemini Flash)
+        let r1 = resolve_routed_target(
+            &state,
+            &parent_codex(&state),
+            Some("fast"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        match r1.target {
+            ExecutionTarget::Api {
+                endpoint,
+                model_override,
+                ..
+            } => {
+                assert_eq!(endpoint.id, "ep_gem");
+                assert_eq!(endpoint.reasoning, Reasoning::Low);
+                assert_eq!(model_override.as_deref(), Some("gemini-2.5-flash"));
+            }
+            other => panic!("expected Api target, got {other:?}"),
+        }
+
+        // API parent (Gemini) -> strong slot routes to external Harness (Claude Code)
+        let r2 = resolve_routed_target(
+            &state,
+            &parent_api(&state),
+            Some("strong"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        match r2.target {
+            ExecutionTarget::Harness {
+                profile,
+                model_override,
+                reasoning,
+            } => {
+                assert_eq!(profile.id, "claude_code");
+                assert_eq!(model_override.as_deref(), Some("claude-opus-4-6"));
+                assert_eq!(reasoning, Reasoning::Max);
+            }
+            other => panic!("expected Harness target, got {other:?}"),
+        }
+
+        // Harness parent (Codex) -> "same" keeps Codex parent target
+        let r3 = resolve_routed_target(
+            &state,
+            &parent_codex(&state),
+            Some("same"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        match r3.target {
+            ExecutionTarget::Harness {
+                profile,
+                model_override,
+                reasoning,
+            } => {
+                assert_eq!(profile.id, "codex");
+                assert_eq!(model_override.as_deref(), Some("gpt-5.3-codex"));
+                assert_eq!(reasoning, Reasoning::High);
+            }
+            other => panic!("expected Harness target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_harness_override_requires_settings_permission() {
+        let state = test_state();
+        let parent = parent_codex(&state);
+
+        // Disabled by default -> falls back to parent with informative note
+        let blocked = resolve_routed_target(
+            &state,
+            &parent,
+            Some("same"),
+            Some("antigravity"),
+            None,
+            Some("gemini-4-neon-high"),
+        )
+        .unwrap();
+        assert!(blocked.note.is_some());
+        match blocked.target {
+            ExecutionTarget::Harness { profile, .. } => assert_eq!(profile.id, "codex"),
+            other => panic!("expected fallback to codex, got {other:?}"),
+        }
+
+        // Enable explicit override -> routes cross-harness to antigravity
+        lock(&state.settings)
+            .patch(serde_json::json!({ "subagent_allow_model_override": true }))
+            .unwrap();
+        let allowed = resolve_routed_target(
+            &state,
+            &parent,
+            Some("same"),
+            Some("antigravity"),
+            None,
+            Some("gemini-4-neon-high"),
+        )
+        .unwrap();
+        assert!(allowed.note.is_none());
+        match allowed.target {
+            ExecutionTarget::Harness {
+                profile,
+                model_override,
+                ..
+            } => {
+                assert_eq!(profile.id, "antigravity");
+                assert_eq!(model_override.as_deref(), Some("gemini-4-neon-high"));
+            }
+            other => panic!("expected antigravity harness, got {other:?}"),
+        }
+    }
 }

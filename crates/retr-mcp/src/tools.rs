@@ -198,8 +198,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["same", "fast", "strong"],
                         "description": "Профиль модели из настроек ReTR (по умолчанию fast или модель чата)"
                     },
-                    "endpoint_id": { "type": "string", "description": "ID настроенного эндпоинта (если разрешено в Настройках)" },
-                    "model": { "type": "string", "description": "ID модели в выбранном эндпоинте (если разрешено в Настройках)" }
+                    "harness_id": { "type": "string", "description": "ID внешнего CLI/ACP harness'а (напр. codex, claude_code, antigravity, opencode, pi — если разрешено в Настройках)" },
+                    "endpoint_id": { "type": "string", "description": "ID настроенного API-эндпоинта (если разрешено в Настройках)" },
+                    "model": { "type": "string", "description": "ID модели в выбранном эндпоинте или harness'е (если разрешено в Настройках)" }
                 }
             }),
         },
@@ -221,7 +222,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["same", "fast", "strong"],
                         "description": "Профиль модели из настроек ReTR: fast (быстрая), strong (сильная) или same (как в текущем чате)"
                     },
-                    "endpoint_id": { "type": "string", "description": "ID настроенного эндпоинта (если разрешено пользователем в Настройках)" },
+                    "harness_id": { "type": "string", "description": "ID внешнего CLI/ACP harness'а (напр. codex, claude_code, antigravity, opencode, pi — если разрешено пользователем в Настройках)" },
+                    "endpoint_id": { "type": "string", "description": "ID настроенного API-эндпоинта (если разрешено пользователем в Настройках)" },
                     "model": { "type": "string", "description": "ID модели (если разрешено пользователем в Настройках)" }
                 },
                 "required": ["title", "task"]

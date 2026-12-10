@@ -656,20 +656,20 @@ ReTR проектируется так, чтобы **минимизироват�
   - **Субагенты (`spawn_subagent`, 14-й MCP-инструмент) и маршрутизация моделей:** запуск изолированных субагентов в дочерних сессиях (`kind = "subagent"`) с безопасными слотами *«Быстрая модель» (`fast`)* и *«Сильная модель» (`strong`)* в Настройках для `spawn_subagent` и `start_batch_translate` + опциональный флаг `subagent_allow_model_override` (выключен по умолчанию для защиты от случайных трат).
 - **Асинхронные фоновые субагенты и параллельное исполнение инструментов:** ✅
   - Агент может запускать **сколько угодно субагентов параллельно в фоне** (`spawn_subagent` с `background: true` по умолчанию + `subagent_status`, 15-й MCP-инструмент) без блокировки родительского чата, с параллельным выполнением множественных вызовов инструментов в одном ходе (`JoinSet` с детерминированным порядком для KV-кэша), индивидуальной остановкой каждого субагента из сайдбара/шапки и тост-уведомлением по завершении.
-- **Известные мелкие баги к исправлению (UI):**
-  - [ ] **Поповер запуска батча (`.batch-popover` в `AgentView.tsx` / `global.css`):**
-    1. Непрозрачный фон поповера: используется несуществующий CSS-токен `var(--s-pop)` вместо `var(--s-cont)` / `var(--s-high)`, из-за чего поповер прозрачный и сквозь него просвечивает лента чата;
-    2. Сегментный переключатель режимов (`.m3-segmented` с 3 кнопками `Авто / Конвейер / Агент`): сетка `1fr 1fr` рассчитана на 2 колонки, из-за чего кнопка `Агент` переносится на вторую строку (нужна 3-колоночная сетка);
-    3. Плашка предупреждения `.batch-pop-warn`: заменить `var(--warn)` на актуальный CSS-токен предупреждения, чтобы отображалась рамка и подложка.
-- **Кросс-харнессное делегирование субагентов и батча (TODO):**
-  - [ ] Подключить `spawn_subagent` (и `subagent_status`) внутри `spawn_harness_chat_turn`, чтобы внешние CLI-харнессы (Codex, Claude Code, Antigravity, OpenCode, `pi`) могли запускать ReTR-субагентов, отображаемых в сайдбаре и HUD (вместо внутренних невидимых субагентов CLI или ошибки отсутствия триггера);
-  - [ ] Расширить маршрутизацию (`ModelSlot` для слотов `fast` / `strong` в Настройках и MCP-инструменты `spawn_subagent` / `start_batch_translate`) поддержкой `harness_id`, чтобы модель из одного харнесса или API Endpoint могла безопасно (под флагом `subagent_allow_model_override` и с 4-слойной изоляцией) делегировать задачи моделям из других харнессов и API Endpoints.
+- **Исправленные баги UI (`.batch-popover` и токены предупреждений):** ✅
+  - `.batch-popover` использует непрозрачный токен `var(--s-cont)` и `var(--hud-shadow)`;
+  - 3-кнопочный переключатель режимов `Авто / Конвейер / Агент` использует 3-колоночную сетку `.m3-segmented.cols-3`;
+  - `.batch-pop-warn` и `.mini-bar > span.warn` переведены с несуществующего `var(--warn)` на `var(--warning)` / `var(--warning-cont)`.
+- **Кросс-харнессное делегирование субагентов и батча (`API ↔ CLI ↔ другой CLI`):** ✅
+  - В `spawn_harness_chat_turn` и `spawn_chat_turn` подключён единый маршрутизатор `resolve_routed_target` и общие триггеры `build_subagent_trigger` / `build_batch_trigger`: внешние CLI-харнессы (Codex, Claude Code, Antigravity, OpenCode, `pi`) запускают ReTR-субагентов, отображаемых в сайдбаре и HUD (с индивидуальной отменой и `spawn_blocking` в `McpHttpServer` для синхронных вызовов);
+  - `ModelSlot` (`fast` / `strong` в `settings.rs` и `SettingsDrawer.tsx`) и MCP-инструменты `spawn_subagent` / `start_batch_translate` поддерживают `harness_id` наравне с `endpoint_id` (с защитой через `subagent_allow_model_override` и 4-слойной изоляцией).
 - **Система обновлений (`tauri-plugin-updater` v2) и план релиза `ReTR v1.0.0` (TODO):**
+  - [x] **Ветвление (`main` + `dev`):** ветка `feat/retr-v1` переименована в постоянную `dev` для всей текущей разработки; `main` остаётся чистой релизной веткой (только `--no-ff` merge-коммиты из `dev` и теги `v*`); `.github/workflows/ci.yml` прогоняет CI на `[main, dev]`.
   - [ ] **Репозиторий и брендинг перед тегом `v1.0.0`:** переименовать GitHub-репозиторий `SDV284/rpyedit` → `SDV284/ReTR`, обновить `plugins.updater.endpoints`, `bundle.homepage` в `src-tauri/tauri.conf.json` и `repository` в `Cargo.toml`; оформить GitHub `description`, `topics` и новый `README.md` (с пометкой про чистую установку относительно `rpyEdit v0.99.0`); убедиться, что `test-rpy/` и `gpt/` исключены через `.gitignore`.
   - [ ] **Релизный конвейер (1 публичный канал Stable, 3 платформы: Windows + Linux + macOS Apple Silicon):**
     - скрипт `scripts/bump-version` для синхронного поднятия версии в `Cargo.toml`, `src-tauri/tauri.conf.json`, `frontend/package.json`;
     - вести `CHANGELOG.md` и автоматически подставлять секцию текущей версии в `releaseBody` в `.github/workflows/release.yml` (чтобы и GitHub Release, и `latest.json` содержали список изменений);
-    - перед мерджем `feat/retr-v1` → `main` прогнать полный `cargo test --workspace` (включая интеграционные тесты `src-tauri/tests/commands.rs`) и зелёный `ci.yml`; публикация через `Draft Release` (можно предварительно обкатать `v1.0.0-rc.1`).
+    - перед мерджем `dev` → `main` (`--no-ff`) прогнать полный `cargo test --workspace` (включая интеграционные тесты `src-tauri/tests/commands.rs`) и зелёный `ci.yml`; публикация через `Draft Release` (можно предварительно обкатать `v1.0.0-rc.1`).
   - [ ] **Апгрейд UX автообновления (`frontend/src/updates.ts` + `SettingsDrawer.tsx`):**
     - ненавязчивый бейдж **`↑ vX.Y.Z`** в тайтлбаре/HUD после тихой проверки при старте (вместо принудительной модалки);
     - окно обновления с отображением Changelog (`update.body`), кнопкой **«Пропустить эту версию»** (`skipped_update_version`) и живым прогресс-баром скачивания (`Started` / `Progress` / `Finished`);

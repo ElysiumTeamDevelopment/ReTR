@@ -43,8 +43,12 @@ pub struct RecentProjectEntry {
 }
 
 /// Профиль маршрутизации модели для субагентов и батча (`fast` / `strong`).
+/// Может указывать как на встроенный API Endpoint (`endpoint_id`),
+/// так и на внешний CLI/ACP Harness (`harness_id`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSlot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +377,46 @@ mod tests {
         };
         let res = store.patch(serde_json::json!({ "allow_empty_strings": "nope" }));
         assert!(matches!(res, Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn model_slot_patch_switches_between_endpoint_and_harness_cleanly() {
+        let mut store = SettingsStore {
+            settings: Settings::default(),
+            path: None,
+        };
+        let s1 = store
+            .patch(serde_json::json!({
+                "subagent_fast_slot": {
+                    "endpoint_id": "ep_gem",
+                    "harness_id": null,
+                    "model": "gemini-2.5-flash",
+                    "reasoning": "low"
+                }
+            }))
+            .unwrap()
+            .clone();
+        assert_eq!(s1.subagent_fast_slot.endpoint_id.as_deref(), Some("ep_gem"));
+        assert_eq!(s1.subagent_fast_slot.harness_id, None);
+
+        let s2 = store
+            .patch(serde_json::json!({
+                "subagent_fast_slot": {
+                    "endpoint_id": null,
+                    "harness_id": "codex",
+                    "model": "gpt-5.3-codex",
+                    "reasoning": "medium"
+                }
+            }))
+            .unwrap()
+            .clone();
+        assert_eq!(s2.subagent_fast_slot.endpoint_id, None);
+        assert_eq!(s2.subagent_fast_slot.harness_id.as_deref(), Some("codex"));
+        assert_eq!(
+            s2.subagent_fast_slot.model.as_deref(),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(s2.subagent_fast_slot.reasoning, Some(Reasoning::Medium));
     }
 
     #[test]

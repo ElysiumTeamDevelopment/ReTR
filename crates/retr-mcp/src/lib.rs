@@ -9,5 +9,7 @@ pub mod stdio_bridge;
 pub mod tools;
 
 pub use http_server::{McpHttpHandle, McpHttpServer};
-pub use service::{BatchTriggerRequest, McpService, SubagentTriggerRequest};
+pub use service::{
+    BatchTriggerFn, BatchTriggerRequest, McpService, SubagentTriggerFn, SubagentTriggerRequest,
+};
 pub use tools::tool_definitions;

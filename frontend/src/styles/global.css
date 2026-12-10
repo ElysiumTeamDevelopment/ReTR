@@ -602,6 +602,10 @@ button:disabled {
   gap: 2px;
 }
 
+.m3-segmented.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
 .m3-segmented button {
   border: none;
   border-radius: var(--r-badge);
@@ -1152,7 +1156,7 @@ button:disabled {
 }
 
 .mini-bar > span.warn {
-  background: var(--warn);
+  background: var(--warning);
 }
 
 .mini-bar > span.err {
@@ -3341,12 +3345,12 @@ button:disabled {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 310px;
+  width: 316px;
   z-index: 60;
-  background: var(--s-pop);
-  border: 1px solid var(--outline);
+  background: var(--s-cont);
+  border: 1px solid var(--outline-strong);
   border-radius: var(--r-card);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--hud-shadow);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -3394,10 +3398,10 @@ button:disabled {
 .batch-pop-warn {
   font-size: 11px;
   line-height: 1.4;
-  padding: 6px 8px;
+  padding: 7px 9px;
   border-radius: var(--r-ctrl);
-  background: color-mix(in srgb, var(--warn) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  background: var(--warning-cont);
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent);
   color: var(--text);
 }
 
