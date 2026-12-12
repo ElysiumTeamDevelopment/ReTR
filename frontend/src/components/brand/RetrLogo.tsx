@@ -1,4 +1,7 @@
+import { api } from "../../api/ipc";
 import type { LogoVariant } from "../../api/types";
+import type { ResolvedTheme } from "../../theme";
+import { WORDMARK_LAST_R_LEG_PATH, WORDMARK_LAST_R_MAIN_PATH } from "./Wordmark";
 
 export interface LogoColorway {
   id: LogoVariant;
@@ -6,99 +9,132 @@ export interface LogoColorway {
   descRu: string;
   descEn: string;
   bg: string;
-  stroke: string;
-  spine: string;
-  bowl: string;
+  border: string;
+  letter: string;
   leg: string;
 }
 
-export const DEFAULT_LOGO_VARIANT: LogoVariant = "d6";
+export const DEFAULT_LOGO_VARIANT: LogoVariant = "carbon";
 
 export const LOGO_VARIANTS: readonly LogoColorway[] = [
   {
-    id: "d1",
-    label: "D1 · Steel & Ice",
-    descRu: "Холодная сталь в тон Obsidian",
-    descEn: "Cool steel slate matching Obsidian",
-    bg: "#131720",
-    stroke: "#2a3342",
-    spine: "#526e91",
-    bowl: "#cfd9e8",
-    leg: "#7c9ec7",
+    id: "carbon",
+    label: "Carbon",
+    descRu: "Тёмный графит с оранжевой ножкой",
+    descEn: "Dark carbon with orange leg",
+    bg: "#151618",
+    border: "#43464f",
+    letter: "#f5f5f3",
+    leg: "#ff6026",
   },
   {
-    id: "d2",
-    label: "D2 · Graphite & Silver",
-    descRu: "Чистый нейтральный монохром",
-    descEn: "Clean neutral monochrome",
-    bg: "#141417",
-    stroke: "#2c2d33",
-    spine: "#646a75",
-    bowl: "#d8dbe0",
-    leg: "#959ca8",
+    id: "index",
+    label: "Index",
+    descRu: "Светлая бумага с синей ножкой",
+    descEn: "Light index with blue leg",
+    bg: "#f5f5f1",
+    border: "#a6aab5",
+    letter: "#12131c",
+    leg: "#233ef1",
   },
   {
-    id: "d3",
-    label: "D3 · Teal & Slate",
-    descRu: "Приглушённый петроль",
-    descEn: "Muted petrol teal",
-    bg: "#12181a",
-    stroke: "#26363a",
-    spine: "#487578",
-    bowl: "#cde0df",
-    leg: "#6fa6a3",
-  },
-  {
-    id: "d4",
-    label: "D4 · Amber & Smoke",
-    descRu: "Графит и приглушённая латунь",
-    descEn: "Graphite and muted brass",
-    bg: "#151518",
-    stroke: "#2e2d31",
-    spine: "#606875",
-    bowl: "#d6dae2",
-    leg: "#c29a5b",
-  },
-  {
-    id: "d5",
-    label: "D5 · Sage & Ash",
-    descRu: "Спокойный шалфей",
-    descEn: "Calm sage green",
-    bg: "#131816",
-    stroke: "#27352e",
-    spine: "#526761",
-    bowl: "#d0ddd6",
-    leg: "#6fa384",
-  },
-  {
-    id: "d6",
-    label: "D6 · Terracotta & Slate",
-    descRu: "Сдержанный терракотовый акцент",
-    descEn: "Restrained warm terracotta accent",
-    bg: "#161417",
-    stroke: "#322b31",
-    spine: "#5b6678",
-    bowl: "#d6dae2",
-    leg: "#bd7976",
+    id: "obsidian",
+    label: "Obsidian",
+    descRu: "Глубокий сланец со стальной ножкой",
+    descEn: "Deep obsidian with steel blue leg",
+    bg: "#12151a",
+    border: "#3c485c",
+    letter: "#c8cdd6",
+    leg: "#7f9cc0",
   },
 ] as const;
 
-export function resolveLogoColorway(variant?: string | null): LogoColorway {
-  return (
-    LOGO_VARIANTS.find((v) => v.id === variant) ??
-    LOGO_VARIANTS.find((v) => v.id === DEFAULT_LOGO_VARIANT)!
-  );
+/** Геометрия последней R из Wordmark (105×112), вписанная в 64×64 с полями ~14%. */
+export const RETR_ICON_GLYPH_TRANSFORM =
+  "translate(10.4375 9) scale(0.4107142857) translate(-316 -2)";
+
+export function isExplicitLogoVariant(variant?: string | null): variant is LogoVariant {
+  const norm = variant?.trim().toLowerCase();
+  return norm === "carbon" || norm === "index" || norm === "obsidian";
+}
+
+export function resolveLogoVariant(
+  logoVariant: string | null | undefined,
+  resolvedTheme: ResolvedTheme,
+): LogoVariant {
+  if (isExplicitLogoVariant(logoVariant)) {
+    return logoVariant.trim().toLowerCase() as LogoVariant;
+  }
+  return resolvedTheme;
+}
+
+export function resolveLogoColorway(
+  variant?: string | null,
+  fallbackTheme: ResolvedTheme = DEFAULT_LOGO_VARIANT,
+): LogoColorway {
+  const id = resolveLogoVariant(variant, fallbackTheme);
+  return LOGO_VARIANTS.find((v) => v.id === id) ?? LOGO_VARIANTS[0];
+}
+
+export function buildRetrLogoSvg(variant: LogoVariant, size?: number): string {
+  const c = resolveLogoColorway(variant);
+  const dims = size ? ` width="${size}" height="${size}"` : "";
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg"${dims} viewBox="0 0 64 64">`,
+    `  <rect x="1.5" y="1.5" width="61" height="61" rx="5.5" fill="${c.bg}" stroke="${c.border}" stroke-width="3"/>`,
+    `  <g transform="${RETR_ICON_GLYPH_TRANSFORM}">`,
+    `    <path d="${WORDMARK_LAST_R_MAIN_PATH}" fill="${c.letter}"/>`,
+    `    <path d="${WORDMARK_LAST_R_LEG_PATH}" fill="${c.leg}"/>`,
+    `  </g>`,
+    `</svg>`,
+  ].join("\n");
+}
+
+/** Применяет значок приложения к favicon и нативному окну Tauri. */
+export function applyAppIcon(
+  logoVariant: string | null | undefined,
+  resolvedTheme: ResolvedTheme,
+): LogoVariant {
+  const effective = resolveLogoVariant(logoVariant, resolvedTheme);
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.appIcon = effective;
+    const svg = buildRetrLogoSvg(effective);
+    const href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link && document.head) {
+      link = document.createElement("link");
+      link.rel = "icon";
+      link.type = "image/svg+xml";
+      document.head.appendChild(link);
+    }
+    if (link) {
+      link.type = "image/svg+xml";
+      link.href = href;
+    }
+  }
+  if (typeof api.appSetWindowIcon === "function") {
+    void api.appSetWindowIcon(effective).catch(() => {
+      // В браузерном превью / jsdom нативное окно Tauri отсутствует.
+    });
+  }
+  return effective;
 }
 
 interface RetrLogoProps {
   variant?: string | null;
+  fallbackTheme?: ResolvedTheme;
   size?: number;
   className?: string;
 }
 
-/** Фирменный знак ReTR (Concept D — «стык слоёв») с выбором расцветки D1–D6. */
-export function RetrLogo({ variant, size = 20, className }: RetrLogoProps) {
-  const c = resolveLogoColorway(variant);
+/** Значок приложения ReTR на базе последней R из Wordmark (Carbon / Index / Obsidian). */
+export function RetrLogo({
+  variant,
+  fallbackTheme = DEFAULT_LOGO_VARIANT,
+  size = 24,
+  className,
+}: RetrLogoProps) {
+  const c = resolveLogoColorway(variant, fallbackTheme);
   return (
     <svg
       width={size}
@@ -108,13 +144,20 @@ export function RetrLogo({ variant, size = 20, className }: RetrLogoProps) {
       aria-hidden="true"
       data-logo-variant={c.id}
     >
-      <rect x="2" y="2" width="60" height="60" rx="13" fill={c.bg} stroke={c.stroke} strokeWidth="2" />
-      <rect x="16" y="14" width="8.5" height="36" rx="3" fill={c.spine} />
-      <path
-        d="M24.5 14H35.5C43 14 48 18.4 48 24.8C48 31.2 43 35.6 35.5 35.6H24.5V28.2H35C38.4 28.2 40.4 26.8 40.4 24.8C40.4 22.8 38.4 21.4 35 21.4H24.5V14Z"
-        fill={c.bowl}
+      <rect
+        x="1.5"
+        y="1.5"
+        width="61"
+        height="61"
+        rx="5.5"
+        fill={c.bg}
+        stroke={c.border}
+        strokeWidth="3"
       />
-      <path d="M26.5 34.5H35.8L48.5 50H38.5L26.5 34.5Z" fill={c.leg} />
+      <g transform={RETR_ICON_GLYPH_TRANSFORM}>
+        <path d={WORDMARK_LAST_R_MAIN_PATH} fill={c.letter} />
+        <path d={WORDMARK_LAST_R_LEG_PATH} fill={c.leg} />
+      </g>
     </svg>
   );
 }

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import type {
   ApiProtocol,
@@ -86,7 +93,7 @@ function protocolReasoningHint(protocol: ApiProtocol): string {
 
 function harnessReasoningHint(harness: HarnessDetectedInfo, usesVariantId: boolean): string {
   if (harness.kind === "antigravity" || harness.id === "antigravity" || usesVariantId) {
-    return "Antigravity: вариант модели";
+    return "Вариант модели (ID)";
   }
   switch (harness.driver_kind) {
     case "claude_code":
@@ -96,7 +103,7 @@ function harnessReasoningHint(harness: HarnessDetectedInfo, usesVariantId: boole
     case "pi_rpc":
       return "pi CLI: --thinking";
     case "acp":
-      return "ACP: reasoning_effort";
+      return "OpenCode ACP · уровень рассуждения";
     default:
       return "CLI default";
   }
@@ -169,10 +176,21 @@ export function ModelPickerPopover({
 
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [coords, setCoords] = useState<{ top: number; left: number; width: number } | null>(null);
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+
+  // Состояние перетаскивания ползунка привязано к конкретной модели (modelKey)
+  const [dragState, setDragState] = useState<{ modelKey: string; index: number } | null>(null);
+  const dragRef = useRef<{ modelKey: string; index: number } | null>(null);
+  const didPointerCommitRef = useRef(false);
 
   const activeSession = useMemo(
     () => (activeSessionId !== null ? (sessions.find((s) => s.id === activeSessionId) ?? null) : null),
@@ -256,7 +274,7 @@ export function ModelPickerPopover({
   }>(() => {
     if (activeHarness) {
       const m = matchedHarness?.model ?? null;
-      if (m?.supports_reasoning === false) {
+      if (m?.supports_reasoning === false || (activeHarness.kind === "opencode" && !m?.reasoning_levels?.length)) {
         return {
           reasoningSupported: false,
           reasoningOptions: [] as DisplayReasoningOption[],
@@ -265,23 +283,16 @@ export function ModelPickerPopover({
       }
       if (m?.reasoning_levels && m.reasoning_levels.length > 0) {
         const hasOverrides = m.reasoning_levels.some((r) => Boolean(r.model_id_override));
-        const opts: DisplayReasoningOption[] = [];
-        if (!hasOverrides) {
-          const defLabel = m.default_reasoning
-            ? `По умолчанию (${reasoningShortLabel(m.default_reasoning)})`
-            : REASONING_META.auto.desc;
-          opts.push({ value: "auto", label: REASONING_META.auto.label, desc: defLabel });
-        }
-        for (const lvl of m.reasoning_levels) {
+        const opts: DisplayReasoningOption[] = m.reasoning_levels.map((lvl) => {
           const meta = REASONING_META[lvl.value] ?? REASONING_META.medium;
-          opts.push({
+          return {
             value: lvl.value,
             label: meta.label,
             desc: lvl.description?.trim() || meta.desc,
             isDefault: m.default_reasoning === lvl.value,
             modelIdOverride: lvl.model_id_override ?? null,
-          });
-        }
+          };
+        });
         return {
           reasoningSupported: true,
           reasoningOptions: opts,
@@ -313,14 +324,66 @@ export function ModelPickerPopover({
     };
   }, [activeHarness, matchedHarness, activeEp]);
 
+  // Уникальный ключ текущей модели и её набора рассуждений — защищает от переноса индекса и drag между моделями
+  const modelKey = useMemo(() => {
+    const srcKey = activeHarness ? `h:${activeHarness.id}` : `e:${activeEp?.id ?? ""}`;
+    const baseModel = activeHarness ? (matchedHarness?.model.id ?? currentModel) : currentModel;
+    const optsSig = reasoningOptions
+      .map((o) => `${o.value}:${o.modelIdOverride ?? ""}`)
+      .join(",");
+    return `${srcKey}|${baseModel}|${optsSig}`;
+  }, [activeHarness, activeEp, matchedHarness, currentModel, reasoningOptions]);
+
+  const modelKeyRef = useRef(modelKey);
+  modelKeyRef.current = modelKey;
+  const reasoningOptionsRef = useRef(reasoningOptions);
+  reasoningOptionsRef.current = reasoningOptions;
+
+  // При смене модели немедленно сбрасываем любое незавершённое перетаскивание
+  useEffect(() => {
+    dragRef.current = null;
+    setDragState(null);
+  }, [modelKey]);
+
+  const committedReasoningIdx = useMemo(() => {
+    if (!reasoningSupported || reasoningOptions.length === 0) return -1;
+    const exact = reasoningOptions.findIndex((o) => o.value === effectiveReasoning);
+    if (exact >= 0) return exact;
+    const defIdx = reasoningOptions.findIndex((o) => o.isDefault);
+    return defIdx >= 0 ? defIdx : 0;
+  }, [reasoningSupported, reasoningOptions, effectiveReasoning]);
+
+  const activeReasoningIdx =
+    dragState && dragState.modelKey === modelKey
+      ? Math.max(0, Math.min(reasoningOptions.length - 1, dragState.index))
+      : committedReasoningIdx;
+
+  const activeReasoningOpt =
+    activeReasoningIdx >= 0 ? (reasoningOptions[activeReasoningIdx] ?? null) : null;
+
+  const handleSelectReasoning = useCallback(
+    (opt: DisplayReasoningOption) => {
+      if (activeHarness && opt.modelIdOverride) {
+        void setHarnessModelAndReasoning(activeHarness.id, opt.modelIdOverride, opt.value);
+        return;
+      }
+      void setSelectedReasoning(opt.value);
+    },
+    [activeHarness, setHarnessModelAndReasoning, setSelectedReasoning],
+  );
+  const handleSelectReasoningRef = useRef(handleSelectReasoning);
+  handleSelectReasoningRef.current = handleSelectReasoning;
+
   const updatePosition = useCallback(() => {
     const btn = triggerRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
     const vw = window.innerWidth || 1200;
     const vh = window.innerHeight || 800;
-    const panelW = Math.min(720, Math.max(320, vw - 24));
-    const panelH = Math.min(380, Math.max(240, vh - 48));
+    const panelW = Math.min(500, Math.max(300, vw - 24));
+    const maxHeight = Math.min(300, Math.max(200, vh - 32));
+    const measuredH = panelRef.current?.offsetHeight;
+    const panelH = measuredH && measuredH > 0 ? Math.min(measuredH, maxHeight) : maxHeight;
 
     let left = rect.left;
     if (left + panelW > vw - 12) {
@@ -335,23 +398,34 @@ export function ModelPickerPopover({
     let top: number;
     if (preferredPlacement === "bottom") {
       if (spaceBelow >= panelH || spaceBelow >= spaceAbove) {
-        top = Math.min(vh - panelH - 12, rect.bottom + 8);
+        top = Math.min(vh - panelH - 12, rect.bottom + 6);
       } else {
-        top = Math.max(12, rect.top - panelH - 8);
+        top = Math.max(12, rect.top - panelH - 6);
       }
     } else if (spaceAbove >= panelH || spaceAbove >= spaceBelow) {
-      top = Math.max(12, rect.top - panelH - 8);
+      top = Math.max(12, rect.top - panelH - 6);
     } else {
-      top = Math.min(vh - panelH - 12, rect.bottom + 8);
+      top = Math.min(vh - panelH - 12, rect.bottom + 6);
     }
 
-    setCoords({ top, left, width: panelW });
+    setCoords({ top, left, width: panelW, maxHeight });
   }, [preferredPlacement]);
+
+  const visibleCount = activeHarness ? filteredHarnessModels.length : filteredEndpointModels.length;
 
   useLayoutEffect(() => {
     if (!open) return;
     updatePosition();
-  }, [open, updatePosition]);
+  }, [
+    open,
+    updatePosition,
+    reasoningSupported,
+    reasoningOptions.length,
+    visibleCount,
+    search,
+    activeHarness?.id,
+    activeEp?.id,
+  ]);
 
   useEffect(() => {
     if (!open || !activeHarness) return;
@@ -401,6 +475,83 @@ export function ModelPickerPopover({
     };
   }, [open, updatePosition]);
 
+  // Управление перетаскиванием ползунка рассуждений (pointer + mouse fallback)
+  const indexFromClientX = useCallback((clientX: number, count: number): number => {
+    const track = trackRef.current;
+    if (!track || count <= 1) return 0;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * (count - 1));
+  }, []);
+
+  const beginSliderDrag = useCallback(
+    (initialIdx: number) => {
+      didPointerCommitRef.current = false;
+      const startedModelKey = modelKeyRef.current;
+      const clamped = Math.max(0, Math.min(reasoningOptionsRef.current.length - 1, initialIdx));
+      const state = { modelKey: startedModelKey, index: clamped };
+      dragRef.current = state;
+      setDragState(state);
+
+      let finished = false;
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      const onMove = (ev: MouseEvent | PointerEvent) => {
+        if (finished || !dragRef.current) return;
+        if (dragRef.current.modelKey !== modelKeyRef.current) {
+          onCancel();
+          return;
+        }
+        const nextIdx = indexFromClientX(ev.clientX, reasoningOptionsRef.current.length);
+        if (dragRef.current.index !== nextIdx) {
+          const nextState = { modelKey: startedModelKey, index: nextIdx };
+          dragRef.current = nextState;
+          setDragState(nextState);
+        }
+      };
+
+      const onCancel = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        dragRef.current = null;
+        setDragState(null);
+      };
+
+      const onUp = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        const cur = dragRef.current;
+        dragRef.current = null;
+        setDragState(null);
+        // Не применяем незавершённое перетаскивание, если модель успела смениться
+        if (!cur || cur.modelKey !== modelKeyRef.current) return;
+        const opt = reasoningOptionsRef.current[cur.index];
+        if (!opt) return;
+        didPointerCommitRef.current = true;
+        window.setTimeout(() => {
+          didPointerCommitRef.current = false;
+        }, 0);
+        handleSelectReasoningRef.current(opt);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [indexFromClientX],
+  );
+
   const handleSelectRawModel = (model: string) => {
     const trimmed = model.trim();
     if (activeHarness) {
@@ -416,8 +567,11 @@ export function ModelPickerPopover({
   const handleSelectHarnessModel = (m: HarnessModelInfo) => {
     if (!activeHarness || m.disabled) return;
     const levels = m.reasoning_levels ?? [];
-    const hasOverrides = levels.some((r) => Boolean(r.model_id_override));
-    if (hasOverrides && levels.length > 0) {
+    if (m.supports_reasoning === false) {
+      void setHarnessModelAndReasoning(activeHarness.id, m.id, "auto");
+      return;
+    }
+    if (levels.length > 0) {
       const preferred =
         levels.find((r) => r.value === effectiveReasoning) ??
         levels.find((r) => r.value === m.default_reasoning) ??
@@ -426,28 +580,8 @@ export function ModelPickerPopover({
       void setHarnessModelAndReasoning(activeHarness.id, concreteId, preferred.value);
       return;
     }
-    if (m.supports_reasoning === false) {
-      void setHarnessModelAndReasoning(activeHarness.id, m.id, "auto");
-      return;
-    }
-    if (
-      levels.length > 0 &&
-      currentReasoning !== "auto" &&
-      !levels.some((r) => r.value === currentReasoning)
-    ) {
-      void setHarnessModelAndReasoning(activeHarness.id, m.id, "auto");
-      return;
-    }
     setSelectedModel(m.id);
     void setHarnessDefaultModel(activeHarness.id, m.id);
-  };
-
-  const handleSelectReasoning = (opt: DisplayReasoningOption) => {
-    if (activeHarness && opt.modelIdOverride) {
-      void setHarnessModelAndReasoning(activeHarness.id, opt.modelIdOverride, opt.value);
-      return;
-    }
-    void setSelectedReasoning(opt.value);
   };
 
   if (!activeHarness && !activeEp && !hasAnyHarnessInstalled) {
@@ -459,7 +593,7 @@ export function ModelPickerPopover({
         onClick={() => setSettingsOpen(true)}
         data-testid={`${testIdPrefix}-setup-btn`}
       >
-        + Настроить API Endpoint
+        + Подключить ИИ
       </button>
     );
   }
@@ -488,8 +622,6 @@ export function ModelPickerPopover({
         )
       : endpointModelList.some((m) => m.toLowerCase() === trimmedSearch.toLowerCase()));
 
-  const visibleCount = activeHarness ? filteredHarnessModels.length : filteredEndpointModels.length;
-
   const triggerSourceName = activeHarness
     ? activeHarness.name
     : activeEp
@@ -503,7 +635,13 @@ export function ModelPickerPopover({
       ? currentModel || "Выбрать модель"
       : "Выбрать harness";
 
-  const triggerReasonLabel = reasoningSupported ? reasoningShortLabel(effectiveReasoning) : "—";
+  const displayedReasoning: ReasoningMode = activeReasoningOpt?.value ?? effectiveReasoning;
+  const triggerReasonLabel = reasoningSupported ? reasoningShortLabel(displayedReasoning) : "—";
+  const reasoningHintText = activeHarness
+    ? harnessReasoningHint(activeHarness, usesVariantId)
+    : activeEp
+      ? protocolReasoningHint(activeEp.protocol)
+      : "";
 
   if (isChildSession && activeSession) {
     const childProfileId = activeSession.profile_id ?? "";
@@ -550,6 +688,11 @@ export function ModelPickerPopover({
     );
   }
 
+  const sliderPct =
+    reasoningOptions.length > 1 && activeReasoningIdx >= 0
+      ? (activeReasoningIdx / (reasoningOptions.length - 1)) * 100
+      : 0;
+
   return (
     <>
       <button
@@ -558,8 +701,8 @@ export function ModelPickerPopover({
         className={`model-picker-trigger ${compact ? "compact" : ""} ${open ? "open" : ""}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label="Выбрать источник, модель и уровень размышлений"
-        title={`${triggerSourceName} · ${currentModel || triggerModelName} · Размышления: ${triggerReasonLabel}`}
+        aria-label="Выбрать источник, модель и уровень рассуждений"
+        title={`${triggerSourceName} · ${currentModel || triggerModelName}${reasoningSupported ? ` · Рассуждения: ${triggerReasonLabel}` : ""}`}
         onClick={() => {
           setOpen((v) => !v);
           setSearch("");
@@ -570,12 +713,14 @@ export function ModelPickerPopover({
         {!compact && <span className="mp-trig-ep">{triggerSourceName}</span>}
         {!compact && <span className="mp-trig-sep">·</span>}
         <span className="mp-trig-model">{triggerModelName}</span>
-        <span
-          className={`mp-trig-reason ${reasoningSupported && effectiveReasoning !== "auto" ? "custom" : ""}`}
-          data-testid={`${testIdPrefix}-reasoning-badge`}
-        >
-          {triggerReasonLabel}
-        </span>
+        {reasoningSupported && (
+          <span
+            className={`mp-trig-reason ${displayedReasoning !== "auto" ? "custom" : ""}`}
+            data-testid={`${testIdPrefix}-reasoning-badge`}
+          >
+            {triggerReasonLabel}
+          </span>
+        )}
         <span className="mp-trig-caret" aria-hidden="true">
           {open ? "▴" : "▾"}
         </span>
@@ -587,328 +732,410 @@ export function ModelPickerPopover({
             ref={panelRef}
             className="model-picker-popover"
             role="dialog"
-            aria-label="Выбор эндпоинта, внешнего harness, модели и уровня размышлений"
+            aria-label="Выбор подключения, модели и уровня рассуждений"
             data-testid={`${testIdPrefix}-popover`}
             style={{
               top: coords?.top ?? 120,
               left: coords?.left ?? 24,
-              width: coords?.width ?? 700,
+              width: coords?.width ?? 500,
+              maxHeight: coords?.maxHeight ?? 300,
             }}
           >
-            {/* Left column: API Endpoints + External Harnesses */}
-            <div className="mp-col mp-col-endpoints">
-              <div className="mp-col-head">
-                <span>Источники</span>
+            {/* Две независимые прокручиваемые колонки: Подключения + Модели */}
+            <div className="mp-columns">
+              {/* Left column: API Endpoints + External CLI Harnesses (~170px) */}
+              <div className="mp-col mp-col-endpoints">
+                <div className="mp-col-head">
+                  <span>Подключения</span>
+                  <button
+                    type="button"
+                    className="mp-icon-btn"
+                    title="Настроить подключения"
+                    aria-label="Настроить подключения"
+                    onClick={() => {
+                      setOpen(false);
+                      setSettingsOpen(true);
+                    }}
+                  >
+                    ⚙
+                  </button>
+                </div>
+                <div className="mp-col-list" role="listbox" aria-label="Подключения">
+                  <div className="mp-group-title">API и серверы</div>
+                  {endpoints.length === 0 ? (
+                    <div className="mp-group-empty">Не настроены</div>
+                  ) : (
+                    endpoints.map((ep) => {
+                      const isActive = !activeHarness && ep.id === activeEp?.id;
+                      return (
+                        <button
+                          key={ep.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          className={`mp-item ${isActive ? "active" : ""}`}
+                          onClick={() => {
+                            setSearch("");
+                            void setActiveEndpoint(ep.id);
+                          }}
+                          data-testid={`mp-endpoint-${ep.id}`}
+                        >
+                          <span className="mp-item-main">
+                            <span className={`mp-dot ${isActive ? "on" : ""}`} />
+                            <span className="mp-item-title">{ep.name}</span>
+                          </span>
+                          <span className="mp-item-meta">{protocolShortLabel(ep.protocol)}</span>
+                        </button>
+                      );
+                    })
+                  )}
+
+                  {harnesses.length > 0 && (
+                    <>
+                      <div className="mp-group-title" style={{ marginTop: 4 }}>
+                        Программы CLI
+                      </div>
+                      {harnesses.map((h) => {
+                        const isActive = activeHarness?.id === h.id;
+                        const dotClass = isActive ? "on" : h.installed ? "installed" : "";
+                        const unauth = h.installed && h.auth_status === "unauthenticated";
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            disabled={!h.installed}
+                            className={`mp-item ${isActive ? "active" : ""} ${h.installed ? "" : "disabled"}`}
+                            title={
+                              !h.installed
+                                ? `${h.name}: CLI не установлен на ПК (${h.install_hint ?? "укажите путь в Настройках"})`
+                                : unauth
+                                  ? `${h.name}: требуется вход в аккаунт (Настройки → Подключения → Программы CLI)`
+                                  : `${h.name} (${h.binary_path ?? "PATH"})${h.strict_isolation ? " · строгая изоляция" : ""}`
+                            }
+                            onClick={() => {
+                              if (!h.installed) return;
+                              setSearch("");
+                              void setActiveHarness(h.id);
+                            }}
+                            data-testid={`mp-harness-${h.id}`}
+                          >
+                            <span className="mp-item-main">
+                              <span className={`mp-dot ${dotClass}`} />
+                              <span className="mp-item-title">{h.name}</span>
+                            </span>
+                            <span className="mp-item-meta">
+                              {!h.installed ? "нет CLI" : unauth ? "⚠ вход" : formatHarnessVersion(h)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
-                  className="mp-icon-btn"
-                  title="Настроить API Endpoints и внешние Harness'ы"
+                  className="mp-footer-btn"
                   onClick={() => {
                     setOpen(false);
                     setSettingsOpen(true);
                   }}
                 >
-                  ⚙
+                  + Настроить
                 </button>
               </div>
-              <div className="mp-col-list" role="listbox" aria-label="Источники моделей">
-                <div className="mp-group-title">API Endpoints</div>
-                {endpoints.length === 0 ? (
-                  <div className="mp-group-empty">Не настроены</div>
-                ) : (
-                  endpoints.map((ep) => {
-                    const isActive = !activeHarness && ep.id === activeEp?.id;
-                    return (
+
+              {/* Right column: Search + Models list with context window */}
+              <div className="mp-col mp-col-models">
+                <div className="mp-col-head">
+                  <span>
+                    Модели <span className="mp-count">({visibleCount})</span>
+                  </span>
+                  {activeHarness ? (
+                    activeHarness.supports_model_listing && activeHarness.installed ? (
                       <button
-                        key={ep.id}
                         type="button"
-                        role="option"
-                        aria-selected={isActive}
-                        className={`mp-item ${isActive ? "active" : ""}`}
-                        onClick={() => {
-                          setSearch("");
-                          void setActiveEndpoint(ep.id);
-                        }}
-                        data-testid={`mp-endpoint-${ep.id}`}
+                        className="mp-icon-btn"
+                        disabled={isLoading}
+                        title="Запросить список моделей у CLI"
+                        aria-label="Обновить список моделей"
+                        onClick={() => void fetchHarnessModels(activeHarness.id)}
+                        data-testid="mp-refresh-models-btn"
                       >
-                        <span className="mp-item-main">
-                          <span className={`mp-dot ${isActive ? "on" : ""}`} />
-                          <span className="mp-item-title">{ep.name}</span>
-                        </span>
-                        <span className="mp-item-meta">{protocolShortLabel(ep.protocol)}</span>
+                        {isLoading ? "…" : "↻"}
                       </button>
-                    );
-                  })
-                )}
-
-                {harnesses.length > 0 && (
-                  <>
-                    <div className="mp-group-title" style={{ marginTop: 4 }}>
-                      Внешние Harness&apos;ы
-                    </div>
-                    {harnesses.map((h) => {
-                      const isActive = activeHarness?.id === h.id;
-                      const dotClass = isActive ? "on" : h.installed ? "installed" : "";
-                      const unauth = h.installed && h.auth_status === "unauthenticated";
-                      return (
-                        <button
-                          key={h.id}
-                          type="button"
-                          role="option"
-                          aria-selected={isActive}
-                          disabled={!h.installed}
-                          className={`mp-item ${isActive ? "active" : ""} ${h.installed ? "" : "disabled"}`}
-                          title={
-                            !h.installed
-                              ? `${h.name}: CLI не установлен на ПК (${h.install_hint ?? "укажите путь в Настройках"})`
-                              : unauth
-                                ? `${h.name}: требуется вход в аккаунт (Настройки → Внешние Harness'ы)`
-                                : `${h.name} (${h.binary_path ?? "PATH"})${h.strict_isolation ? " · строгая изоляция" : ""}`
-                          }
-                          onClick={() => {
-                            if (!h.installed) return;
-                            setSearch("");
-                            void setActiveHarness(h.id);
-                          }}
-                          data-testid={`mp-harness-${h.id}`}
-                        >
-                          <span className="mp-item-main">
-                            <span className={`mp-dot ${dotClass}`} />
-                            <span className="mp-item-title">{h.name}</span>
-                          </span>
-                          <span className="mp-item-meta">
-                            {!h.installed ? "нет CLI" : unauth ? "⚠ вход" : formatHarnessVersion(h)}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </>
-                )}
-              </div>
-              <button
-                type="button"
-                className="mp-footer-btn"
-                onClick={() => {
-                  setOpen(false);
-                  setSettingsOpen(true);
-                }}
-              >
-                + Настроить эндпоинты / CLI
-              </button>
-            </div>
-
-            {/* Center column: Models of selected endpoint or harness */}
-            <div className="mp-col mp-col-models">
-              <div className="mp-col-head">
-                <span>
-                  Модели <span className="mp-count">({visibleCount})</span>
-                </span>
-                {activeHarness ? (
-                  activeHarness.supports_model_listing && activeHarness.installed ? (
+                    ) : null
+                  ) : activeEp ? (
                     <button
                       type="button"
                       className="mp-icon-btn"
                       disabled={isLoading}
-                      title="Запросить список моделей у CLI"
-                      onClick={() => void fetchHarnessModels(activeHarness.id)}
+                      title="Обновить список моделей с API"
+                      aria-label="Обновить список моделей"
+                      onClick={() => void fetchEndpointModels(activeEp.id)}
                       data-testid="mp-refresh-models-btn"
                     >
                       {isLoading ? "…" : "↻"}
                     </button>
-                  ) : null
-                ) : activeEp ? (
-                  <button
-                    type="button"
-                    className="mp-icon-btn"
-                    disabled={isLoading}
-                    title="Обновить список моделей с API"
-                    onClick={() => void fetchEndpointModels(activeEp.id)}
-                    data-testid="mp-refresh-models-btn"
-                  >
-                    {isLoading ? "…" : "↻"}
-                  </button>
-                ) : null}
-              </div>
-              <div className="mp-search-wrap">
-                <input
-                  type="text"
-                  className="mp-search-input"
-                  placeholder="Поиск или ID модели…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && trimmedSearch) {
-                      e.preventDefault();
-                      if (activeHarness) {
-                        const firstEnabled = filteredHarnessModels.find((m) => !m.disabled);
-                        if (firstEnabled) {
-                          handleSelectHarnessModel(firstEnabled);
+                  ) : null}
+                </div>
+
+                <div className="mp-search-wrap">
+                  <input
+                    type="text"
+                    className="mp-search-input"
+                    placeholder="Поиск или ID модели…"
+                    aria-label="Поиск или ID модели"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && trimmedSearch) {
+                        e.preventDefault();
+                        if (activeHarness) {
+                          const firstEnabled = filteredHarnessModels.find((m) => !m.disabled);
+                          if (firstEnabled) {
+                            handleSelectHarnessModel(firstEnabled);
+                          } else {
+                            handleSelectRawModel(trimmedSearch);
+                          }
                         } else {
-                          handleSelectRawModel(trimmedSearch);
+                          handleSelectRawModel(filteredEndpointModels[0] ?? trimmedSearch);
                         }
-                      } else {
-                        handleSelectRawModel(filteredEndpointModels[0] ?? trimmedSearch);
                       }
-                    }
-                  }}
-                  data-testid="mp-model-search"
-                />
-              </div>
-              {activeHarness && !activeHarness.installed && (
-                <div className="mp-err-hint">
-                  CLI не найден в PATH — укажите путь в Настройках ⚙
+                    }}
+                    data-testid="mp-model-search"
+                  />
                 </div>
-              )}
-              {modelsErr && (
-                <div className="mp-err-hint" title={modelsErr}>
-                  {modelsErr}
-                </div>
-              )}
-              <div className="mp-col-list" role="listbox" aria-label="Список моделей">
-                {activeHarness && !trimmedSearch && (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={!currentModel}
-                    className={`mp-item ${!currentModel ? "active" : ""}`}
-                    onClick={() => handleSelectRawModel("")}
-                    data-testid="mp-model-cli-default"
-                  >
-                    <span className="mp-item-title">По умолчанию CLI</span>
-                    <span className="mp-item-right">
-                      {!currentModel && <span className="mp-check">✓</span>}
-                    </span>
-                  </button>
-                )}
-                {trimmedSearch && !hasExactMatch && (
-                  <button
-                    type="button"
-                    className="mp-item mp-item-custom"
-                    onClick={() => handleSelectRawModel(trimmedSearch)}
-                    data-testid="mp-model-custom"
-                  >
-                    <span className="mp-item-title">Использовать «{trimmedSearch}»</span>
-                    <span className="mp-item-meta">своя</span>
-                  </button>
-                )}
 
-                {activeHarness
-                  ? filteredHarnessModels.map((m) => {
-                      const isSelected = matchedHarness?.model.id === m.id;
-                      const ctxLabel = fmtCtx(m.context_limit);
-                      const isDisabled = Boolean(m.disabled);
-                      const label = m.display_name || m.id;
-                      const titleText = isDisabled
-                        ? `${m.id} — недоступно на текущем тарифе${m.badge ? ` (${m.badge})` : ""}`
-                        : m.display_name
-                          ? `${m.display_name} (${m.id})`
-                          : m.id;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          aria-disabled={isDisabled}
-                          disabled={isDisabled}
-                          title={titleText}
-                          className={`mp-item ${isSelected ? "active" : ""} ${isDisabled ? "disabled" : ""}`}
-                          onClick={() => handleSelectHarnessModel(m)}
-                          data-testid={`mp-model-${m.id}`}
-                        >
-                          <span
-                            className={`mp-item-title ${m.display_name ? "" : "mp-mono"}`}
-                          >
-                            {label}
-                          </span>
-                          <span className="mp-item-right">
-                            {m.badge && (
-                              <span className={`mp-plan-tag ${isDisabled ? "locked" : ""}`}>
-                                {m.badge}
-                              </span>
-                            )}
-                            {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
-                            {isSelected && <span className="mp-check">✓</span>}
-                          </span>
-                        </button>
-                      );
-                    })
-                  : filteredEndpointModels.map((m) => {
-                      const isSelected = m === currentModel;
-                      const ctxLabel = fmtCtx(limitsMap[m]);
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          className={`mp-item ${isSelected ? "active" : ""}`}
-                          onClick={() => handleSelectRawModel(m)}
-                          data-testid={`mp-model-${m}`}
-                        >
-                          <span className="mp-item-title mp-mono">{m}</span>
-                          <span className="mp-item-right">
-                            {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
-                            {isSelected && <span className="mp-check">✓</span>}
-                          </span>
-                        </button>
-                      );
-                    })}
-
-                {visibleCount === 0 && !trimmedSearch && !activeHarness && (
-                  <div className="mp-empty">
-                    {activeEp
-                      ? "Нажмите ↻, чтобы загрузить модели с API"
-                      : "Выберите источник слева"}
+                {activeHarness && !activeHarness.installed && (
+                  <div className="mp-err-hint">
+                    CLI не найден в PATH — укажите путь в Настройках ⚙
                   </div>
                 )}
+                {modelsErr && (
+                  <div className="mp-err-hint" title={modelsErr}>
+                    {modelsErr}
+                  </div>
+                )}
+
+                <div className="mp-col-list" role="listbox" aria-label="Список моделей">
+                  {activeHarness && !trimmedSearch && (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={!currentModel}
+                      className={`mp-item ${!currentModel ? "active" : ""}`}
+                      onClick={() => handleSelectRawModel("")}
+                      data-testid="mp-model-cli-default"
+                    >
+                      <span className="mp-item-title">По умолчанию CLI</span>
+                      <span className="mp-item-right">
+                        {!currentModel && <span className="mp-check">✓</span>}
+                      </span>
+                    </button>
+                  )}
+                  {trimmedSearch && !hasExactMatch && (
+                    <button
+                      type="button"
+                      className="mp-item mp-item-custom"
+                      onClick={() => handleSelectRawModel(trimmedSearch)}
+                      data-testid="mp-model-custom"
+                    >
+                      <span className="mp-item-title">Использовать «{trimmedSearch}»</span>
+                      <span className="mp-item-meta">своя</span>
+                    </button>
+                  )}
+
+                  {activeHarness
+                    ? filteredHarnessModels.map((m) => {
+                        const isSelected = matchedHarness?.model.id === m.id;
+                        const ctxLabel = fmtCtx(m.context_limit);
+                        const isDisabled = Boolean(m.disabled);
+                        const label = m.display_name || m.id;
+                        const titleText = isDisabled
+                          ? `${m.id} — недоступно на текущем тарифе${m.badge ? ` (${m.badge})` : ""}`
+                          : m.display_name
+                            ? `${m.display_name} (${m.id})`
+                            : m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            aria-disabled={isDisabled}
+                            disabled={isDisabled}
+                            title={titleText}
+                            className={`mp-item ${isSelected ? "active" : ""} ${isDisabled ? "disabled" : ""}`}
+                            onClick={() => handleSelectHarnessModel(m)}
+                            data-testid={`mp-model-${m.id}`}
+                          >
+                            <span
+                              className={`mp-item-title ${m.display_name ? "" : "mp-mono"}`}
+                            >
+                              {label}
+                            </span>
+                            <span className="mp-item-right">
+                              {m.badge && (
+                                <span className={`mp-plan-tag ${isDisabled ? "locked" : ""}`}>
+                                  {m.badge}
+                                </span>
+                              )}
+                              {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
+                              {isSelected && <span className="mp-check">✓</span>}
+                            </span>
+                          </button>
+                        );
+                      })
+                    : filteredEndpointModels.map((m) => {
+                        const isSelected = m === currentModel;
+                        const ctxLabel = fmtCtx(limitsMap[m]);
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={`mp-item ${isSelected ? "active" : ""}`}
+                            onClick={() => handleSelectRawModel(m)}
+                            data-testid={`mp-model-${m}`}
+                          >
+                            <span className="mp-item-title mp-mono">{m}</span>
+                            <span className="mp-item-right">
+                              {ctxLabel && <span className="mp-ctx-tag">{ctxLabel}</span>}
+                              {isSelected && <span className="mp-check">✓</span>}
+                            </span>
+                          </button>
+                        );
+                      })}
+
+                  {visibleCount === 0 && !trimmedSearch && !activeHarness && (
+                    <div className="mp-empty">
+                      {activeEp
+                        ? "Нажмите ↻, чтобы загрузить модели с API"
+                        : "Выберите подключение слева"}
+                    </div>
+                  )}
+                  {visibleCount === 0 && trimmedSearch && (
+                    <div className="mp-empty">Нет совпадений в каталоге</div>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Right column: Dynamic per-model Reasoning / Thinking level */}
-            <div className="mp-col mp-col-reasoning">
-              <div className="mp-col-head">
-                <span>Размышления</span>
-              </div>
-              <div className="mp-col-list" role="listbox" aria-label="Уровень размышлений">
-                {!reasoningSupported ? (
-                  <div className="mp-empty" data-testid="mp-reasoning-unsupported">
-                    Эта модель не поддерживает выбор уровня размышлений
+            {/* Нижняя фиксированная строка «Рассуждения» с дискретным ползунком */}
+            {reasoningSupported && reasoningOptions.length > 0 && activeReasoningOpt && (
+              <div
+                className="mp-reasoning-bar"
+                data-testid="mp-reasoning-bar"
+                title={
+                  activeReasoningOpt.desc
+                    ? `${activeReasoningOpt.label}: ${activeReasoningOpt.desc}${reasoningHintText ? ` (${reasoningHintText})` : ""}`
+                    : reasoningHintText
+                }
+              >
+                <span className="mp-reasoning-label">Рассуждения</span>
+
+                {reasoningOptions.length > 1 ? (
+                  <div
+                    ref={trackRef}
+                    className="mp-slider"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="Уровень рассуждений"
+                    aria-valuemin={0}
+                    aria-valuemax={reasoningOptions.length - 1}
+                    aria-valuenow={activeReasoningIdx}
+                    aria-valuetext={`${activeReasoningOpt.label}${activeReasoningOpt.isDefault ? " (по умолчанию)" : ""}`}
+                    data-testid="mp-reasoning-slider"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      // Если клик пришёл по конкретному делению — оно само передаст точный индекс
+                      if ((e.target as HTMLElement).closest("[data-tick-idx]")) return;
+                      e.preventDefault();
+                      e.currentTarget.focus();
+                      const idx = indexFromClientX(e.clientX, reasoningOptions.length);
+                      beginSliderDrag(idx);
+                    }}
+                    onKeyDown={(e) => {
+                      let nextIdx: number | null = null;
+                      if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                        nextIdx = Math.max(0, activeReasoningIdx - 1);
+                      } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                        nextIdx = Math.min(reasoningOptions.length - 1, activeReasoningIdx + 1);
+                      } else if (e.key === "Home") {
+                        nextIdx = 0;
+                      } else if (e.key === "End") {
+                        nextIdx = reasoningOptions.length - 1;
+                      }
+                      if (nextIdx !== null) {
+                        e.preventDefault();
+                        const opt = reasoningOptions[nextIdx];
+                        if (opt) handleSelectReasoning(opt);
+                      }
+                    }}
+                  >
+                    <div className="mp-slider-rail">
+                      <div className="mp-slider-fill" style={{ width: `${sliderPct}%` }} />
+                    </div>
+                    <div className="mp-slider-ticks">
+                      {reasoningOptions.map((opt, idx) => {
+                        const isCur = idx === activeReasoningIdx;
+                        const isPassed = idx <= activeReasoningIdx;
+                        const pct = (idx / (reasoningOptions.length - 1)) * 100;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            tabIndex={-1}
+                            data-tick-idx={idx}
+                            aria-label={`Рассуждения: ${opt.label}`}
+                            aria-pressed={isCur}
+                            title={`${opt.label}${opt.isDefault ? " (по умолчанию)" : ""} — ${opt.desc}`}
+                            className={`mp-slider-tick ${isPassed ? "passed" : ""} ${isCur ? "active" : ""} ${opt.isDefault ? "is-default" : ""}`}
+                            style={{ left: `${pct}%` }}
+                            data-testid={`mp-reasoning-${opt.value}`}
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.preventDefault();
+                              trackRef.current?.focus();
+                              beginSliderDrag(idx);
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (didPointerCommitRef.current) {
+                                didPointerCommitRef.current = false;
+                                return;
+                              }
+                              handleSelectReasoning(opt);
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                    <div
+                      className="mp-slider-thumb"
+                      style={{ left: `${sliderPct}%` }}
+                      aria-hidden="true"
+                    />
                   </div>
                 ) : (
-                  reasoningOptions.map((opt) => {
-                    const isSelected = effectiveReasoning === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={`mp-reason-item ${isSelected ? "active" : ""}`}
-                        onClick={() => handleSelectReasoning(opt)}
-                        data-testid={`mp-reasoning-${opt.value}`}
-                      >
-                        <div className="mp-reason-top">
-                          <span className="mp-reason-label-wrap">
-                            <strong>{opt.label}</strong>
-                            {opt.isDefault && <span className="mp-default-tag">по умолч.</span>}
-                          </span>
-                          {isSelected && <span className="mp-check">✓</span>}
-                        </div>
-                        <span className="mp-reason-desc">{opt.desc}</span>
-                      </button>
-                    );
-                  })
+                  <div className="mp-slider-spacer" />
                 )}
+
+                <span
+                  className="mp-reasoning-value"
+                  data-testid="mp-reasoning-value"
+                  title={activeReasoningOpt.desc}
+                >
+                  {activeReasoningOpt.label}
+                  {activeReasoningOpt.isDefault && reasoningOptions.length > 1 ? (
+                    <span className="mp-default-dot" title="По умолчанию модели" />
+                  ) : null}
+                </span>
               </div>
-              <div className="mp-proto-hint">
-                {activeHarness
-                  ? harnessReasoningHint(activeHarness, usesVariantId)
-                  : activeEp
-                    ? protocolReasoningHint(activeEp.protocol)
-                    : "Выберите источник"}
-              </div>
-            </div>
+            )}
           </div>,
           document.body,
         )}

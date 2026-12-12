@@ -31,9 +31,15 @@ export const ENDPOINT_PRESETS: ReadonlyArray<{
     default_model: "gpt-4.1-mini",
   },
   {
-    label: "Ollama / LM Studio",
+    label: "LM Studio",
     protocol: "open_ai_compat",
     base_url: "http://127.0.0.1:1234/v1",
+    default_model: "local-model",
+  },
+  {
+    label: "Ollama",
+    protocol: "open_ai_compat",
+    base_url: "http://127.0.0.1:11434/v1",
     default_model: "local-model",
   },
 ];
@@ -71,13 +77,12 @@ export function protocolShortLabel(protocol: ApiProtocol): string {
 }
 
 export function isLocalEndpointUrl(baseUrl: string): boolean {
-  const lower = baseUrl.trim().toLowerCase();
-  return (
-    lower.includes("127.0.0.1") ||
-    lower.includes("localhost") ||
-    lower.includes("0.0.0.0") ||
-    lower.includes("[::1]")
-  );
+  try {
+    const { hostname } = new URL(baseUrl);
+    return ["127.0.0.1", "localhost", "0.0.0.0", "[::1]"].includes(hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**

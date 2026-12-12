@@ -100,10 +100,10 @@ impl ProjectDb {
     }
 
     /// Карта всех активных резолвов (где `qa_resolutions.entry_rev = entries.rev`) для пакетного `recompute_all_qa`.
-    pub(crate) fn load_all_active_resolutions(
-        &self,
+    pub(crate) fn load_all_active_resolutions_conn(
+        conn: &rusqlite::Connection,
     ) -> Result<HashMap<i64, Vec<(String, String)>>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT r.entry_id, r.qa_code, r.action
              FROM qa_resolutions r
              JOIN entries e ON e.id = r.entry_id

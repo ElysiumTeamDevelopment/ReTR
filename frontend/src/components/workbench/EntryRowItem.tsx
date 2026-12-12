@@ -2,7 +2,13 @@ import { memo, useState } from "react";
 import type { EntryRow } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
 import { computeWordDiff, renderRenpyTokens } from "../../utils/tokens";
-import { IconCheck, IconClose, IconDoubleCheck, IconStar } from "../common/Icons";
+import {
+  IconCheck,
+  IconClose,
+  IconDoubleCheck,
+  IconSparkles,
+  IconStar,
+} from "../common/Icons";
 
 interface EntryRowItemProps {
   entry: EntryRow;
@@ -21,6 +27,7 @@ export const EntryRowItem = memo(function EntryRowItem({
   const inlineEditBusy = useRetrStore((s) => s.inlineEditBusy);
 
   const selectEntry = useRetrStore((s) => s.selectEntry);
+  const attachEntryToActiveSession = useRetrStore((s) => s.attachEntryToActiveSession);
   const setDraft = useRetrStore((s) => s.setDraft);
   const clearDraft = useRetrStore((s) => s.clearDraft);
   const commitDraft = useRetrStore((s) => s.commitDraft);
@@ -32,12 +39,14 @@ export const EntryRowItem = memo(function EntryRowItem({
   const setInlineEditEntryId = useRetrStore((s) => s.setInlineEditEntryId);
   const runInlineEdit = useRetrStore((s) => s.runInlineEdit);
   const resolveQaIssue = useRetrStore((s) => s.resolveQaIssue);
+  const setRightPanelTab = useRetrStore((s) => s.setRightPanelTab);
 
   const [editing, setEditing] = useState(false);
   const [inlineInstruction, setInlineInstruction] = useState("");
 
   const hasDraft = draft !== undefined;
-  const isEditing = editing || hasDraft;
+  const isManualDraftModified = hasDraft && draft !== entry.current_text;
+  const isEditing = editing || isManualDraftModified;
   const editValue = hasDraft ? draft : entry.current_text;
   const isInlineOpen = inlineEditEntryId === entry.id;
 
@@ -45,6 +54,7 @@ export const EntryRowItem = memo(function EntryRowItem({
   const hasStaged = stagedList.length > 0;
   const candIdx = hasStaged ? candIdxRaw % stagedList.length : 0;
   const activeCand = hasStaged ? stagedList[candIdx] : null;
+  const isCandStale = Boolean(activeCand && (activeCand.is_stale || isManualDraftModified));
   const diffChunks = activeCand
     ? computeWordDiff(entry.current_text, activeCand.proposed_text)
     : [];
@@ -53,8 +63,9 @@ export const EntryRowItem = memo(function EntryRowItem({
     "entry-row",
     isSelected ? "selected" : "",
     hasStaged ? "has-staged" : "",
+    isManualDraftModified ? "has-manual-draft" : "",
     entry.qa_status === "error" ? "has-err" : "",
-    entry.review_status === "approved" && !hasStaged && entry.qa_status !== "error"
+    entry.review_status === "approved" && !hasStaged && !isManualDraftModified && entry.qa_status !== "error"
       ? "is-approved"
       : "",
   ]
@@ -86,13 +97,7 @@ export const EntryRowItem = memo(function EntryRowItem({
       {/* Inline Ctrl+K instruction bar directly above the active row */}
       {isInlineOpen && (
         <div
-          className="stage-strip"
-          style={{
-            background: "var(--tertiary-cont)",
-            borderColor: "var(--tertiary)",
-            padding: "6px 8px",
-            gap: 6,
-          }}
+          className="stage-strip ctrlk-strip"
           data-testid={`inline-ctrlk-${entry.id}`}
           onClick={(e) => e.stopPropagation()}
         >
@@ -141,32 +146,41 @@ export const EntryRowItem = memo(function EntryRowItem({
       >
         {/* Column 1: Speaker + index + bookmark */}
         <div className="entry-meta-col">
+          <div className="entry-meta-top">
+            <span className="entry-num">#{entry.order_index + 1}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{
+                width: 20,
+                height: 20,
+                color: entry.bookmarked ? "var(--primary)" : undefined,
+              }}
+              title={entry.bookmarked ? "Снять закладку" : "Добавить закладку"}
+              aria-label="Закладка"
+              onClick={(e) => {
+                e.stopPropagation();
+                void toggleBookmark(entry.id, !entry.bookmarked);
+              }}
+            >
+              <IconStar size={12} filled={entry.bookmarked} />
+            </button>
+          </div>
           <span className="entry-spk" title={entry.speaker_tag ?? entry.block_kind}>
             {entry.speaker_tag ?? (entry.block_kind === "string" ? "UI" : "—")}
           </span>
-          <span className="entry-num">#{entry.order_index + 1}</span>
-          <button
-            type="button"
-            className="icon-btn"
-            style={{ width: 20, height: 20, color: entry.bookmarked ? "var(--warning)" : undefined }}
-            title={entry.bookmarked ? "Снять закладку" : "Добавить закладку"}
-            aria-label="Закладка"
-            onClick={(e) => {
-              e.stopPropagation();
-              void toggleBookmark(entry.id, !entry.bookmarked);
-            }}
-          >
-            <IconStar size={12} filled={entry.bookmarked} />
-          </button>
         </div>
 
         {/* Column 2: Original with [var] and {tag} chips */}
         <div className="entry-orig">{renderRenpyTokens(entry.original_text)}</div>
 
-        {/* Column 3: Inline Diff (if staged) + Editable Translation + Status/QA */}
+        {/* Column 3: Inline Diff (if candidate) + Editable Translation + Status/QA */}
         <div className="entry-trans-col">
           {activeCand && (
-            <div className="diff-box" data-testid={`staged-diff-${entry.id}`}>
+            <div
+              className={`diff-box ${isCandStale ? "stale" : ""}`}
+              data-testid={`staged-diff-${entry.id}`}
+            >
               <div className="diff-line">
                 {diffChunks.map((ch, idx) =>
                   ch.kind === "del" ? (
@@ -199,9 +213,15 @@ export const EntryRowItem = memo(function EntryRowItem({
 
               <div className="diff-meta">
                 <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                  {activeCand.is_stale && (
-                    <span className="badge warn" title="Строка изменилась вручную после генерации этой правки">
-                      stale (rev {activeCand.base_rev} → {entry.rev})
+                  {isCandStale && (
+                    <span
+                      className="badge warn"
+                      title="Текст изменён вручную после создания этого предложения"
+                      data-testid={`staged-stale-${entry.id}`}
+                    >
+                      {isManualDraftModified
+                        ? "Устарело · есть ручной черновик"
+                        : `Устарело (rev ${activeCand.base_rev} → ${entry.rev})`}
                     </span>
                   )}
                   <span>{activeCand.reason ?? "Предложение агента"}</span>
@@ -221,15 +241,25 @@ export const EntryRowItem = memo(function EntryRowItem({
                   <button
                     type="button"
                     className="mini-act ok"
-                    title="Принять в черновик (Draft)"
+                    disabled={isManualDraftModified}
+                    title={
+                      isManualDraftModified
+                        ? "Сначала сохраните или отмените ручной черновик"
+                        : "Принять предложение в черновик (Draft)"
+                    }
                     onClick={() => void acceptSingle(activeCand.id, null, false)}
                   >
-                    <IconCheck size={11} /> Draft
+                    <IconCheck size={11} /> В черновик
                   </button>
                   <button
                     type="button"
                     className="mini-act ok"
-                    title="Принять и утвердить (Approved)"
+                    disabled={isManualDraftModified}
+                    title={
+                      isManualDraftModified
+                        ? "Сначала сохраните или отмените ручной черновик"
+                        : "Принять и утвердить (Approved)"
+                    }
                     onClick={() => void acceptSingle(activeCand.id, null, true)}
                   >
                     <IconDoubleCheck size={11} />
@@ -237,7 +267,7 @@ export const EntryRowItem = memo(function EntryRowItem({
                   <button
                     type="button"
                     className="mini-act no"
-                    title="Отклонить вариант"
+                    title="Отклонить предложение"
                     onClick={() =>
                       void rejectScope({ kind: "staged_id", staged_id: activeCand.id })
                     }
@@ -251,10 +281,11 @@ export const EntryRowItem = memo(function EntryRowItem({
 
           {isEditing ? (
             <textarea
-              className={`entry-edit-input ${hasDraft ? "dirty-draft" : ""}`}
-              rows={Math.min(5, Math.max(1, Math.ceil(editValue.length / 56)))}
+              className={`entry-edit-input ${isManualDraftModified ? "dirty-draft" : ""}`}
+              rows={Math.min(6, Math.max(2, Math.ceil(editValue.length / 48)))}
               value={editValue}
               autoFocus={editing}
+              aria-label={`Перевод реплики #${entry.order_index + 1}`}
               placeholder="Введите перевод… (Ctrl+Enter сохранить, Esc отменить)"
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => setDraft(entry.id, e.target.value)}
@@ -289,14 +320,24 @@ export const EntryRowItem = memo(function EntryRowItem({
             </div>
           )}
 
-          {/* Footer: Review status, QA badges (with quick ignore), Ctrl+K & Approve */}
+          {/* Footer: Current status vs Manual draft vs Candidate, QA badges, Chat / Ctrl+K / Approve */}
           <div className="entry-foot">
             <div className="entry-foot-left">
-              {entry.review_status === "approved" && <span className="badge ok">Approved</span>}
-              {entry.review_status === "draft" && <span className="badge">Draft</span>}
-              {entry.review_status === "untranslated" && (
-                <span className="badge">Не переведено</span>
+              {isManualDraftModified && (
+                <span className="badge warn" data-testid={`entry-manual-draft-${entry.id}`}>
+                  Ручной черновик
+                </span>
               )}
+              {entry.review_status === "approved" && !isManualDraftModified && (
+                <span className="badge ok">✓ Вычитано</span>
+              )}
+              {entry.review_status === "draft" && !isManualDraftModified && (
+                <span className="badge">Черновик</span>
+              )}
+              {entry.review_status === "untranslated" && !isManualDraftModified && (
+                <span className="badge">Нет перевода</span>
+              )}
+              {hasStaged && <span className="badge staged">Предложение</span>}
               {entry.qa_issues.map((iss, idx) => (
                 <span
                   key={idx}
@@ -320,6 +361,47 @@ export const EntryRowItem = memo(function EntryRowItem({
             </div>
 
             <div className="entry-foot-right" onClick={(e) => e.stopPropagation()}>
+              {isManualDraftModified && (
+                <>
+                  <button
+                    type="button"
+                    className="m3-btn ghost sm"
+                    style={{ padding: "1px 6px", fontSize: 10.5 }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setEditing(false);
+                      clearDraft(entry.id);
+                    }}
+                  >
+                    Отменить
+                  </button>
+                  <button
+                    type="button"
+                    className="m3-btn primary sm"
+                    style={{ padding: "1px 6px", fontSize: 10.5 }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setEditing(false);
+                      void commitDraft(entry.id);
+                    }}
+                  >
+                    Сохранить
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="m3-btn ghost sm"
+                style={{ padding: "1px 6px", fontSize: 10.5 }}
+                title="Обсудить реплику в чате справа"
+                onClick={() => {
+                  void selectEntry(entry.id);
+                  attachEntryToActiveSession(entry);
+                  setRightPanelTab("chat");
+                }}
+              >
+                <IconSparkles size={11} /> В чат
+              </button>
               <button
                 type="button"
                 className="m3-btn ghost sm"
@@ -330,7 +412,7 @@ export const EntryRowItem = memo(function EntryRowItem({
                   setInlineEditEntryId(isInlineOpen ? null : entry.id);
                 }}
               >
-                ✦ Ctrl+K
+                Ctrl+K
               </button>
               {entry.current_text.trim() !== "" && (
                 <button
@@ -344,7 +426,7 @@ export const EntryRowItem = memo(function EntryRowItem({
                     )
                   }
                 >
-                  {entry.review_status === "approved" ? "Снять Approved" : "✓✓ Approve"}
+                  {entry.review_status === "approved" ? "Снять отметку" : "Утвердить"}
                 </button>
               )}
             </div>

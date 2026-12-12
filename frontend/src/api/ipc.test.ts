@@ -62,6 +62,30 @@ describe("api ipc wrappers", () => {
     });
   });
 
+  it("retrSaveBibleBatch forwards batch payload", async () => {
+    invokeMock.mockResolvedValue({ checkpoint_id: 1, bible: {}, overview: {}, checkpoints: [] });
+    const batch = {
+      characters: [
+        {
+          previous_tag: "mira",
+          card: {
+            tag: "mira_new",
+            original_name: "Mira",
+            translated_name: "Мира",
+            gender: null,
+            speech_style: null,
+            addressing: {},
+            notes: null,
+          },
+        },
+      ],
+      glossary: [],
+      style_rules_md: null,
+    };
+    await api.retrSaveBibleBatch(batch);
+    expect(invokeMock).toHaveBeenCalledWith("retr_save_bible_batch", { batch });
+  });
+
   it("appExit takes no args", async () => {
     invokeMock.mockResolvedValue({});
     await api.appExit();

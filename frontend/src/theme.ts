@@ -1,8 +1,6 @@
-/** Темы ReTR: Graphite (по умолчанию), Obsidian, Paper (light), System. */
-
-export const THEMES = ["graphite", "obsidian", "light", "system"] as const;
+export const THEMES = ["carbon", "index", "obsidian", "system"] as const;
 export type Theme = (typeof THEMES)[number];
-export type ResolvedTheme = "graphite" | "obsidian" | "light";
+export type ResolvedTheme = Exclude<Theme, "system">;
 
 let media: MediaQueryList | null = null;
 let mediaListener: (() => void) | null = null;
@@ -13,27 +11,47 @@ function apply(resolved: ResolvedTheme): void {
 
 export function normalizeTheme(theme: string | null | undefined): Theme {
   if (theme === "dark") return "obsidian";
+  if (theme === "light") return "index";
   if (THEMES.includes(theme as Theme)) return theme as Theme;
-  return "graphite";
+  return "carbon";
 }
 
-/** Применить настройку `theme`; для "system" следит за схемой ОС (light / graphite). */
-export function applyTheme(theme: string | null | undefined): void {
+export function resolveTheme(theme: string | null | undefined): ResolvedTheme {
+  const pref = normalizeTheme(theme);
+  if (pref === "system") {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: light)").matches ? "index" : "carbon";
+    }
+    return "carbon";
+  }
+  return pref;
+}
+
+/** В системном режиме отслеживаем смену схемы ОС и уведомляем подписчика. */
+export function applyTheme(
+  theme: string | null | undefined,
+  onResolved?: (resolved: ResolvedTheme) => void,
+): ResolvedTheme {
   const pref = normalizeTheme(theme);
   if (media && mediaListener) {
     media.removeEventListener("change", mediaListener);
     mediaListener = null;
   }
-  if (pref === "system") {
+  if (pref === "system" && typeof window !== "undefined" && typeof window.matchMedia === "function") {
     media = window.matchMedia("(prefers-color-scheme: light)");
-    apply(media.matches ? "light" : "graphite");
+    const initial: ResolvedTheme = media.matches ? "index" : "carbon";
+    apply(initial);
+    onResolved?.(initial);
     mediaListener = () => {
-      if (document.documentElement.dataset.theme) {
-        apply(media && media.matches ? "light" : "graphite");
-      }
+      const next: ResolvedTheme = media?.matches ? "index" : "carbon";
+      apply(next);
+      onResolved?.(next);
     };
     media.addEventListener("change", mediaListener);
-  } else {
-    apply(pref);
+    return initial;
   }
+  const resolved: ResolvedTheme = pref === "system" ? "carbon" : pref;
+  apply(resolved);
+  onResolved?.(resolved);
+  return resolved;
 }

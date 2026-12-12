@@ -19,7 +19,8 @@ export interface WindowSettings {
   maximized: boolean;
 }
 
-export type LogoVariant = "d1" | "d2" | "d3" | "d4" | "d5" | "d6";
+export type LogoVariant = "carbon" | "index" | "obsidian";
+export type LogoVariantSetting = LogoVariant | "auto";
 
 export interface RecentProjectEntry {
   game_root: string;
@@ -53,6 +54,7 @@ export interface Settings {
   batch_delay_ms: number;
   allow_empty_strings: boolean;
   theme: string;
+  ui_animations?: boolean;
   ui_density?: string;
   logo_variant: string;
   ui_language: string;
@@ -90,6 +92,8 @@ export interface AppErrorPayload {
 export interface ExitRequestedPayload {
   dirty_files: number;
   active_jobs: number;
+  unsaved_drafts?: number;
+  pending_saves?: number;
 }
 
 export interface JobProgressPayload {
@@ -206,6 +210,7 @@ export interface EntryRow {
 export interface EntryFilter {
   file_id?: number | null;
   scene_label?: string | null;
+  scene_label_is_null?: boolean;
   speaker_tag?: string | null;
   review_status?: ReviewStatus | null;
   only_staged: boolean;
@@ -244,10 +249,12 @@ export interface StageEditsReport {
 export type MergeScope =
   | { kind: "all" }
   | { kind: "file"; file_id: number }
-  | { kind: "scene"; file_id: number; scene_label: string | null };
+  | { kind: "scene"; file_id: number; scene_label: string | null }
+  | { kind: "staged_ids"; staged_ids: number[] };
 
 export type RejectTarget =
   | { kind: "staged_id"; staged_id: number }
+  | { kind: "staged_ids"; staged_ids: number[] }
   | { kind: "entry"; entry_id: number }
   | { kind: "scene"; file_id: number; scene_label: string | null }
   | { kind: "file"; file_id: number }
@@ -304,6 +311,22 @@ export interface BibleSnapshot {
   glossary: GlossaryEntry[];
 }
 
+export interface CharacterSaveItem {
+  previous_tag: string | null;
+  card: CharacterCard;
+}
+
+export interface GlossarySaveItem {
+  previous_source_term: string | null;
+  term: GlossaryTermInput;
+}
+
+export interface BibleSaveBatch {
+  characters: CharacterSaveItem[];
+  glossary: GlossarySaveItem[];
+  style_rules_md: string | null;
+}
+
 export interface TmMatch {
   original_text: string;
   translated_text: string;
@@ -316,6 +339,7 @@ export interface ImportReport {
   entries_inserted: number;
   entries_updated: number;
   characters_seeded: number;
+  conflicts?: string[];
 }
 
 export interface TlPrepReport {
@@ -333,9 +357,23 @@ export interface TlPrepReport {
   duration_ms: number;
 }
 
+export type ExportSkipReason = "not_found" | "ambiguous";
+
+export interface ExportSkippedEntry {
+  file_id: number;
+  rel_tl_path: string;
+  entry_id: number;
+  order_index: number;
+  tl_id: string | null;
+  original_text: string;
+  current_text: string;
+  reason: ExportSkipReason;
+}
+
 export interface ExportReport {
   files_exported: number;
   entries_written: number;
+  skipped_entries?: ExportSkippedEntry[];
 }
 
 export interface RetrProjectState {
@@ -698,7 +736,10 @@ export interface MessageRewindResult {
   overview: ProjectOverview;
 }
 
-export type AgentEvent =
+export type AgentEvent = {
+  game_root?: string;
+  target_lang?: string;
+} & (
   | { type: "text_delta"; session_id: number; delta: string }
   | { type: "reasoning_delta"; session_id: number; delta: string }
   | {
@@ -747,4 +788,5 @@ export type AgentEvent =
       current_label: string | null;
     }
   | { type: "done"; session_id: number; run_id: number; final_text: string; duration_ms?: number }
-  | { type: "error"; session_id: number; code: string; message: string };
+  | { type: "error"; session_id: number; code: string; message: string }
+);

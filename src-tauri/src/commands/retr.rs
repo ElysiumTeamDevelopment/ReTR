@@ -1,13 +1,15 @@
 //! Команды ReTR Stage 2 поверх `retr-project` (SQLite WAL + FTS5) и `retr-qa` (RETR_ARCH §4–5, §8–9).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use retr_project::{
-    BibleSnapshot, BibleWritePolicy, CharacterCard, CheckpointRow, EntryFilter, EntryRow,
-    ExportReport, FileSummary, GlossaryTermInput, MergeReport, MergeScope, ProjectDb,
-    ProjectOverview, RejectTarget, ReviewStatus, SceneSummary, StageEditInput, StageEditsReport,
-    TmMatch,
+    detect_saved_target_lang, ensure_lang_db_path, find_existing_db_path_for_lang,
+    has_any_project_db, write_last_lang, BibleSaveBatch, BibleSnapshot, BibleWritePolicy,
+    CharacterCard, CheckpointRow, EntryFilter, EntryRow, ExportReport, FileSummary,
+    GlossaryTermInput, MergeReport, MergeScope, ProjectDb, ProjectOverview, RejectTarget,
+    ReviewStatus, SceneSummary, StageEditInput, StageEditsReport, TmMatch,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -16,7 +18,7 @@ use crate::error::AppError;
 use crate::jobs::{self, JobId};
 use crate::prepare::{self, PrepareConfig};
 use crate::settings::RecentProjectEntry;
-use crate::{lock, AppState};
+use crate::{lock, make_project_key, AppState};
 
 /// Активный открытый проект ReTR в `AppState`.
 pub struct ActiveRetrProject {
@@ -26,6 +28,12 @@ pub struct ActiveRetrProject {
     pub db_path: PathBuf,
     pub tl_dir: PathBuf,
     pub db: ProjectDb,
+}
+
+impl ActiveRetrProject {
+    pub fn project_key(&self) -> String {
+        make_project_key(&self.game_root, &self.target_lang)
+    }
 }
 
 /// Полный снимок состояния активного проекта для фронтенда.
@@ -181,15 +189,8 @@ fn dir_has_rpy_files(dir: &Path) -> bool {
 }
 
 fn pick_recommended_lang(game_root: &Path, available: &[String], default_lang: &str) -> String {
-    let db_path = game_root.join(".retr").join("project.db");
-    if db_path.is_file() {
-        if let Ok(db) = ProjectDb::open(&db_path) {
-            if let Ok(Some(saved)) = db.get_meta("target_lang") {
-                if !saved.trim().is_empty() {
-                    return saved;
-                }
-            }
-        }
+    if let Some(saved) = detect_saved_target_lang(game_root) {
+        return saved;
     }
     if let Some(matched) = available
         .iter()
@@ -270,21 +271,17 @@ fn open_project_sync(game_root: &Path, target_lang: &str) -> Result<ActiveRetrPr
     let game_dir = resolve_game_dir(game_root);
     let tl_dir = game_dir.join("tl").join(target_lang);
     let retr_dir = game_root.join(".retr");
-    let db_path = retr_dir.join("project.db");
+    let db_path = ensure_lang_db_path(game_root, target_lang)?;
     let context_path = retr_dir.join("cache").join("context.json");
 
     let mut db = ProjectDb::open(&db_path)?;
-    let prev_lang = db.get_meta("target_lang")?;
     db.set_meta("game_root", &game_root.to_string_lossy())?;
     db.set_meta("target_lang", target_lang)?;
+    let _ = write_last_lang(game_root, target_lang);
 
     let ov = db.overview()?;
-    let lang_changed = prev_lang
-        .as_deref()
-        .is_some_and(|prev| !prev.eq_ignore_ascii_case(target_lang));
-
-    // Если БД пустая или сменили целевой язык и на диске уже есть tl-файлы — импортируем их сразу.
-    if (ov.total_entries == 0 || lang_changed) && dir_has_rpy_files(&tl_dir) {
+    // Если языковая БД ещё пустая и на диске есть tl-файлы этого языка — импортируем их сразу.
+    if ov.total_entries == 0 && dir_has_rpy_files(&tl_dir) {
         let ctx_opt = if context_path.is_file() {
             Some(context_path.as_path())
         } else {
@@ -307,14 +304,33 @@ fn with_active_project<T>(
     state: &State<'_, AppState>,
     f: impl FnOnce(&mut ActiveRetrProject) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
+    with_active_project_scoped(state, None, f)
+}
+
+fn with_active_project_scoped<T>(
+    state: &State<'_, AppState>,
+    expected_project_key: Option<&str>,
+    f: impl FnOnce(&mut ActiveRetrProject) -> Result<T, AppError>,
+) -> Result<T, AppError> {
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".to_string()))?;
+    if let Some(expected) = expected_project_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if proj.project_key() != expected {
+            return Err(AppError::Conflict(
+                "активный проект или язык уже переключён — операция отменена для защиты данных"
+                    .to_string(),
+            ));
+        }
+    }
     f(proj)
 }
 
-/// Список недавних проектов с живой сводкой из их `.retr/project.db`.
+/// Список недавних проектов с живой сводкой из их языковой БД (или совместимой legacy-БД beta.1).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn retr_list_recent_projects(
     state: State<'_, AppState>,
@@ -327,14 +343,11 @@ pub async fn retr_list_recent_projects(
                 let root = PathBuf::from(&r.game_root);
                 let exists = root.is_dir();
                 let overview = if exists {
-                    let db_path = root.join(".retr").join("project.db");
-                    if db_path.is_file() {
+                    find_existing_db_path_for_lang(&root, &r.target_lang).and_then(|db_path| {
                         ProjectDb::open(&db_path)
                             .ok()
                             .and_then(|db| db.overview().ok())
-                    } else {
-                        None
-                    }
+                    })
                 } else {
                     None
                 };
@@ -385,7 +398,7 @@ pub async fn retr_detect_languages(
     let languages = scan_tl_languages(&root);
     let recommended_lang = pick_recommended_lang(&root, &languages, &default_lang);
     let has_game_dir = root.join("game").is_dir();
-    let has_db = root.join(".retr").join("project.db").is_file();
+    let has_db = has_any_project_db(&root);
 
     Ok(DetectedLanguages {
         game_root,
@@ -418,6 +431,7 @@ pub async fn retr_open_project(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| pick_recommended_lang(&root, &available, &default_lang));
 
+    let open_epoch = state.open_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     let root_clone = root.clone();
     let lang_clone = lang.clone();
     let proj = tokio::task::spawn_blocking(move || open_project_sync(&root_clone, &lang_clone))
@@ -425,8 +439,24 @@ pub async fn retr_open_project(
         .map_err(|e| AppError::Internal(format!("spawn_blocking: {e}")))??;
 
     let snapshot = build_state_snapshot(&proj)?;
-    record_recent_project(&state, &proj.game_root, &proj.name, &proj.target_lang);
-    *lock(&state.retr) = Some(proj);
+    {
+        let mut guard = lock(&state.retr);
+        if state.open_epoch.load(Ordering::SeqCst) != open_epoch {
+            return Err(AppError::Cancelled(
+                "переключение проекта устарело (открыт другой проект или язык)".to_string(),
+            ));
+        }
+        let scope_key = proj.db_path.to_string_lossy().to_lowercase();
+        let active_ids: std::collections::HashSet<i64> = lock(&state.batch_cancels)
+            .keys()
+            .filter(|(k, _)| k == &scope_key)
+            .map(|(_, id)| *id)
+            .collect();
+        let _ = proj.db.recover_interrupted_batches(&active_ids);
+        record_recent_project(&state, &proj.game_root, &proj.name, &proj.target_lang);
+        state.unsaved_drafts.store(0, Ordering::SeqCst);
+        *guard = Some(proj);
+    }
 
     Ok(snapshot)
 }
@@ -471,11 +501,19 @@ pub async fn retr_prepare_project<R: Runtime>(
         let cancelled = token.is_cancelled();
         match res {
             Ok(report) => {
-                // Обновляем активный проект в AppState, чтобы UI сразу получил свежую БД.
+                // Обновляем активный проект в AppState только если пользователь не переключился
+                // на другой проект/язык, пока шла фоновая подготовка.
+                let expected_key = make_project_key(&root_bg, &lang_bg);
                 if let Ok(proj) = open_project_sync(&root_bg, &lang_bg) {
                     let st = app2.state::<AppState>();
                     record_recent_project(&st, &proj.game_root, &proj.name, &proj.target_lang);
-                    *lock(&st.retr) = Some(proj);
+                    let mut guard = lock(&st.retr);
+                    let can_replace = guard
+                        .as_ref()
+                        .map_or(true, |cur| cur.project_key() == expected_key);
+                    if can_replace {
+                        *guard = Some(proj);
+                    }
                 }
                 let value = serde_json::to_value(&report).ok();
                 jobs::emit_finished(&app2, job_id, cancelled, value);
@@ -549,8 +587,9 @@ pub async fn retr_update_entry(
     entry_id: i64,
     new_text: String,
     review_status: Option<ReviewStatus>,
+    expected_project_key: Option<String>,
 ) -> Result<UpdateEntryResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db
             .update_entry_text(entry_id, &new_text, review_status)?;
         let entry = proj.db.get_entry(entry_id)?;
@@ -565,8 +604,9 @@ pub async fn retr_set_bookmarked(
     state: State<'_, AppState>,
     entry_id: i64,
     bookmarked: bool,
+    expected_project_key: Option<String>,
 ) -> Result<EntryRow, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db.set_bookmarked(entry_id, bookmarked)?;
         Ok(proj.db.get_entry(entry_id)?)
     })
@@ -578,8 +618,9 @@ pub async fn retr_set_review_status(
     state: State<'_, AppState>,
     entry_id: i64,
     review_status: ReviewStatus,
+    expected_project_key: Option<String>,
 ) -> Result<UpdateEntryResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db.set_entry_review_status(entry_id, review_status)?;
         let entry = proj.db.get_entry(entry_id)?;
         let overview = proj.db.overview()?;
@@ -592,8 +633,9 @@ pub async fn retr_set_review_status(
 pub async fn retr_approve_entries(
     state: State<'_, AppState>,
     entry_ids: Vec<i64>,
+    expected_project_key: Option<String>,
 ) -> Result<ProjectOverview, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db.approve_entries(&entry_ids)?;
         Ok(proj.db.overview()?)
     })
@@ -607,8 +649,9 @@ pub async fn retr_stage_edits(
     driver_kind: Option<String>,
     model: Option<String>,
     summary: Option<String>,
+    expected_project_key: Option<String>,
 ) -> Result<StageEditsReport, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let run_id = if let Some(drv) = driver_kind.as_deref() {
             let rid = proj
                 .db
@@ -629,14 +672,18 @@ pub async fn retr_accept_single(
     staged_id: i64,
     override_text: Option<String>,
     mark_approved: bool,
+    expected_project_key: Option<String>,
 ) -> Result<MergeActionResult, AppError> {
     let auto_export = lock(&state.settings).get().auto_export_on_merge;
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let report = proj
             .db
             .accept_single(staged_id, override_text.as_deref(), mark_approved)?;
         let auto_exported = if auto_export && report.accepted_count > 0 {
-            proj.db.export_dirty_files(&proj.tl_dir, false).is_ok()
+            proj.db
+                .export_dirty_files(&proj.tl_dir, false)
+                .map(|rep| rep.skipped_entries.is_empty())
+                .unwrap_or(false)
         } else {
             false
         };
@@ -656,12 +703,16 @@ pub async fn retr_accept_scope(
     state: State<'_, AppState>,
     scope: MergeScope,
     clean_only: bool,
+    expected_project_key: Option<String>,
 ) -> Result<MergeActionResult, AppError> {
     let auto_export = lock(&state.settings).get().auto_export_on_merge;
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let report = proj.db.accept_scope(&scope, clean_only)?;
         let auto_exported = if auto_export && report.accepted_count > 0 {
-            proj.db.export_dirty_files(&proj.tl_dir, false).is_ok()
+            proj.db
+                .export_dirty_files(&proj.tl_dir, false)
+                .map(|rep| rep.skipped_entries.is_empty())
+                .unwrap_or(false)
         } else {
             false
         };
@@ -680,8 +731,11 @@ pub async fn retr_accept_scope(
 pub async fn retr_reject_scope(
     state: State<'_, AppState>,
     target: RejectTarget,
+    expected_project_key: Option<String>,
 ) -> Result<usize, AppError> {
-    with_active_project(&state, |proj| Ok(proj.db.reject_scope(&target)?))
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
+        Ok(proj.db.reject_scope(&target)?)
+    })
 }
 
 /// Список чекпоинтов (`entries` и `bible`).
@@ -699,8 +753,9 @@ pub async fn retr_list_checkpoints(
 pub async fn retr_rollback_checkpoint(
     state: State<'_, AppState>,
     checkpoint_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<RollbackResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let restored_count = proj.db.rollback_checkpoint(checkpoint_id)?;
         Ok(RollbackResult {
             restored_count,
@@ -722,8 +777,9 @@ pub async fn retr_get_bible(state: State<'_, AppState>) -> Result<BibleSnapshot,
 pub async fn retr_update_style_rules(
     state: State<'_, AppState>,
     rules_md: String,
+    expected_project_key: Option<String>,
 ) -> Result<BibleMutationResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let checkpoint_id = proj.db.update_style_rules(&rules_md, false, None)?;
         Ok(BibleMutationResult {
             checkpoint_id,
@@ -739,8 +795,9 @@ pub async fn retr_update_style_rules(
 pub async fn retr_set_bible_write_policy(
     state: State<'_, AppState>,
     policy: BibleWritePolicy,
+    expected_project_key: Option<String>,
 ) -> Result<BibleSnapshot, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db.set_bible_write_policy(policy)?;
         Ok(proj.db.get_bible()?)
     })
@@ -751,8 +808,9 @@ pub async fn retr_set_bible_write_policy(
 pub async fn retr_upsert_character(
     state: State<'_, AppState>,
     card: CharacterCard,
+    expected_project_key: Option<String>,
 ) -> Result<BibleMutationResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let checkpoint_id = proj.db.upsert_character(&card, false, None)?;
         Ok(BibleMutationResult {
             checkpoint_id,
@@ -768,8 +826,9 @@ pub async fn retr_upsert_character(
 pub async fn retr_delete_character(
     state: State<'_, AppState>,
     tag: String,
+    expected_project_key: Option<String>,
 ) -> Result<BibleMutationResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let checkpoint_id = proj.db.delete_character(&tag, false, None)?;
         Ok(BibleMutationResult {
             checkpoint_id,
@@ -785,8 +844,9 @@ pub async fn retr_delete_character(
 pub async fn retr_upsert_glossary_term(
     state: State<'_, AppState>,
     term: GlossaryTermInput,
+    expected_project_key: Option<String>,
 ) -> Result<BibleMutationResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let checkpoint_id = proj.db.upsert_glossary_term(&term, false, None)?;
         let _ = proj.db.recompute_all_qa()?;
         Ok(BibleMutationResult {
@@ -803,8 +863,9 @@ pub async fn retr_upsert_glossary_term(
 pub async fn retr_delete_glossary_term(
     state: State<'_, AppState>,
     source_term: String,
+    expected_project_key: Option<String>,
 ) -> Result<BibleMutationResult, AppError> {
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let checkpoint_id = proj.db.delete_glossary_term(&source_term, false, None)?;
         let _ = proj.db.recompute_all_qa()?;
         Ok(BibleMutationResult {
@@ -816,10 +877,32 @@ pub async fn retr_delete_glossary_term(
     })
 }
 
+/// Атомарно сохраняет пакет изменений Библии (персонажи, глоссарий, правила стиля)
+/// в одной транзакции SQLite с общим чекпоинтом и пересчётом QA при изменении глоссария.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn retr_save_bible_batch(
+    state: State<'_, AppState>,
+    batch: BibleSaveBatch,
+    expected_project_key: Option<String>,
+) -> Result<BibleMutationResult, AppError> {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
+        let checkpoint_id = proj.db.save_bible_batch(&batch, false, None)?.unwrap_or(0);
+        Ok(BibleMutationResult {
+            checkpoint_id,
+            bible: proj.db.get_bible()?,
+            overview: proj.db.overview()?,
+            checkpoints: proj.db.list_checkpoints(30)?,
+        })
+    })
+}
+
 /// Полный пересчёт `retr-qa` по всем `entries` и `pending` `staged_edits`.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn retr_recompute_qa(state: State<'_, AppState>) -> Result<ProjectOverview, AppError> {
-    with_active_project(&state, |proj| {
+pub async fn retr_recompute_qa(
+    state: State<'_, AppState>,
+    expected_project_key: Option<String>,
+) -> Result<ProjectOverview, AppError> {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         proj.db.recompute_all_qa()?;
         Ok(proj.db.overview()?)
     })
@@ -830,9 +913,10 @@ pub async fn retr_recompute_qa(state: State<'_, AppState>) -> Result<ProjectOver
 pub async fn retr_export_tl(
     state: State<'_, AppState>,
     force_overwrite_external: Option<bool>,
+    expected_project_key: Option<String>,
 ) -> Result<ExportTlResult, AppError> {
     let force = force_overwrite_external.unwrap_or(false);
-    with_active_project(&state, |proj| {
+    with_active_project_scoped(&state, expected_project_key.as_deref(), |proj| {
         let report = proj.db.export_dirty_files(&proj.tl_dir, force)?;
         let overview = proj.db.overview()?;
         let files = proj.db.list_files()?;

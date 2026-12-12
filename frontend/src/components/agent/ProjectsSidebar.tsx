@@ -1,8 +1,21 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { pickProjectFolder } from "../../api/dialogs";
 import type { BatchJobSummary, BatchMode } from "../../api/types";
 import { useRetrStore } from "../../store/retr";
-import { IconClose, IconPlus } from "../common/Icons";
+import { partitionSubagents } from "./SubagentsList";
+import {
+  IconBranch,
+  IconChat,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconClose,
+  IconExternal,
+  IconFolder,
+  IconLayers,
+  IconPlus,
+  IconTrash,
+} from "../common/Icons";
 
 function parseJobModeLabel(job: BatchJobSummary): string {
   try {
@@ -16,29 +29,79 @@ function parseJobModeLabel(job: BatchJobSummary): string {
   return job.driver_kind === "builtin_api" ? "Конвейер" : "Агент";
 }
 
+function shortLangCode(lang: string | null | undefined): string {
+  const raw = (lang ?? "").trim().toLowerCase();
+  if (!raw) return "—";
+  if (raw.startsWith("ru")) return "RU";
+  if (raw.startsWith("en")) return "EN";
+  if (raw.startsWith("es")) return "ES";
+  if (raw.startsWith("de")) return "DE";
+  if (raw.startsWith("fr")) return "FR";
+  if (raw.startsWith("ja") || raw.startsWith("jp")) return "JA";
+  if (raw.startsWith("zh") || raw.startsWith("cn")) return "ZH";
+  if (raw.startsWith("ko")) return "KO";
+  if (raw.startsWith("uk")) return "UK";
+  if (raw.startsWith("pt")) return "PT";
+  if (raw.startsWith("pl")) return "PL";
+  return raw.slice(0, 3).toUpperCase();
+}
+
 export function ProjectsSidebar() {
+  const sidebarCollapsed = useRetrStore((s) => s.sidebarCollapsed);
   const recentProjects = useRetrStore((s) => s.recentProjects);
   const project = useRetrStore((s) => s.project);
   const sessions = useRetrStore((s) => s.sessions);
   const batchJobs = useRetrStore((s) => s.batchJobs);
   const activeSessionId = useRetrStore((s) => s.activeSessionId);
   const streamingBySession = useRetrStore((s) => s.streamingBySession);
+  const subagentsPanelOpen = useRetrStore((s) => s.subagentsPanelOpen);
 
   const inspectFolderForOpen = useRetrStore((s) => s.inspectFolderForOpen);
   const openProject = useRetrStore((s) => s.openProject);
+  const openInExplorer = useRetrStore((s) => s.openInExplorer);
   const removeRecentProject = useRetrStore((s) => s.removeRecentProject);
   const createSession = useRetrStore((s) => s.createSession);
   const selectSession = useRetrStore((s) => s.selectSession);
   const renameSession = useRetrStore((s) => s.renameSession);
   const deleteSession = useRetrStore((s) => s.deleteSession);
   const cancelAgentTurn = useRetrStore((s) => s.cancelAgentTurn);
+  const toggleSubagentsPanel = useRetrStore((s) => s.toggleSubagentsPanel);
+  const setBatchModalOpen = useRetrStore((s) => s.setBatchModalOpen);
   const pauseBatch = useRetrStore((s) => s.pauseBatch);
   const resumeBatch = useRetrStore((s) => s.resumeBatch);
   const cancelBatch = useRetrStore((s) => s.cancelBatch);
 
+  const [activeExpanded, setActiveExpanded] = useState(true);
   const [renamingSessionId, setRenamingSessionId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [expandedBatchIds, setExpandedBatchIds] = useState<Record<number, boolean>>({});
+  const [projectMenuRoot, setProjectMenuRoot] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setActiveExpanded(true);
+    setProjectMenuRoot(null);
+  }, [project?.game_root, project?.target_lang]);
+
+  useEffect(() => {
+    if (!projectMenuRoot) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setProjectMenuRoot(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProjectMenuRoot(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [projectMenuRoot]);
+
+  if (sidebarCollapsed) return null;
 
   const toggleBatchExpand = (jobId: number, defaultExpanded: boolean) => {
     setExpandedBatchIds((prev) => ({
@@ -68,7 +131,6 @@ export function ProjectsSidebar() {
   };
 
   const mainSessions = sessions.filter((s) => s.kind === "main");
-  // Под обычными чатами показываем только настоящих субагентов (batch_worker сгруппированы в «Батч-задачи» ниже!)
   const subagentsByParent = new Map<number, typeof sessions>();
   const workersByBatchJob = new Map<number, typeof sessions>();
   for (const s of sessions) {
@@ -76,111 +138,217 @@ export function ProjectsSidebar() {
       const list = workersByBatchJob.get(s.batch_job_id) ?? [];
       list.push(s);
       workersByBatchJob.set(s.batch_job_id, list);
-    } else if (s.kind !== "main" && s.parent_session_id !== null) {
+    } else if (s.kind === "subagent" && s.parent_session_id !== null) {
       const list = subagentsByParent.get(s.parent_session_id) ?? [];
       list.push(s);
       subagentsByParent.set(s.parent_session_id, list);
     }
   }
+  const { running: runningSubagents, all: allSubagents } = partitionSubagents(
+    sessions,
+    streamingBySession,
+  );
+  const runningSubagentsCount = runningSubagents.length;
+
+  // Ensure active project always appears in the tree even if recentProjects hasn't refreshed yet
+  const projectList = (() => {
+    if (!project) return recentProjects;
+    const existsInList = recentProjects.some(
+      (r) => r.game_root.toLowerCase() === project.game_root.toLowerCase(),
+    );
+    if (existsInList) return recentProjects;
+    return [
+      {
+        game_root: project.game_root,
+        name: project.name,
+        target_lang: project.target_lang,
+        last_opened_at: Math.floor(Date.now() / 1000),
+        exists: true,
+        overview: project.overview,
+      },
+      ...recentProjects,
+    ];
+  })();
+
+  const ov = project?.overview ?? null;
+  const totalEntries = ov?.total_entries ?? 0;
+  const translatedEntries = totalEntries - (ov?.untranslated_count ?? 0);
+  const progressPct = totalEntries > 0 ? Math.round((translatedEntries / totalEntries) * 100) : 0;
+
+  const activeBatch = batchJobs.find((j) =>
+    ["running", "paused", "rate_limited"].includes(j.status),
+  );
 
   return (
-    <aside className="sidebar-projects" aria-label="Проекты переводов">
+    <aside className="sidebar-projects" aria-label="Проекты переводов" data-testid="projects-sidebar">
       <div className="sb-head">
         <span className="sb-title">Проекты</span>
-        <button type="button" className="m3-btn tonal sm" onClick={() => void handleAdd()}>
-          <IconPlus size={11} /> Открыть
+        <button
+          type="button"
+          className="icon-btn"
+          title="Открыть проект Ren'Py"
+          aria-label="Открыть проект"
+          onClick={() => void handleAdd()}
+          data-testid="sidebar-open-project-btn"
+        >
+          <IconFolder size={14} />
         </button>
       </div>
 
-      <div className="projects-scroll">
-        {recentProjects.length === 0 ? (
-          <div className="hud-muted" style={{ padding: "8px 4px", lineHeight: 1.5 }}>
-            Здесь появятся ваши игры и моды Ren&apos;Py с живым прогрессом перевода и сессиями.
+      <div className="sb-tree">
+        {projectList.length === 0 ? (
+          <div className="hud-muted" style={{ padding: "8px 10px", lineHeight: 1.5 }}>
+            Откройте папку игры Ren&apos;Py, чтобы работать с чатами и задачами.
           </div>
         ) : (
-          recentProjects.map((item) => {
+          projectList.map((item) => {
             const isActive =
               project !== null &&
               project.game_root.toLowerCase() === item.game_root.toLowerCase();
-            const ov = isActive ? project.overview : item.overview;
-            const total = ov?.total_entries ?? 0;
-            const translated = total - (ov?.untranslated_count ?? 0);
-            const pct = total > 0 ? Math.round((translated / total) * 100) : 0;
-            const qaTotal = (ov?.qa_error_count ?? 0) + (ov?.qa_warning_count ?? 0);
+            const isOpen = isActive && activeExpanded;
+            const isMenuOpen = projectMenuRoot === item.game_root;
 
             return (
               <div
                 key={item.game_root}
-                className={`proj-card ${isActive ? "active" : ""}`}
-                onClick={() => {
-                  if (!isActive) void openProject(item.game_root, item.target_lang);
-                }}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !isActive) {
-                    void openProject(item.game_root, item.target_lang);
-                  }
-                }}
+                className={`sb-project ${isActive ? "active" : ""}`}
+                data-testid={`sidebar-project-${item.name}`}
               >
-                <div className="proj-top">
-                  <span className="proj-name" title={item.game_root}>
-                    {item.name}
-                  </span>
-                  <span className="proj-pct">{ov ? `${pct}%` : "—"}</span>
-                </div>
-
-                <div className="mini-bar">
-                  <span style={{ width: `${pct}%` }} />
-                </div>
-
-                <div className="proj-badges">
-                  <span className="badge">tl/{item.target_lang}</span>
-                  {ov && ov.pending_staged_count > 0 && (
-                    <span className="badge staged">+{ov.pending_staged_count}</span>
-                  )}
-                  {qaTotal > 0 && (
-                    <span className={`badge ${ov && ov.qa_error_count > 0 ? "err" : "warn"}`}>
-                      QA {qaTotal}
-                    </span>
-                  )}
-                  {ov && ov.pending_staged_count === 0 && qaTotal === 0 && total > 0 && (
-                    <span className="badge ok">{total} стр.</span>
-                  )}
-                  {!item.exists && <span className="badge err">нет папки</span>}
-
+                <div className="sb-project-row">
                   <button
                     type="button"
-                    className="proj-remove"
-                    title="Убрать из списка"
-                    aria-label={`Убрать ${item.name} из списка`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void removeRecentProject(item.game_root);
+                    className="sb-project-title"
+                    title={item.game_root}
+                    aria-expanded={isActive ? isOpen : false}
+                    onClick={() => {
+                      if (isActive) {
+                        setActiveExpanded((v) => !v);
+                      } else {
+                        void openProject(item.game_root, item.target_lang);
+                      }
                     }}
                   >
-                    <IconClose size={10} />
+                    {isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+                    <span className="sb-project-name">{item.name}</span>
                   </button>
-                </div>
 
-                {/* Multi-sessions + Subagent transcripts tree inside active project */}
-                {isActive && (
-                  <div className="proj-sublinks" onClick={(e) => e.stopPropagation()}>
-                    <div className="hud-row" style={{ padding: "2px 4px" }}>
-                      <span className="sb-title" style={{ fontSize: 9.5 }}>
-                        Сессии ({mainSessions.length})
-                      </span>
+                  <div className="sb-project-actions">
+                    {isActive && (
+                      <>
+                        <button
+                          type="button"
+                          className="sb-lang-btn"
+                          title={`Язык перевода: tl/${project.target_lang}. Нажмите для переключения языка или действий проекта`}
+                          aria-label={`Меню проекта ${item.name}`}
+                          aria-expanded={isMenuOpen}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setProjectMenuRoot(isMenuOpen ? null : item.game_root);
+                          }}
+                          data-testid="project-menu-btn"
+                        >
+                          {shortLangCode(project.target_lang)}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn sb-mini-btn"
+                          title="Новый чат"
+                          aria-label="Новый чат"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActiveExpanded(true);
+                            void createSession();
+                          }}
+                          data-testid="new-session-btn"
+                        >
+                          <IconPlus size={13} />
+                        </button>
+                      </>
+                    )}
+                    {!isActive && (
                       <button
                         type="button"
-                        className="m3-btn ghost sm"
-                        style={{ padding: "0 5px", fontSize: 10.5 }}
-                        onClick={() => void createSession()}
-                        data-testid="new-session-btn"
+                        className="icon-btn sb-mini-btn sb-hover-only"
+                        title="Убрать из списка"
+                        aria-label={`Убрать ${item.name} из списка`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void removeRecentProject(item.game_root);
+                        }}
                       >
-                        + Сессия
+                        <IconClose size={11} />
                       </button>
-                    </div>
+                    )}
+                  </div>
+                </div>
 
+                {isActive && isMenuOpen && project && (
+                  <div
+                    ref={menuRef}
+                    className="sb-project-menu"
+                    role="menu"
+                    aria-label="Меню проекта"
+                    data-testid="project-menu-popover"
+                  >
+                    <div className="sb-menu-label">Язык перевода (tl/)</div>
+                    {(project.available_langs.length > 0
+                      ? project.available_langs
+                      : [project.target_lang]
+                    ).map((lang) => {
+                      const isCurLang =
+                        lang.toLowerCase() === project.target_lang.toLowerCase();
+                      return (
+                        <button
+                          key={lang}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isCurLang}
+                          className={`sb-menu-item ${isCurLang ? "active" : ""}`}
+                          onClick={() => {
+                            setProjectMenuRoot(null);
+                            if (!isCurLang) {
+                              void openProject(project.game_root, lang);
+                            }
+                          }}
+                        >
+                          <span>tl/{lang}</span>
+                          {isCurLang && <IconCheck size={12} />}
+                        </button>
+                      );
+                    })}
+                    <div className="sb-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sb-menu-item"
+                      onClick={() => {
+                        setProjectMenuRoot(null);
+                        void openInExplorer(project.game_root);
+                      }}
+                    >
+                      <span className="sb-menu-item-icon">
+                        <IconExternal size={12} /> Открыть в проводнике
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sb-menu-item danger"
+                      onClick={() => {
+                        setProjectMenuRoot(null);
+                        void removeRecentProject(project.game_root);
+                      }}
+                    >
+                      <span className="sb-menu-item-icon">
+                        <IconTrash size={12} /> Убрать из списка
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Chats & subagents tree inside the active expanded project */}
+                {isOpen && (
+                  <div className="sb-sessions" role="group" aria-label={`Чаты ${item.name}`}>
                     {mainSessions.map((sess) => {
                       const isSel = activeSessionId === sess.id;
                       const isRunning =
@@ -190,11 +358,7 @@ export function ProjectsSidebar() {
                       return (
                         <div key={sess.id}>
                           <div
-                            className={`proj-sublink ${isSel ? "active" : ""}`}
-                            style={{
-                              background: isSel ? "var(--primary-cont)" : undefined,
-                              color: isSel ? "var(--on-primary-cont)" : undefined,
-                            }}
+                            className={`sb-item sb-chat-item ${isSel ? "sel" : ""}`}
                             onClick={() => {
                               if (renamingSessionId !== sess.id) void selectSession(sess.id);
                             }}
@@ -204,11 +368,21 @@ export function ProjectsSidebar() {
                             }}
                             role="button"
                             tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (
+                                (e.key === "Enter" || e.key === " ") &&
+                                renamingSessionId !== sess.id
+                              ) {
+                                e.preventDefault();
+                                void selectSession(sess.id);
+                              }
+                            }}
+                            data-testid={`sidebar-session-${sess.id}`}
                           >
+                            <IconChat size={13} className="sb-item-ic" />
                             {renamingSessionId === sess.id ? (
                               <input
-                                className="m3-input"
-                                style={{ flex: 1, minWidth: 0, padding: "1px 5px", fontSize: 11 }}
+                                className="m3-input sb-rename-input"
                                 value={renameDraft}
                                 autoFocus
                                 data-testid={`rename-session-input-${sess.id}`}
@@ -228,21 +402,17 @@ export function ProjectsSidebar() {
                             ) : (
                               <>
                                 <span
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                  title="Двойной клик для переименования"
+                                  className="sb-item-label"
+                                  title={`${sess.title} (двойной клик — переименовать)`}
                                 >
                                   {sess.title}
                                 </span>
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                                  {isRunning && <span className="status-dot busy" />}
+                                <span className="sb-item-tail">
+                                  {isRunning && <i className="sb-pulse" aria-label="Работает" />}
                                   <button
                                     type="button"
-                                    className="ctx-chip-x"
-                                    title="Переименовать сессию"
+                                    className="sb-inline-act"
+                                    title="Переименовать чат"
                                     aria-label={`Переименовать сессию ${sess.title}`}
                                     data-testid={`rename-session-btn-${sess.id}`}
                                     onClick={(e) => {
@@ -255,8 +425,9 @@ export function ProjectsSidebar() {
                                   {mainSessions.length > 1 && (
                                     <button
                                       type="button"
-                                      className="ctx-chip-x"
-                                      title="Удалить сессию"
+                                      className="sb-inline-act"
+                                      title="Удалить чат"
+                                      aria-label={`Удалить сессию ${sess.title}`}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         void deleteSession(sess.id);
@@ -279,14 +450,7 @@ export function ProjectsSidebar() {
                                 key={ch.id}
                                 role="button"
                                 tabIndex={0}
-                                className="proj-sublink"
-                                style={{
-                                  paddingLeft: 14,
-                                  fontSize: 10.5,
-                                  background:
-                                    activeSessionId === ch.id ? "var(--tertiary-cont)" : undefined,
-                                  color: activeSessionId === ch.id ? "var(--tertiary)" : undefined,
-                                }}
+                                className={`sb-item sb-child-item ${activeSessionId === ch.id ? "sel" : ""}`}
                                 onClick={() => void selectSession(ch.id)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" || e.key === " ") {
@@ -294,22 +458,18 @@ export function ProjectsSidebar() {
                                     void selectSession(ch.id);
                                   }
                                 }}
+                                data-testid={`sidebar-subagent-${ch.id}`}
                               >
-                                <span
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  ↳ {ch.title}
+                                <IconBranch size={12} className="sb-item-ic" />
+                                <span className="sb-item-label" title={ch.title}>
+                                  {ch.title}
                                 </span>
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                                  {chRunning && <span className="status-dot busy" />}
+                                <span className="sb-item-tail">
+                                  {chRunning && <i className="sb-pulse" />}
                                   {chRunning && (
                                     <button
                                       type="button"
-                                      className="ctx-chip-x"
+                                      className="sb-inline-act always"
                                       title="Остановить субагента"
                                       aria-label={`Остановить субагента ${ch.title}`}
                                       onClick={(e) => {
@@ -327,156 +487,6 @@ export function ProjectsSidebar() {
                         </div>
                       );
                     })}
-
-                    {/* Grouped Batch Jobs: 1 collapsible card per job (with file-level workers inside) */}
-                    {batchJobs.length > 0 && (
-                      <div className="sb-batch-section" data-testid="sidebar-batch-section">
-                        <div className="hud-row" style={{ padding: "4px 4px 2px" }}>
-                          <span className="sb-title" style={{ fontSize: 9.5 }}>
-                            Батч-задачи ({batchJobs.length})
-                          </span>
-                        </div>
-                        {batchJobs.slice(0, 6).map((job) => {
-                          const workers = workersByBatchJob.get(job.id) ?? [];
-                          const isJobActive = ["running", "paused", "rate_limited"].includes(
-                            job.status,
-                          );
-                          const isExpanded =
-                            expandedBatchIds[job.id] ?? (job.status === "running");
-                          const modeLabel = parseJobModeLabel(job);
-
-                          return (
-                            <div
-                              key={job.id}
-                              className={`sb-batch-card ${isJobActive ? "active" : ""}`}
-                              data-testid={`sidebar-batch-job-${job.id}`}
-                            >
-                              <div
-                                className="sb-batch-head"
-                                role="button"
-                                tabIndex={0}
-                                onClick={() => toggleBatchExpand(job.id, job.status === "running")}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    toggleBatchExpand(job.id, job.status === "running");
-                                  }
-                                }}
-                              >
-                                <span className="sb-batch-title">
-                                  <span className="sb-batch-caret">
-                                    {isExpanded ? "▾" : "▸"}
-                                  </span>
-                                  <span>Батч #{job.id}</span>
-                                  <span className="sb-batch-mode">{modeLabel}</span>
-                                </span>
-                                <span className="sb-batch-right">
-                                  <span className="hud-mono" style={{ fontSize: 10 }}>
-                                    {job.done_chunks}/{job.total_chunks}
-                                  </span>
-                                  {job.status === "running" && <span className="status-dot busy" />}
-                                  {job.status === "running" ? (
-                                    <button
-                                      type="button"
-                                      className="ctx-chip-x"
-                                      title="Пауза батча"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void pauseBatch(job.id);
-                                      }}
-                                    >
-                                      ⏸
-                                    </button>
-                                  ) : isJobActive ? (
-                                    <button
-                                      type="button"
-                                      className="ctx-chip-x"
-                                      title="Продолжить батч"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void resumeBatch(job.id);
-                                      }}
-                                    >
-                                      ▶
-                                    </button>
-                                  ) : null}
-                                  {isJobActive && (
-                                    <button
-                                      type="button"
-                                      className="ctx-chip-x"
-                                      title="Отменить батч"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void cancelBatch(job.id);
-                                      }}
-                                    >
-                                      ×
-                                    </button>
-                                  )}
-                                </span>
-                              </div>
-
-                              {isExpanded && workers.length > 0 && (
-                                <div className="sb-batch-workers">
-                                  {workers.map((w) => {
-                                    const wRunning =
-                                      w.status === "running" || Boolean(streamingBySession[w.id]);
-                                    return (
-                                      <div
-                                        key={w.id}
-                                        role="button"
-                                        tabIndex={0}
-                                        className={`proj-sublink ${activeSessionId === w.id ? "active" : ""}`}
-                                        style={{
-                                          paddingLeft: 14,
-                                          fontSize: 10.5,
-                                          background:
-                                            activeSessionId === w.id
-                                              ? "var(--tertiary-cont)"
-                                              : undefined,
-                                          color:
-                                            activeSessionId === w.id
-                                              ? "var(--tertiary)"
-                                              : undefined,
-                                        }}
-                                        onClick={() => void selectSession(w.id)}
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter" || e.key === " ") {
-                                            e.preventDefault();
-                                            void selectSession(w.id);
-                                          }
-                                        }}
-                                        data-testid={`sidebar-batch-worker-${w.id}`}
-                                      >
-                                        <span
-                                          style={{
-                                            overflow: "hidden",
-                                            textOverflow: "ellipsis",
-                                            whiteSpace: "nowrap",
-                                          }}
-                                          title={w.title}
-                                        >
-                                          ↳ {w.title}
-                                        </span>
-                                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                                          {wRunning && <span className="status-dot busy" />}
-                                          {w.status === "completed" && (
-                                            <span style={{ color: "var(--success)", fontSize: 10 }}>✓</span>
-                                          )}
-                                          {w.status === "failed" && (
-                                            <span style={{ color: "var(--error)", fontSize: 10 }}>!</span>
-                                          )}
-                                        </span>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -484,6 +494,200 @@ export function ProjectsSidebar() {
           })
         )}
       </div>
+
+      {/* Tasks group: Subagents + Batch translation */}
+      {project && (
+        <div className="sb-taskgroup" data-testid="sidebar-batch-section">
+          <div className="sb-head sb-head-compact">
+            <span className="sb-title">Задачи</span>
+          </div>
+
+          <button
+            type="button"
+            className={`sb-item ${subagentsPanelOpen ? "sel" : ""} ${runningSubagentsCount > 0 ? "has-active-task" : ""}`}
+            aria-expanded={subagentsPanelOpen}
+            aria-controls="agent-subagents-panel"
+            title={
+              runningSubagentsCount > 0
+                ? `Субагенты: работают ${runningSubagentsCount} (всего ${allSubagents.length})`
+                : `Субагенты (${allSubagents.length})`
+            }
+            onClick={toggleSubagentsPanel}
+            data-testid="sidebar-subagents-btn"
+          >
+            <IconBranch size={14} className="sb-item-ic" />
+            <span className="sb-item-label">Субагенты</span>
+            <span className="sb-item-tail">
+              {runningSubagentsCount > 0 && <i className="sb-pulse" aria-hidden="true" />}
+              <span
+                className={`sb-task-count ${runningSubagentsCount > 0 ? "running" : ""}`}
+                aria-label={`Работающих субагентов: ${runningSubagentsCount}`}
+                data-testid="sidebar-subagents-count"
+              >
+                {runningSubagentsCount}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`sb-item ${activeBatch ? "has-active-task" : ""}`}
+            onClick={() => setBatchModalOpen(true)}
+            data-testid="batch-menu-btn"
+          >
+            <IconLayers size={14} className="sb-item-ic" />
+            <span className="sb-item-label">
+              {activeBatch
+                ? `${activeBatch.status === "paused" ? "Пауза" : "Перевод"} · ${activeBatch.done_chunks}/${activeBatch.total_chunks}`
+                : "Батч-перевод"}
+            </span>
+            {activeBatch?.status === "running" && <i className="sb-pulse" />}
+          </button>
+
+          {batchJobs.length > 0 && (
+            <div className="sb-batch-list">
+              {batchJobs.slice(0, 5).map((job) => {
+                const workers = workersByBatchJob.get(job.id) ?? [];
+                const isJobActive = ["running", "paused", "rate_limited"].includes(job.status);
+                const isExpanded = expandedBatchIds[job.id] ?? job.status === "running";
+                const modeLabel = parseJobModeLabel(job);
+
+                return (
+                  <div
+                    key={job.id}
+                    className={`sb-batch-card ${isJobActive ? "active" : ""}`}
+                    data-testid={`sidebar-batch-job-${job.id}`}
+                  >
+                    <div
+                      className="sb-batch-head"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleBatchExpand(job.id, job.status === "running")}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          toggleBatchExpand(job.id, job.status === "running");
+                        }
+                      }}
+                    >
+                      <span className="sb-batch-title">
+                        <span className="sb-batch-caret">{isExpanded ? "▾" : "▸"}</span>
+                        <span>Батч #{job.id}</span>
+                        <span className="sb-batch-mode">{job.status === "failed" ? "Ошибка" : modeLabel}</span>
+                      </span>
+                      <span className="sb-batch-right">
+                        <span className="hud-mono" style={{ fontSize: 10.5 }}>
+                          {job.done_chunks}/{job.total_chunks}
+                        </span>
+                        {job.status === "running" && <i className="sb-pulse" />}
+                        {job.status === "running" ? (
+                          <button
+                            type="button"
+                            className="sb-inline-act always"
+                            title="Пауза батча"
+                            aria-label="Пауза батча"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void pauseBatch(job.id);
+                            }}
+                          >
+                            ⏸
+                          </button>
+                        ) : isJobActive || job.status === "failed" ? (
+                          <button
+                            type="button"
+                            className="sb-inline-act always"
+                            title={job.status === "failed" ? "Повторить незавершённые части" : "Продолжить батч"}
+                            aria-label={job.status === "failed" ? "Повторить незавершённые части" : "Продолжить батч"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void resumeBatch(job.id);
+                            }}
+                          >
+                            ▶
+                          </button>
+                        ) : null}
+                        {isJobActive && (
+                          <button
+                            type="button"
+                            className="sb-inline-act always"
+                            title="Отменить батч"
+                            aria-label="Отменить батч"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void cancelBatch(job.id);
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    </div>
+
+                    {isExpanded && workers.length > 0 && (
+                      <div className="sb-batch-workers">
+                        {workers.map((w) => {
+                          const wRunning =
+                            w.status === "running" || Boolean(streamingBySession[w.id]);
+                          return (
+                            <div
+                              key={w.id}
+                              role="button"
+                              tabIndex={0}
+                              className={`sb-item sb-child-item ${activeSessionId === w.id ? "sel" : ""}`}
+                              onClick={() => void selectSession(w.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  void selectSession(w.id);
+                                }
+                              }}
+                              data-testid={`sidebar-batch-worker-${w.id}`}
+                            >
+                              <IconBranch size={12} className="sb-item-ic" />
+                              <span className="sb-item-label" title={w.title}>
+                                {w.title}
+                              </span>
+                              <span className="sb-item-tail">
+                                {wRunning && <i className="sb-pulse" />}
+                                {w.status === "completed" && (
+                                  <span className="sb-status-ok">✓</span>
+                                )}
+                                {w.status === "failed" && <span className="sb-status-err">!</span>}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Active project translation progress */}
+      {project && ov && (
+        <div className="sb-progressbox" data-testid="sidebar-progress">
+          <div className="sb-progress-pair">
+            <span>Переведено</span>
+            <strong>{progressPct}%</strong>
+          </div>
+          <div className="bargraph">
+            <i style={{ width: `${progressPct}%` }} />
+          </div>
+          <div className="sb-progress-pair sb-progress-meta">
+            <span>
+              {translatedEntries} / {totalEntries}
+            </span>
+            <span>
+              {shortLangCode(ov.source_lang)} → {shortLangCode(project.target_lang)}
+            </span>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

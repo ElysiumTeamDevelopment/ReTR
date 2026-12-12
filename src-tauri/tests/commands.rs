@@ -28,6 +28,8 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
         .invoke_handler(tauri::generate_handler![
             commands::app::app_about,
             commands::app::app_exit,
+            commands::app::app_set_unsaved_state,
+            commands::app::app_set_window_icon,
             commands::settings::settings_get,
             commands::settings::settings_set,
             commands::retr::retr_list_recent_projects,
@@ -56,6 +58,7 @@ fn build_app_with_state(state: AppState) -> (MockApp, MockWebview) {
             commands::retr::retr_delete_character,
             commands::retr::retr_upsert_glossary_term,
             commands::retr::retr_delete_glossary_term,
+            commands::retr::retr_save_bible_batch,
             commands::retr::retr_recompute_qa,
             commands::retr::retr_export_tl,
             commands::retr::retr_find_tm_exact,
@@ -183,17 +186,25 @@ fn settings_persist_and_corrupt_json_creates_backup() {
     {
         let (_app, webview) = build_app(Some(dir.clone()));
         let s: Value = invoke_ok(&webview, "settings_get", Value::Null);
-        assert_eq!(s["settings"]["theme"], "graphite");
-        assert_eq!(s["settings"]["logo_variant"], "d6");
+        assert_eq!(s["settings"]["theme"], "carbon");
+        assert_eq!(s["settings"]["logo_variant"], "auto");
         assert_eq!(s["settings"]["default_tl_language"], "russian");
 
         let patched: Value = invoke_ok(
             &webview,
             "settings_set",
-            json!({ "patch": { "theme": "obsidian", "logo_variant": "d3" } }),
+            json!({ "patch": { "theme": "obsidian", "logo_variant": "index" } }),
         );
         assert_eq!(patched["settings"]["theme"], "obsidian");
-        assert_eq!(patched["settings"]["logo_variant"], "d3");
+        assert_eq!(patched["settings"]["logo_variant"], "index");
+
+        let _: Value = invoke_ok(
+            &webview,
+            "app_set_window_icon",
+            json!({ "variant": "carbon" }),
+        );
+        let bad_icon = invoke_err(&webview, "app_set_window_icon", json!({ "variant": "d6" }));
+        assert_eq!(bad_icon["code"], "E_VALIDATION");
     }
 
     // Повторная загрузка читает сохранённые настройки с диска.
@@ -201,7 +212,7 @@ fn settings_persist_and_corrupt_json_creates_backup() {
         let (_app, webview) = build_app(Some(dir.clone()));
         let s: Value = invoke_ok(&webview, "settings_get", Value::Null);
         assert_eq!(s["settings"]["theme"], "obsidian");
-        assert_eq!(s["settings"]["logo_variant"], "d3");
+        assert_eq!(s["settings"]["logo_variant"], "index");
     }
 
     // Повреждённый JSON -> создаётся `.bak` копия и загружаются defaults.
@@ -209,7 +220,7 @@ fn settings_persist_and_corrupt_json_creates_backup() {
     {
         let (_app, webview) = build_app(Some(dir.clone()));
         let s: Value = invoke_ok(&webview, "settings_get", Value::Null);
-        assert_eq!(s["settings"]["theme"], "graphite");
+        assert_eq!(s["settings"]["theme"], "carbon");
         let backups: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -291,6 +302,14 @@ translate russian strings:
     let e0 = rows[0]["id"].as_i64().unwrap();
     let e1 = rows[1]["id"].as_i64().unwrap();
     let e2 = rows[2]["id"].as_i64().unwrap();
+    let wrong_language = invoke_err(
+        &webview,
+        "retr_update_entry",
+        json!({
+            "entry_id": e0, "new_text": "must not be saved", "expected_project_key": "other::spanish"
+        }),
+    );
+    assert_eq!(wrong_language["code"], "E_CONFLICT");
 
     let fts: Value = invoke_ok(
         &webview,
@@ -629,6 +648,433 @@ fn retr_harnesses_crud_and_active_switch_ipc() {
         .unwrap()
         .iter()
         .any(|h| h["id"] == "codex-work"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_staged_ids_and_unnamed_scene_ipc() {
+    let dir = temp_dir("retr-staged-ids-ipc");
+    let game_root = dir.join("vn_game");
+    let tl_dir = game_root.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    std::fs::write(
+        tl_dir.join("script.rpy"),
+        r#"translate russian intro_1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate russian strings:
+
+    old "Start Game"
+    new ""
+"#,
+    )
+    .unwrap();
+    let ctx_dir = game_root.join(".retr/cache");
+    std::fs::create_dir_all(&ctx_dir).unwrap();
+    std::fs::write(
+        ctx_dir.join("context.json"),
+        r#"{
+  "version": 1,
+  "lang": "russian",
+  "characters": [],
+  "entries": {
+    "intro_1111": {
+      "source_file": "script.rpy",
+      "line": 10,
+      "scene_label": "intro",
+      "block_kind": "dialogue",
+      "speaker_tag": "m",
+      "speaker_attrs": [],
+      "stage_directions": []
+    }
+  },
+  "strings": {}
+}"#,
+    )
+    .unwrap();
+
+    let (_app, webview) = build_app_memory_keys(Some(dir.join("cfg")));
+    let opened: Value = invoke_ok(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": "russian" }),
+    );
+    let file_id = opened["files"][0]["id"].as_i64().unwrap();
+
+    // Фильтр безымянной сцены (scene_label_is_null: true) возвращает только strings (SQL NULL).
+    let unnamed: Value = invoke_ok(
+        &webview,
+        "retr_query_entries",
+        json!({
+            "filter": {
+                "file_id": file_id,
+                "scene_label": null,
+                "scene_label_is_null": true,
+                "speaker_tag": null,
+                "review_status": null,
+                "only_staged": false,
+                "only_conflicts": false,
+                "only_qa_issues": false,
+                "only_bookmarked": false,
+                "offset": null,
+                "limit": null
+            }
+        }),
+    );
+    let unnamed_arr = unnamed.as_array().unwrap();
+    assert_eq!(unnamed_arr.len(), 1);
+    assert_eq!(unnamed_arr[0]["original_text"], "Start Game");
+    let e_unnamed = unnamed_arr[0]["id"].as_i64().unwrap();
+
+    let all_rows: Value = invoke_ok(
+        &webview,
+        "retr_query_entries",
+        json!({
+            "filter": {
+                "file_id": file_id,
+                "scene_label": null,
+                "speaker_tag": null,
+                "review_status": null,
+                "only_staged": false,
+                "only_conflicts": false,
+                "only_qa_issues": false,
+                "only_bookmarked": false,
+                "offset": null,
+                "limit": null
+            }
+        }),
+    );
+    assert_eq!(all_rows.as_array().unwrap().len(), 2);
+    let e_named = all_rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64().unwrap() != e_unnamed)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Ставим 2 предложения, принимаем только выбранное по staged_ids, затем отклоняем второе по staged_ids.
+    let staged: Value = invoke_ok(
+        &webview,
+        "retr_stage_edits",
+        json!({
+            "edits": [
+                { "entry_id": e_named, "proposed_text": "Привет, [player]!", "expected_rev": 1, "reason": null },
+                { "entry_id": e_unnamed, "proposed_text": "Начать игру", "expected_rev": 1, "reason": null }
+            ],
+            "driver_kind": "builtin_api",
+            "model": "test",
+            "summary": null
+        }),
+    );
+    let s_named = staged["outcomes"][0]["staged_id"].as_i64().unwrap();
+    let s_unnamed = staged["outcomes"][1]["staged_id"].as_i64().unwrap();
+
+    let acc: Value = invoke_ok(
+        &webview,
+        "retr_accept_scope",
+        json!({ "scope": { "kind": "staged_ids", "staged_ids": [s_unnamed] }, "clean_only": true }),
+    );
+    assert_eq!(acc["report"]["accepted_count"], 1);
+
+    let rej: Value = invoke_ok(
+        &webview,
+        "retr_reject_scope",
+        json!({ "target": { "kind": "staged_ids", "staged_ids": [s_named] } }),
+    );
+    assert_eq!(rej.as_u64().unwrap(), 1);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_save_bible_batch_atomic_swap_chain_conflict_and_rollback_ipc() {
+    let dir = temp_dir("retr-bible-batch-ipc");
+    let game_root = dir.join("vn_bible");
+    let tl_dir = game_root.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    std::fs::write(
+        tl_dir.join("script.rpy"),
+        r#"translate russian s_1001:
+
+    # m "Go to Station."
+    m "Иди на вокзал."
+"#,
+    )
+    .unwrap();
+
+    let (_app, webview) = build_app_memory_keys(Some(dir.join("cfg")));
+    invoke_ok::<Value>(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": "russian" }),
+    );
+
+    // 1. Засеиваем две карточки персонажей и два термина одним пакетным вызовом.
+    let seeded: Value = invoke_ok(
+        &webview,
+        "retr_save_bible_batch",
+        json!({
+            "batch": {
+                "characters": [
+                    {
+                        "previous_tag": null,
+                        "card": {
+                            "tag": "mira",
+                            "original_name": "Mira",
+                            "translated_name": "Мира",
+                            "gender": "f",
+                            "speech_style": "Коротко",
+                            "addressing": {},
+                            "notes": null
+                        }
+                    },
+                    {
+                        "previous_tag": null,
+                        "card": {
+                            "tag": "ren",
+                            "original_name": "Ren",
+                            "translated_name": "Рен",
+                            "gender": "m",
+                            "speech_style": "Спокойно",
+                            "addressing": {},
+                            "notes": null
+                        }
+                    }
+                ],
+                "glossary": [
+                    {
+                        "previous_source_term": null,
+                        "term": {
+                            "source_term": "Station",
+                            "target_term": "Станция",
+                            "case_sensitive": false,
+                            "forbidden": [],
+                            "notes": null
+                        }
+                    },
+                    {
+                        "previous_source_term": null,
+                        "term": {
+                            "source_term": "Ticket",
+                            "target_term": "Билет",
+                            "case_sensitive": false,
+                            "forbidden": [],
+                            "notes": null
+                        }
+                    }
+                ],
+                "style_rules_md": "Базовые правила"
+            }
+        }),
+    );
+    assert_eq!(seeded["bible"]["characters"].as_array().unwrap().len(), 2);
+    assert_eq!(seeded["bible"]["glossary"].as_array().unwrap().len(), 2);
+    assert_eq!(seeded["overview"]["qa_warning_count"], 1);
+    let cp_count_after_seed = seeded["checkpoints"].as_array().unwrap().len();
+
+    // 2. Попытка переименовать mira -> ren без освобождения ren -> E_CONFLICT, БД и чекпоинты неизменны.
+    let conflict = invoke_err(
+        &webview,
+        "retr_save_bible_batch",
+        json!({
+            "batch": {
+                "characters": [
+                    {
+                        "previous_tag": "mira",
+                        "card": {
+                            "tag": "ren",
+                            "original_name": "Mira",
+                            "translated_name": "Мира",
+                            "gender": "f",
+                            "speech_style": "Коротко",
+                            "addressing": {},
+                            "notes": null
+                        }
+                    }
+                ],
+                "glossary": [],
+                "style_rules_md": "Не должно записаться"
+            }
+        }),
+    );
+    assert_eq!(conflict["code"], "E_CONFLICT");
+    let bible_after_err: Value = invoke_ok(&webview, "retr_get_bible", Value::Null);
+    assert_eq!(bible_after_err["style_rules_md"], "Базовые правила");
+    let cps_after_err: Value = invoke_ok(&webview, "retr_list_checkpoints", json!({ "limit": 20 }));
+    assert_eq!(cps_after_err.as_array().unwrap().len(), cp_count_after_seed);
+
+    // 3. Обмен ключами mira <-> ren и переименование Station -> Terminal (с пересчётом QA) в одном чекпоинте.
+    let swapped: Value = invoke_ok(
+        &webview,
+        "retr_save_bible_batch",
+        json!({
+            "batch": {
+                "characters": [
+                    {
+                        "previous_tag": "mira",
+                        "card": {
+                            "tag": "ren",
+                            "original_name": "Mira",
+                            "translated_name": "Мира",
+                            "gender": "f",
+                            "speech_style": "Коротко",
+                            "addressing": {},
+                            "notes": null
+                        }
+                    },
+                    {
+                        "previous_tag": "ren",
+                        "card": {
+                            "tag": "mira",
+                            "original_name": "Ren",
+                            "translated_name": "Рен",
+                            "gender": "m",
+                            "speech_style": "Спокойно",
+                            "addressing": {},
+                            "notes": null
+                        }
+                    }
+                ],
+                "glossary": [
+                    {
+                        "previous_source_term": "Station",
+                        "term": {
+                            "source_term": "Terminal",
+                            "target_term": "Станция",
+                            "case_sensitive": false,
+                            "forbidden": [],
+                            "notes": null
+                        }
+                    }
+                ],
+                "style_rules_md": null
+            }
+        }),
+    );
+    let cp_swap = swapped["checkpoint_id"].as_i64().unwrap();
+    assert!(cp_swap > 0);
+    assert_eq!(swapped["overview"]["qa_warning_count"], 0);
+    assert_eq!(
+        swapped["checkpoints"].as_array().unwrap().len(),
+        cp_count_after_seed + 1
+    );
+
+    // 4. Откат единого чекпоинта возвращает и обмен персонажей, и переименование термина + QA.
+    let rb: Value = invoke_ok(
+        &webview,
+        "retr_rollback_checkpoint",
+        json!({ "checkpoint_id": cp_swap }),
+    );
+    assert_eq!(rb["overview"]["qa_warning_count"], 1);
+    let bible_rb: Value = invoke_ok(&webview, "retr_get_bible", Value::Null);
+    let chars_rb = bible_rb["characters"].as_array().unwrap();
+    assert_eq!(
+        chars_rb.iter().find(|c| c["tag"] == "mira").unwrap()["translated_name"],
+        "Мира"
+    );
+    assert_eq!(
+        chars_rb.iter().find(|c| c["tag"] == "ren").unwrap()["translated_name"],
+        "Рен"
+    );
+    let gloss_rb = bible_rb["glossary"].as_array().unwrap();
+    assert!(gloss_rb.iter().any(|g| g["source_term"] == "Station"));
+    assert!(!gloss_rb.iter().any(|g| g["source_term"] == "Terminal"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn retr_legacy_beta1_migration_language_isolation_and_batch_restart_recovery_ipc() {
+    let dir = temp_dir("retr-mig-batch-rec");
+    let game_root = dir.join("vn_legacy");
+    let ru_tl = game_root.join("game/tl/russian");
+    let es_tl = game_root.join("game/tl/spanish");
+    std::fs::create_dir_all(&ru_tl).unwrap();
+    std::fs::create_dir_all(&es_tl).unwrap();
+    std::fs::write(
+        ru_tl.join("script.rpy"),
+        "translate russian s_1:\n    # s \"Hello\"\n    s \"Привет\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        es_tl.join("script.rpy"),
+        "translate spanish s_1:\n    # s \"Hello\"\n    s \"Hola\"\n",
+    )
+    .unwrap();
+
+    // Имитируем legacy БД из beta.1 в `.retr/project.db` + зависший после крэша running-батч.
+    let legacy_db = game_root.join(".retr/project.db");
+    {
+        let mut db = retr_project::ProjectDb::open(&legacy_db).unwrap();
+        db.set_meta("target_lang", "russian").unwrap();
+        db.import_tl_dir(&ru_tl, None).unwrap();
+        let rows = db
+            .query_entries(&retr_project::EntryFilter::default())
+            .unwrap();
+        let file_id = rows[0].file_id;
+        let entry_id = rows[0].id;
+        let job = db
+            .create_batch_job(
+                "builtin_api",
+                Some("mock"),
+                Some("m"),
+                "{}",
+                &[(file_id, None, vec![entry_id])],
+            )
+            .unwrap();
+        let chunk = db.list_batch_chunks(job.id).unwrap()[0].clone();
+        db.update_batch_chunk(chunk.id, "running", 1, None).unwrap();
+        let worker = db
+            .create_chat_session(
+                "script.rpy",
+                "batch_worker",
+                None,
+                Some(job.id),
+                Some(chunk.id),
+                Some("builtin_api"),
+                Some("mock"),
+                Some("m"),
+            )
+            .unwrap();
+        db.update_chat_session_telemetry(worker.id, "running", 0, 0, None, None)
+            .unwrap();
+    }
+
+    let (_app, webview) = build_app_memory_keys(Some(dir.join("cfg")));
+    // 1. Открытие проекта без явного target_lang находит legacy russian и мигрирует в .retr/langs/russian/project.db,
+    //    сохраняя исходную .retr/project.db как нетронутый бэкап (R1).
+    let opened_ru: Value = invoke_ok(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": null }),
+    );
+    assert_eq!(opened_ru["target_lang"], "russian");
+    assert!(game_root.join(".retr/langs/russian/project.db").is_file());
+    assert!(legacy_db.is_file());
+
+    // 2. Зависший после перезапуска running-батч автоматически переведён в paused, чанк в pending, воркер не running.
+    let jobs: Value = invoke_ok(&webview, "retr_batch_list", Value::Null);
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["status"], "paused");
+    assert_eq!(jobs[0]["running_chunks"], 0);
+    let sessions: Value = invoke_ok(&webview, "retr_list_sessions", Value::Null);
+    assert_eq!(sessions[0]["status"], "cancelled");
+
+    // 3. Переключение на spanish открывает изолированную БД, не затирая russian.
+    let opened_es: Value = invoke_ok(
+        &webview,
+        "retr_open_project",
+        json!({ "game_root": game_root.to_string_lossy(), "target_lang": "spanish" }),
+    );
+    assert_eq!(opened_es["target_lang"], "spanish");
+    assert!(game_root.join(".retr/langs/spanish/project.db").is_file());
+    let es_jobs: Value = invoke_ok(&webview, "retr_batch_list", Value::Null);
+    assert!(es_jobs.as_array().unwrap().is_empty());
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -419,7 +419,15 @@ pub fn ensure_profile_dir(kind: HarnessKind, dir: &Path) -> Result<(), String> {
             }
         }
         HarnessKind::Opencode => {
-            for sub in ["config", "data", "state", "cache"] {
+            for sub in [
+                "config",
+                "data",
+                "state",
+                "cache",
+                "home",
+                "appdata",
+                "localappdata",
+            ] {
                 std::fs::create_dir_all(dir.join(sub))
                     .map_err(|e| format!("не удалось создать каталог профиля: {e}"))?;
             }
@@ -480,6 +488,25 @@ pub fn profile_env_vars_for_dir(kind: HarnessKind, dir: &Path) -> Vec<(String, S
         }
         HarnessKind::Opencode => vec![
             (
+                "HOME".into(),
+                dir.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".into(),
+                dir.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "APPDATA".into(),
+                dir.join("appdata").to_string_lossy().into_owned(),
+            ),
+            (
+                "LOCALAPPDATA".into(),
+                dir.join("localappdata").to_string_lossy().into_owned(),
+            ),
+            ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
+            ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+            ("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()),
+            (
                 "XDG_CONFIG_HOME".into(),
                 dir.join("config").to_string_lossy().to_string(),
             ),
@@ -529,10 +556,15 @@ pub fn build_profile_cli_command(
             effective_args.extend(args.iter().cloned());
         }
         HarnessKind::Opencode => {
-            if !args.iter().any(|a| a == "--standalone") {
-                effective_args.push("--standalone".to_string());
+            // OpenCode 2 runs ACP in its own process and rejects --standalone.
+            if args.first().map(String::as_str) == Some("acp") {
+                effective_args.extend(args.iter().filter(|arg| *arg != "--standalone").cloned());
+            } else {
+                if !args.iter().any(|a| a == "--standalone") {
+                    effective_args.push("--standalone".to_string());
+                }
+                effective_args.extend(args.iter().cloned());
             }
-            effective_args.extend(args.iter().cloned());
         }
         HarnessKind::Pi => {
             if !args.iter().any(|a| a == "--agent-dir") {
@@ -547,11 +579,60 @@ pub fn build_profile_cli_command(
     }
 
     let mut cmd = build_cli_command(binary, &effective_args);
+    if kind == HarnessKind::Opencode {
+        cmd.current_dir(&dir);
+        for key in OPENCODE_STRIPPED_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        if profile.strict_isolation && args.first().map(String::as_str) == Some("acp") {
+            cmd.env(
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"permission":{"*":"deny","retr_*":"allow"}}"#,
+            );
+        }
+    }
     for (k, v) in profile_env_vars_for_dir(kind, &dir) {
         cmd.env(k, v);
     }
     cmd
 }
+
+/// Переменные окружения хоста, которые должны очищаться для герметичной изоляции профилей OpenCode:
+/// внешние конфиги OpenCode и унаследованные облачные ключи провайдеров.
+pub const OPENCODE_STRIPPED_ENV_KEYS: &[&str] = &[
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_AUTH_CONTENT",
+    "OPENCODE_SERVER_URL",
+    "OPENCODE_SERVER_PASSWORD",
+    "OPENCODE_DATABASE",
+    "OPENCODE_TEST_HOME",
+    "OPENCODE_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "CEREBRAS_API_KEY",
+    "COHERE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "VERTEX_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "COPILOT_GITHUB_TOKEN",
+];
 
 pub fn default_binary_name(profile: &HarnessProfile) -> &str {
     profile.resolved_kind().default_binary()
@@ -1606,6 +1687,78 @@ fn read_claude_models_from_dir(dir: &Path) -> Vec<HarnessModelInfo> {
     out
 }
 
+fn opencode_auth(json: &[u8]) -> Option<HarnessAuthInfo> {
+    // Never forward CLI output, credential objects or provider settings to the UI.
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(json).ok()?;
+    if rows.is_empty() {
+        return Some(HarnessAuthInfo {
+            status: HarnessAuthStatus::Unauthenticated,
+            account: None,
+            detail: Some("Нет подключённых аккаунтов OpenCode".into()),
+        });
+    }
+    let labels: Vec<_> = rows
+        .iter()
+        .filter_map(|v| {
+            v.get("integrationID")
+                .or_else(|| v.get("providerID"))
+                .or_else(|| v.get("name"))
+                .and_then(|n| n.as_str())
+                .filter(|n| !n.trim().is_empty())
+        })
+        .collect();
+    Some(HarnessAuthInfo {
+        status: HarnessAuthStatus::Authenticated,
+        account: (!labels.is_empty()).then(|| labels.join(", ")),
+        detail: Some(format!("Подключений OpenCode: {}", rows.len())),
+    })
+}
+
+fn opencode_models(json: &[u8]) -> Vec<HarnessModelInfo> {
+    // model.list also contains provider settings. Only read catalog metadata.
+    let Ok(response) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(rows) = response["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for row in rows {
+        let (Some(provider), Some(id)) = (row["providerID"].as_str(), row["id"].as_str()) else {
+            continue;
+        };
+        if provider.is_empty() || id.is_empty() {
+            continue;
+        }
+        let mut m = HarnessModelInfo::simple(format!("{provider}/{id}"));
+        m.display_name = row["name"].as_str().map(|n| format!("{provider}/{n}"));
+        m.context_limit = row["limit"]["context"].as_i64().filter(|n| *n > 0);
+        m.disabled = row["enabled"] == false || row["status"] == "deprecated";
+        let levels: Vec<_> = row["variants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| Reasoning::parse_strict(v["id"].as_str()?))
+            .filter(|v| *v != Reasoning::Auto)
+            .collect();
+        m.supports_reasoning = Some(!levels.is_empty());
+        if !levels.is_empty() {
+            m.default_reasoning = Some(Reasoning::Auto);
+            for value in std::iter::once(Reasoning::Auto).chain(levels) {
+                if !m.reasoning_levels.iter().any(|r| r.value == value) {
+                    m.reasoning_levels.push(HarnessReasoningOption {
+                        value,
+                        description: None,
+                        model_id_override: None,
+                    });
+                }
+            }
+        }
+        push_unique_model(&mut result, m);
+    }
+    result
+}
+
 fn read_opencode_default_model_for_profile(profile: &HarnessProfile) -> Option<String> {
     let cfg_path = harness_profile_dir(&profile.id)
         .join("config")
@@ -1849,6 +2002,19 @@ pub async fn list_harness_models(
 
     match profile.resolved_kind() {
         HarnessKind::Opencode => {
+            let mut catalog =
+                build_profile_cli_command(&bin, profile, &["api".into(), "model.list".into()]);
+            catalog.stdin(Stdio::null());
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(12), catalog.output()).await
+            {
+                if out.status.success() {
+                    let models = opencode_models(&out.stdout);
+                    if !models.is_empty() {
+                        return Ok(models);
+                    }
+                }
+            }
             let mut cmd = build_profile_cli_command(&bin, profile, &["models".to_string()]);
             cmd.stdin(Stdio::null());
             let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
@@ -1856,14 +2022,13 @@ pub async fn list_harness_models(
                 .map_err(|_| "таймаут `opencode models`".to_string())?
                 .map_err(|e| format!("не удалось запустить opencode: {e}"))?;
             if !out.status.success() {
-                let err = strip_ansi(&String::from_utf8_lossy(&out.stderr))
-                    .trim()
-                    .to_string();
-                return Err(if err.is_empty() {
-                    "opencode models вернул ошибку".into()
-                } else {
-                    err
-                });
+                return Err(format!(
+                    "Не удалось загрузить каталог моделей OpenCode (код выхода {}).",
+                    out.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".into())
+                ));
             }
             let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
             let mut primary = Vec::new();
@@ -2121,6 +2286,11 @@ pub fn resolve_harness_model_context_limit(
             {
                 return Some(lim);
             }
+        }
+        HarnessKind::Opencode => {
+            // Не приписываем неизвестный размер контекста эвристикой для OpenCode:
+            // реальный лимит передаётся из `api model.list` (`limit.context`).
+            return None;
         }
         _ => {}
     }
@@ -3192,40 +3362,26 @@ pub async fn check_harness_auth(profile: &HarnessProfile) -> HarnessAuthInfo {
             }
         }
         HarnessKind::Opencode => {
-            let mut cmd = build_profile_cli_command(&bin, profile, &["auth".into(), "list".into()]);
+            let mut cmd = build_profile_cli_command(
+                &bin,
+                profile,
+                &[
+                    "auth".into(),
+                    "list".into(),
+                    "--format".into(),
+                    "json".into(),
+                ],
+            );
             cmd.stdin(Stdio::null());
-            match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
-                Ok(Ok(out)) => {
-                    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
-                    let lower = stdout.to_ascii_lowercase();
-                    let lines: Vec<&str> = stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    if lines.is_empty()
-                        || lower.contains("no authenticated")
-                        || lower.contains("0 credentials")
-                    {
-                        HarnessAuthInfo {
-                            status: HarnessAuthStatus::Unauthenticated,
-                            account: None,
-                            detail: Some("Нет подключённых аккаунтов OpenCode".into()),
-                        }
-                    } else {
-                        HarnessAuthInfo {
-                            status: HarnessAuthStatus::Authenticated,
-                            account: Some(lines[0].chars().take(64).collect()),
-                            detail: Some(format!("Провайдеров: {}", lines.len())),
-                        }
+            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await {
+                if out.status.success() {
+                    if let Some(info) = opencode_auth(&out.stdout) {
+                        return info;
                     }
                 }
-                _ => HarnessAuthInfo {
-                    status: HarnessAuthStatus::Unknown,
-                    account: None,
-                    detail: Some("Не удалось проверить статус OpenCode".into()),
-                },
             }
+            HarnessAuthInfo { status: HarnessAuthStatus::Unknown, account: None,
+                detail: Some("Не удалось проверить статус. Нужен OpenCode 2 с поддержкой auth list --format json.".into()) }
         }
         HarnessKind::Pi => {
             let mut cmd = build_profile_cli_command(&bin, profile, &["--list-models".into()]);
@@ -3291,7 +3447,7 @@ where
 
     // Интерактивный TUI в отдельном терминале для OpenCode и pi (если провайдер не указан)
     if matches!(kind, HarnessKind::Opencode) || (kind == HarnessKind::Pi && clean_prov.is_none()) {
-        spawn_interactive_login_terminal(&bin, profile, &dir)?;
+        spawn_interactive_login_terminal(&bin, profile, &dir, false)?;
         on_output(
             "Открыто окно терминала для входа в изолированный профиль ReTR. Завершите вход в окне и нажмите «Проверить».".into(),
             None,
@@ -3476,6 +3632,7 @@ fn render_windows_login_cmd_script(
     cli_args: &str,
     title: &str,
     envs: &[(String, String)],
+    unset_keys: &[&str],
 ) -> String {
     let clean_title = title
         .replace(['"', '&', '|', '<', '>', '^', '%'], " ")
@@ -3485,6 +3642,9 @@ fn render_windows_login_cmd_script(
     script.push_str("@echo off\r\n");
     script.push_str("chcp 65001 >nul\r\n");
     script.push_str(&format!("title {clean_title}\r\n"));
+    for key in unset_keys {
+        script.push_str(&format!("set \"{key}=\"\r\n"));
+    }
     for (k, v) in envs {
         let safe_val = v.replace('%', "%%");
         script.push_str(&format!("set \"{k}={safe_val}\"\r\n"));
@@ -3507,10 +3667,17 @@ fn spawn_interactive_login_terminal(
     binary: &Path,
     profile: &HarnessProfile,
     dir: &Path,
+    logout: bool,
 ) -> Result<(), String> {
     let kind = profile.resolved_kind();
     let envs = profile_env_vars_for_dir(kind, dir);
+    let unset_keys: &[&str] = if kind == HarnessKind::Opencode {
+        OPENCODE_STRIPPED_ENV_KEYS
+    } else {
+        &[]
+    };
     let cli_args = match kind {
+        HarnessKind::Opencode if logout => "--standalone auth logout".to_string(),
         HarnessKind::Opencode => "--standalone auth login".to_string(),
         HarnessKind::Pi => format!("--agent-dir \"{}\"", dir.display()),
         HarnessKind::Codex => "login".to_string(),
@@ -3521,7 +3688,8 @@ fn spawn_interactive_login_terminal(
     #[cfg(windows)]
     {
         let title = format!("ReTR Login - {}", profile.name);
-        let script_content = render_windows_login_cmd_script(binary, &cli_args, &title, &envs);
+        let script_content =
+            render_windows_login_cmd_script(binary, &cli_args, &title, &envs, unset_keys);
         let script_path = dir.join("retr-login.cmd");
         std::fs::write(&script_path, script_content).map_err(|e| {
             format!(
@@ -3539,6 +3707,12 @@ fn spawn_interactive_login_terminal(
     #[cfg(target_os = "macos")]
     {
         let mut env_prefix = String::new();
+        if !unset_keys.is_empty() {
+            env_prefix.push_str("env ");
+            for key in unset_keys {
+                env_prefix.push_str(&format!("-u {key} "));
+            }
+        }
         for (k, v) in envs {
             env_prefix.push_str(&format!("{k}='{}' ", v.replace('\'', "'\\''")));
         }
@@ -3558,6 +3732,9 @@ fn spawn_interactive_login_terminal(
     {
         let mut cmd = std::process::Command::new("x-terminal-emulator");
         cmd.args(["-e", &format!("'{}' {cli_args}", binary.display())]);
+        for key in unset_keys {
+            cmd.env_remove(key);
+        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -3571,6 +3748,17 @@ fn spawn_interactive_login_terminal(
 pub async fn run_harness_logout(profile: &HarnessProfile) -> Result<HarnessAuthInfo, String> {
     let kind = profile.resolved_kind();
     let dir = harness_profile_dir(&profile.id);
+    if kind == HarnessKind::Opencode {
+        let bin =
+            resolve_harness_binary(profile).ok_or_else(|| "OpenCode не найден".to_string())?;
+        ensure_profile_dir(kind, &dir)?;
+        spawn_interactive_login_terminal(&bin, profile, &dir, true)?;
+        return Ok(HarnessAuthInfo {
+            status: HarnessAuthStatus::Unknown,
+            account: None,
+            detail: Some("Завершите выход в терминале и нажмите «Проверить».".into()),
+        });
+    }
     clear_live_harness_quota(&profile.id);
     clear_saved_account_label(&profile.id);
 
@@ -3579,7 +3767,7 @@ pub async fn run_harness_logout(profile: &HarnessProfile) -> Result<HarnessAuthI
             HarnessKind::Codex => Some(vec!["logout".into()]),
             HarnessKind::ClaudeCode => Some(vec!["auth".into(), "logout".into()]),
             HarnessKind::Antigravity => Some(vec!["logout".into()]),
-            HarnessKind::Opencode => Some(vec!["auth".into(), "logout".into()]),
+            HarnessKind::Opencode => None,
             HarnessKind::Pi => None,
         };
         if let Some(args) = args {
@@ -3589,12 +3777,10 @@ pub async fn run_harness_logout(profile: &HarnessProfile) -> Result<HarnessAuthI
         }
     }
 
-    // Для `pi` и `opencode` (где logout может требовать интерактивного выбора провайдера)
+    // Для `pi` (где logout может требовать интерактивного выбора провайдера)
     // очищаем auth-файл строго внутри изолированного каталога профиля ReTR.
     if kind == HarnessKind::Pi {
         let _ = std::fs::remove_file(dir.join("auth.json"));
-    } else if kind == HarnessKind::Opencode {
-        let _ = std::fs::remove_file(dir.join("data").join("opencode").join("auth.json"));
     }
 
     Ok(check_harness_auth(profile).await)
@@ -3807,6 +3993,41 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
     }
 
     #[test]
+    fn opencode_catalog_exposes_only_model_metadata() {
+        let data = serde_json::json!({"data":[{"id":"demo","providerID":"mock","name":"Demo",
+            "settings":{"apiKey":"not-for-ui"},"variants":[{"id":"low"},{"id":"high"},{"id":"unknown"}],
+            "limit":{"context":8192}}, {"id":"other","providerID":"mock","enabled":false}]});
+        let models = opencode_models(&serde_json::to_vec(&data).unwrap());
+        assert_eq!(models[0].id, "mock/demo");
+        assert_eq!(models[0].context_limit, Some(8192));
+        assert_eq!(
+            models[0]
+                .reasoning_levels
+                .iter()
+                .map(|x| x.value)
+                .collect::<Vec<_>>(),
+            vec![Reasoning::Auto, Reasoning::Low, Reasoning::High]
+        );
+        assert!(models[1].disabled);
+        assert_eq!(models[1].supports_reasoning, Some(false));
+        assert!(!serde_json::to_string(&models)
+            .unwrap()
+            .contains("not-for-ui"));
+        assert_eq!(
+            opencode_auth(b"[]").unwrap().status,
+            HarnessAuthStatus::Unauthenticated
+        );
+        assert!(opencode_auth(b"CLI startup failed").is_none());
+        assert_eq!(
+            opencode_auth(br#"[{"providerID":"mock","token":"not-for-ui"}]"#)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some("mock")
+        );
+    }
+
+    #[test]
     fn isolated_profile_env_and_auth_parsers_work_for_all_kinds() {
         assert_eq!(sanitize_profile_id("codex / work #2!"), "codex___work__2_");
         assert_eq!(sanitize_profile_id("   "), "default");
@@ -3855,11 +4076,14 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
             "--standalone auth login",
             "ReTR Login - OpenCode (ACP)",
             &[("XDG_CONFIG_HOME".into(), r"C:\Users\dev\cfg".into())],
+            &["OPENCODE_CONFIG", "OPENAI_API_KEY"],
         );
         assert!(win_script.contains(
             "call \"C:\\Users\\dev\\scoop\\shims\\opencode.exe\" --standalone auth login"
         ));
         assert!(!win_script.contains("\\\""));
+        assert!(win_script.contains("set \"OPENCODE_CONFIG=\""));
+        assert!(win_script.contains("set \"OPENAI_API_KEY=\""));
         assert!(win_script.contains("set \"XDG_CONFIG_HOME=C:\\Users\\dev\\cfg\""));
 
         let mut limits = HashMap::new();
@@ -3877,9 +4101,62 @@ claude-opus-5-5-high             Claude Opus 5.5 (High)
         assert_eq!(live_codex[1].reasoning_levels.len(), 2);
 
         let oc_env = profile_env_vars_for_dir(HarnessKind::Opencode, &fake_dir);
-        assert_eq!(oc_env.len(), 4);
+        assert!(oc_env
+            .iter()
+            .any(|(k, v)| k == "HOME" && Path::new(v).starts_with(&fake_dir)));
+        assert!(oc_env
+            .iter()
+            .any(|(k, v)| k == "USERPROFILE" && Path::new(v).starts_with(&fake_dir)));
+        assert!(oc_env
+            .iter()
+            .any(|(k, v)| k == "APPDATA" && Path::new(v).starts_with(&fake_dir)));
+        assert!(oc_env
+            .iter()
+            .any(|(k, v)| k == "LOCALAPPDATA" && Path::new(v).starts_with(&fake_dir)));
         assert!(oc_env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"));
         assert!(oc_env.iter().any(|(k, _)| k == "XDG_DATA_HOME"));
+        assert!(oc_env.iter().any(|(k, _)| k == "XDG_STATE_HOME"));
+        assert!(oc_env.iter().any(|(k, _)| k == "XDG_CACHE_HOME"));
+
+        // Проверяем аргументы и изоляцию команд OpenCode: acp без --standalone, остальные с --standalone.
+        let oc_profile = HarnessProfile::from_kind(HarnessKind::Opencode, "opencode-unit", "OC");
+        let acp_cmd =
+            build_profile_cli_command(Path::new("opencode.exe"), &oc_profile, &["acp".to_string()]);
+        let acp_args: Vec<String> = acp_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(acp_args, vec!["acp"]);
+        assert!(acp_cmd.as_std().get_envs().any(|(k, v)| {
+            k == "OPENCODE_CONFIG_CONTENT"
+                && v.is_some_and(|val| val.to_string_lossy().contains("retr_*"))
+        }));
+        assert!(acp_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "OPENAI_API_KEY" && v.is_none()));
+
+        let auth_cmd = build_profile_cli_command(
+            Path::new("opencode.exe"),
+            &oc_profile,
+            &[
+                "auth".into(),
+                "list".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+        );
+        let auth_args: Vec<String> = auth_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            auth_args,
+            vec!["--standalone", "auth", "list", "--format", "json"]
+        );
+        assert!(resolve_harness_model_context_limit(&oc_profile, "unknown/model").is_none());
 
         let pi_env = profile_env_vars_for_dir(HarnessKind::Pi, &fake_dir);
         assert!(pi_env.iter().any(|(k, _)| k == "PI_CODING_AGENT_DIR"));

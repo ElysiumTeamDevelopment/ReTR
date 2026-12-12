@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::builtin_driver::{fallback_context_limit, AgentRunConfig, BuiltinApiDriver};
 use crate::harness::runner::classify_harness_error_code;
-use crate::harness::{ExternalHarnessRunner, HarnessProfile};
+use crate::harness::{resolve_harness_model_context_limit, ExternalHarnessRunner, HarnessProfile};
 use crate::prompts::{
     build_autonomous_file_agent_prompt, build_pipeline_batch_user_prompt,
     build_pipeline_file_system_prompt, build_pipeline_qa_retry_prompt, extract_json_array,
@@ -202,7 +202,7 @@ fn find_or_create_file_worker_session(
     driver_kind: &str,
     profile_id: Option<&str>,
     model_name: Option<&str>,
-    context_limit: i64,
+    context_limit: Option<i64>,
 ) -> Result<(i64, bool), AgentError> {
     let existing = db.list_chat_sessions()?.into_iter().find(|s| {
         s.kind == "batch_worker"
@@ -210,7 +210,7 @@ fn find_or_create_file_worker_session(
             && s.batch_chunk_id == Some(first_chunk_id)
     });
     if let Some(sess) = existing {
-        db.update_chat_session_telemetry(sess.id, "running", 0, 0, None, Some(context_limit))?;
+        db.update_chat_session_telemetry(sess.id, "running", 0, 0, None, context_limit)?;
         return Ok((sess.id, false));
     }
 
@@ -228,7 +228,7 @@ fn find_or_create_file_worker_session(
         profile_id,
         model_name,
     )?;
-    db.update_chat_session_telemetry(child.id, "running", 0, 0, None, Some(context_limit))?;
+    db.update_chat_session_telemetry(child.id, "running", 0, 0, None, context_limit)?;
     Ok((child.id, true))
 }
 
@@ -260,6 +260,7 @@ fn prefill_exact_tm_for_file(
 ) -> Result<(usize, BTreeSet<i64>), AgentError> {
     let mut staged_inputs: Vec<StageEditInput> = Vec::new();
     let mut filled_ids: BTreeSet<i64> = BTreeSet::new();
+    let previous = db.batch_run_ids(job_id)?;
 
     for ch in chunks {
         if ch.status == "done" {
@@ -272,7 +273,7 @@ fn prefill_exact_tm_for_file(
             let Ok(row) = db.get_entry(eid) else {
                 continue;
             };
-            if only_untranslated && effective_entry_translation(&row).is_some() {
+            if covered_by_job(&row, &previous, only_untranslated) {
                 continue;
             }
             if let Ok(Some(tm)) = db.find_tm_exact(&row.original_text) {
@@ -338,6 +339,50 @@ fn estimate_messages_tokens(msgs: &[LlmMessage]) -> i64 {
 }
 
 pub struct BatchEngine;
+
+async fn collect_workers(mut workers: JoinSet<Result<(), AgentError>>) -> bool {
+    let mut failed = false;
+    while let Some(result) = workers.join_next().await {
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!(?result, "Batch worker failed");
+            failed = true;
+        }
+    }
+    failed
+}
+
+fn finish_batch(
+    db: &ProjectDb,
+    job_id: i64,
+    failed: bool,
+    limited: bool,
+    cancelled: bool,
+) -> Result<&'static str, AgentError> {
+    let summary = db.get_batch_job(job_id)?;
+    let status = if summary.status == "cancelled" {
+        "cancelled"
+    } else if limited {
+        "rate_limited"
+    } else if cancelled || summary.status == "paused" {
+        "paused"
+    } else if failed || summary.done_chunks != summary.total_chunks {
+        for ch in db.list_batch_chunks(job_id)? {
+            if ch.status != "done" && ch.status != "failed" {
+                db.update_batch_chunk(
+                    ch.id,
+                    "failed",
+                    ch.attempts,
+                    Some("Чанк не завершён воркером"),
+                )?;
+            }
+        }
+        "failed"
+    } else {
+        "completed"
+    };
+    db.update_batch_job_status(job_id, status)?;
+    Ok(status)
+}
 
 impl BatchEngine {
     /// Создаёт `batch_jobs` + `batch_chunks` в SQLite и возвращает сводку (готово к запуску `run_job`).
@@ -444,14 +489,14 @@ impl BatchEngine {
 
             join_set.spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
-                    return;
+                    return Ok::<(), AgentError>(());
                 };
                 if cancel_c.is_cancelled() || rl_flag.load(Ordering::SeqCst) {
-                    return;
+                    return Ok::<(), AgentError>(());
                 }
                 match effective_mode {
                     BatchMode::Pipeline | BatchMode::Auto => {
-                        let _ = run_api_pipeline_file_worker(
+                        run_api_pipeline_file_worker(
                             &db_path_buf,
                             job_id,
                             run_id,
@@ -469,10 +514,10 @@ impl BatchEngine {
                             in_acc,
                             out_acc,
                         )
-                        .await;
+                        .await
                     }
                     BatchMode::AutonomousAgent => {
-                        let _ = run_api_autonomous_file_worker(
+                        run_api_autonomous_file_worker(
                             &db_path_buf,
                             job_id,
                             run_id,
@@ -488,27 +533,22 @@ impl BatchEngine {
                             cancel_c,
                             rl_flag,
                         )
-                        .await;
+                        .await
                     }
                 }
             });
         }
 
-        while join_set.join_next().await.is_some() {}
-
-        let is_rl = rate_limited.load(Ordering::SeqCst);
-        let is_cancelled = cancel.is_cancelled();
-        let final_status = if is_rl {
-            "rate_limited"
-        } else if is_cancelled {
-            "paused"
-        } else {
-            "completed"
-        };
-
         let final_summary = {
+            let failed = collect_workers(join_set).await;
             let db = ProjectDb::open(db_path)?;
-            db.update_batch_job_status(job_id, final_status)?;
+            let final_status = finish_batch(
+                &db,
+                job_id,
+                failed,
+                rate_limited.load(Ordering::SeqCst),
+                cancel.is_cancelled(),
+            )?;
             db.finish_agent_run(
                 run_id,
                 final_status,
@@ -624,14 +664,14 @@ impl BatchEngine {
 
             join_set.spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
-                    return;
+                    return Ok::<(), AgentError>(());
                 };
                 if cancel_c.is_cancelled() || rl_flag.load(Ordering::SeqCst) {
-                    return;
+                    return Ok::<(), AgentError>(());
                 }
                 match effective_mode {
                     BatchMode::AutonomousAgent | BatchMode::Auto => {
-                        let _ = run_harness_autonomous_file_worker(
+                        run_harness_autonomous_file_worker(
                             &db_path_buf,
                             job_id,
                             run_id,
@@ -650,10 +690,10 @@ impl BatchEngine {
                             in_acc,
                             out_acc,
                         )
-                        .await;
+                        .await
                     }
                     BatchMode::Pipeline => {
-                        let _ = run_harness_pipeline_file_worker(
+                        run_harness_pipeline_file_worker(
                             &db_path_buf,
                             job_id,
                             run_id,
@@ -672,27 +712,22 @@ impl BatchEngine {
                             in_acc,
                             out_acc,
                         )
-                        .await;
+                        .await
                     }
                 }
             });
         }
 
-        while join_set.join_next().await.is_some() {}
-
-        let is_rl = rate_limited.load(Ordering::SeqCst);
-        let is_cancelled = cancel.is_cancelled();
-        let final_status = if is_rl {
-            "rate_limited"
-        } else if is_cancelled {
-            "paused"
-        } else {
-            "completed"
-        };
-
         let final_summary = {
+            let failed = collect_workers(join_set).await;
             let db = ProjectDb::open(db_path)?;
-            db.update_batch_job_status(job_id, final_status)?;
+            let final_status = finish_batch(
+                &db,
+                job_id,
+                failed,
+                rate_limited.load(Ordering::SeqCst),
+                cancel.is_cancelled(),
+            )?;
             db.finish_agent_run(
                 run_id,
                 final_status,
@@ -751,7 +786,7 @@ async fn run_api_pipeline_file_worker(
             "builtin_api",
             Some(&endpoint.id),
             Some(&model_name),
-            context_limit,
+            Some(context_limit),
         )?;
         let (tm_count, tm_ids) = if cfg.prefill_tm {
             prefill_exact_tm_for_file(
@@ -816,15 +851,14 @@ async fn run_api_pipeline_file_worker(
         let (entries, prev_window, tm_hints) = {
             let db = ProjectDb::open(db_path)?;
             db.update_batch_chunk(chunk.id, "running", chunk.attempts + 1, None)?;
+            let previous = db.batch_run_ids(job_id)?;
             let mut rows = Vec::with_capacity(chunk.entry_ids.len());
             for &eid in &chunk.entry_ids {
                 if tm_filled_ids.contains(&eid) {
                     continue;
                 }
-                if let Ok(r) = db.get_entry(eid) {
-                    if cfg.only_untranslated && effective_entry_translation(&r).is_some() {
-                        continue;
-                    }
+                let r = db.get_entry(eid)?;
+                if !covered_by_job(&r, &previous, cfg.only_untranslated) {
                     rows.push(r);
                 }
             }
@@ -1015,73 +1049,35 @@ async fn run_api_pipeline_file_worker(
                     .add_session_cache_read_tokens(worker_session_id, resp.usage.cache_read_tokens);
             }
 
-            let parsed = match extract_json_array(&resp.text) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err_msg = Some(e);
-                    continue;
-                }
-            };
-
-            let rev_map: HashMap<i64, i64> = active_entries.iter().map(|e| (e.id, e.rev)).collect();
-            let mut edits = Vec::new();
-            for item in parsed {
-                let Some(eid) = item.get("id").and_then(|v| v.as_i64()) else {
-                    continue;
-                };
-                let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if let Some(&rev) = rev_map.get(&eid) {
-                    edits.push(StageEditInput {
-                        entry_id: eid,
-                        proposed_text: text.to_string(),
-                        expected_rev: Some(rev),
-                        reason: Some(format!("batch #{job_id}")),
-                    });
-                }
-            }
-
-            let staged_report = {
+            qa_feedback = {
                 let mut db = ProjectDb::open(db_path)?;
-                db.stage_edits(Some(run_id), &edits)?
+                stage_pipeline_reply(
+                    &mut db,
+                    run_id,
+                    &active_entries,
+                    &resp.text,
+                    &format!("batch #{job_id}"),
+                )?
             };
-
-            let mut bad_ids = BTreeSet::new();
-            qa_feedback.clear();
-            for outcome in &staged_report.outcomes {
-                if outcome.qa_status == QaStatus::Error {
-                    bad_ids.insert(outcome.entry_id);
-                    let bad_text = edits
-                        .iter()
-                        .find(|e| e.entry_id == outcome.entry_id)
-                        .map(|e| e.proposed_text.clone())
-                        .unwrap_or_default();
-                    let msgs: Vec<String> = outcome
-                        .qa_issues
-                        .iter()
-                        .map(|i| format!("{}: {}", i.code.as_str(), i.message))
-                        .collect();
-                    qa_feedback.push((outcome.entry_id, bad_text, msgs.join("; ")));
-                }
-            }
-
-            if bad_ids.is_empty() {
+            if qa_feedback.is_empty() {
                 chunk_ok = true;
                 break;
             }
-
+            let missing: BTreeSet<_> = qa_feedback.iter().map(|(id, _, _)| *id).collect();
+            last_err_msg = Some(format!(
+                "Не переведены или не прошли QA: {}. ID: {:?}",
+                missing.len(),
+                missing
+            ));
             if attempt < cfg.max_qa_retries {
                 let db = ProjectDb::open(db_path)?;
                 db.update_batch_chunk(
                     chunk.id,
                     "qa_retry",
                     chunk.attempts + 1 + i64::from(attempt),
-                    Some(&format!("QA errors: {}", bad_ids.len())),
+                    last_err_msg.as_deref(),
                 )?;
-                active_entries.retain(|e| bad_ids.contains(&e.id));
-            } else {
-                chunk_ok = true;
+                active_entries.retain(|e| missing.contains(&e.id));
             }
         }
 
@@ -1146,6 +1142,92 @@ async fn run_api_pipeline_file_worker(
     Ok(())
 }
 
+fn covered_by_job(row: &EntryRow, runs: &BTreeSet<i64>, only_untranslated: bool) -> bool {
+    (only_untranslated && !row.current_text.trim().is_empty())
+        || row.pending_staged.iter().any(|s| {
+            s.run_id.is_some_and(|id| runs.contains(&id))
+                && !s.is_stale
+                && s.qa_status != QaStatus::Error
+                && !s.proposed_text.trim().is_empty()
+        })
+}
+
+/// Validate the response against this attempt and verify what was actually staged.
+/// MCP tools may have written some or all rows before the model returned its text.
+fn stage_pipeline_reply(
+    db: &mut ProjectDb,
+    run_id: i64,
+    active: &[EntryRow],
+    text: &str,
+    reason: &str,
+) -> Result<Vec<(i64, String, String)>, AgentError> {
+    let mut translations = HashMap::new();
+    let mut duplicates = BTreeSet::new();
+    let expected: BTreeSet<_> = active.iter().map(|e| e.id).collect();
+    if let Ok(items) = extract_json_array(text) {
+        for item in items {
+            let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            if !expected.contains(&id) {
+                // An out-of-scope ID is never a write instruction.
+                continue;
+            }
+            let value = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if translations.insert(id, value).is_some() {
+                duplicates.insert(id);
+            }
+        }
+    }
+    let edits: Vec<_> = active
+        .iter()
+        .filter_map(|e| {
+            let text = translations.remove(&e.id)?;
+            if duplicates.contains(&e.id) || text.trim().is_empty() {
+                return None;
+            }
+            Some(StageEditInput {
+                entry_id: e.id,
+                proposed_text: text,
+                expected_rev: Some(e.rev),
+                reason: Some(reason.to_owned()),
+            })
+        })
+        .collect();
+    if !edits.is_empty() {
+        db.stage_edits(Some(run_id), &edits)?;
+    }
+    let mut retry = Vec::new();
+    for e in active {
+        let row = db.get_entry(e.id)?;
+        let staged = row.pending_staged.iter().find(|s| s.run_id == Some(run_id));
+        let problem = match staged {
+            Some(s) if s.is_stale || row.rev != e.rev => {
+                "Строка изменилась во время перевода".to_string()
+            }
+            Some(s) if s.qa_status == QaStatus::Error => s
+                .qa_issues
+                .iter()
+                .map(|i| format!("{}: {}", i.code.as_str(), i.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+            Some(s) if !s.proposed_text.trim().is_empty() => continue,
+            _ if duplicates.contains(&e.id) => "Дубль ID. Верните один вариант.".to_string(),
+            _ => "Перевод отсутствует. Верните непустой текст для этого ID.".to_string(),
+        };
+        retry.push((
+            e.id,
+            staged.map(|s| s.proposed_text.clone()).unwrap_or_default(),
+            problem,
+        ));
+    }
+    Ok(retry)
+}
+
 struct ReconcileReport {
     scene_counts: Vec<(Option<String>, usize)>,
     total_remaining: usize,
@@ -1157,7 +1239,11 @@ fn reconcile_file_chunks(
     db: &ProjectDb,
     chunks: &[BatchChunkRow],
     only_untranslated: bool,
+    job_id: i64,
+    run_id: i64,
 ) -> Result<ReconcileReport, AgentError> {
+    let mut runs = db.batch_run_ids(job_id)?;
+    runs.insert(run_id);
     let mut scene_counts: Vec<(Option<String>, usize)> = Vec::new();
     let mut total_remaining = 0usize;
 
@@ -1167,15 +1253,8 @@ fn reconcile_file_chunks(
         }
         let mut remaining_in_chunk = 0usize;
         for &eid in &ch.entry_ids {
-            if let Ok(row) = db.get_entry(eid) {
-                let covered = if only_untranslated {
-                    effective_entry_translation(&row).is_some()
-                } else {
-                    !row.pending_staged.is_empty()
-                };
-                if !covered {
-                    remaining_in_chunk += 1;
-                }
+            if !covered_by_job(&db.get_entry(eid)?, &runs, only_untranslated) {
+                remaining_in_chunk += 1;
             }
         }
         if remaining_in_chunk == 0 {
@@ -1232,7 +1311,7 @@ async fn run_api_autonomous_file_worker(
             "builtin_api",
             Some(&endpoint.id),
             Some(&model_name),
-            context_limit,
+            Some(context_limit),
         )?;
         let (tm_count, _) = if cfg.prefill_tm {
             prefill_exact_tm_for_file(
@@ -1274,6 +1353,7 @@ async fn run_api_autonomous_file_worker(
     let mut prev_remaining = usize::MAX;
     let mut failed = false;
     let mut aborted = false;
+    let mut last_err: Option<String> = None;
 
     for cont in 0..MAX_CONTINUATIONS {
         if cancel.is_cancelled() || rate_limited.load(Ordering::SeqCst) {
@@ -1287,7 +1367,8 @@ async fn run_api_autonomous_file_worker(
                 .into_iter()
                 .filter(|c| c.file_id == group.file_id)
                 .collect();
-            let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated)?;
+            let rep =
+                reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated, job_id, run_id)?;
             let sum = db.get_batch_job(job_id)?;
             (rep.scene_counts, rep.total_remaining, sum)
         };
@@ -1354,8 +1435,9 @@ async fn run_api_autonomous_file_worker(
                 aborted = true;
                 break;
             }
-            Err(_) => {
+            Err(e) => {
                 failed = true;
+                last_err = Some(e.to_string());
                 break;
             }
         }
@@ -1369,16 +1451,15 @@ async fn run_api_autonomous_file_worker(
             .into_iter()
             .filter(|c| c.file_id == group.file_id)
             .collect();
-        let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated)?;
-        if failed && rep.total_remaining > 0 {
-            for ch in &fresh_chunks {
-                if ch.status != "done" {
-                    let _ = db.update_batch_chunk(
-                        ch.id,
-                        "failed",
-                        ch.attempts + 1,
-                        Some("autonomous agent error"),
-                    );
+        let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated, job_id, run_id)?;
+        if !aborted && rep.total_remaining > 0 {
+            failed = true;
+            let err_msg = last_err
+                .as_deref()
+                .unwrap_or("Агент не перевёл все строки файла");
+            for ch in db.list_batch_chunks(job_id)? {
+                if ch.file_id == group.file_id && ch.status != "done" {
+                    let _ = db.update_batch_chunk(ch.id, "failed", ch.attempts + 1, Some(err_msg));
                 }
             }
         }
@@ -1433,6 +1514,7 @@ async fn run_harness_autonomous_file_worker(
 
     let (worker_session_id, created_new, tm_filled, mut active_ext_sid) = {
         let mut db = ProjectDb::open(db_path)?;
+        let ctx_lim = resolve_harness_model_context_limit(&profile, &model_name);
         let (sid, is_new) = find_or_create_file_worker_session(
             &db,
             job_id,
@@ -1442,7 +1524,7 @@ async fn run_harness_autonomous_file_worker(
             profile.driver_kind.as_str(),
             Some(&profile.id),
             Some(&display_model),
-            200_000,
+            ctx_lim,
         )?;
         let ext_sid = db
             .get_chat_session(sid)
@@ -1501,7 +1583,8 @@ async fn run_harness_autonomous_file_worker(
                 .into_iter()
                 .filter(|c| c.file_id == group.file_id)
                 .collect();
-            let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated)?;
+            let rep =
+                reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated, job_id, run_id)?;
             let sum = db.get_batch_job(job_id)?;
             (rep.scene_counts, rep.total_remaining, sum)
         };
@@ -1629,10 +1712,11 @@ async fn run_harness_autonomous_file_worker(
             .into_iter()
             .filter(|c| c.file_id == group.file_id)
             .collect();
-        let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated)?;
-        if failed && rep.total_remaining > 0 {
-            for ch in &fresh_chunks {
-                if ch.status != "done" {
+        let rep = reconcile_file_chunks(&db, &fresh_chunks, cfg.only_untranslated, job_id, run_id)?;
+        if !aborted && rep.total_remaining > 0 {
+            failed = true;
+            for ch in db.list_batch_chunks(job_id)? {
+                if ch.file_id == group.file_id && ch.status != "done" {
                     let _ = db.update_batch_chunk(
                         ch.id,
                         "failed",
@@ -1700,6 +1784,7 @@ async fn run_harness_pipeline_file_worker(
 
     let (worker_session_id, created_new, file_bible, tm_filled_ids, mut active_ext_sid) = {
         let mut db = ProjectDb::open(db_path)?;
+        let ctx_lim = resolve_harness_model_context_limit(&profile, &model_name);
         let (sid, is_new) = find_or_create_file_worker_session(
             &db,
             job_id,
@@ -1709,7 +1794,7 @@ async fn run_harness_pipeline_file_worker(
             profile.driver_kind.as_str(),
             Some(&profile.id),
             Some(&display_model),
-            200_000,
+            ctx_lim,
         )?;
         let ext_sid = db
             .get_chat_session(sid)
@@ -1770,15 +1855,14 @@ async fn run_harness_pipeline_file_worker(
         let (entries, prev_window) = {
             let db = ProjectDb::open(db_path)?;
             db.update_batch_chunk(chunk.id, "running", chunk.attempts + 1, None)?;
+            let previous = db.batch_run_ids(job_id)?;
             let mut rows = Vec::with_capacity(chunk.entry_ids.len());
             for &eid in &chunk.entry_ids {
                 if tm_filled_ids.contains(&eid) {
                     continue;
                 }
-                if let Ok(r) = db.get_entry(eid) {
-                    if cfg.only_untranslated && effective_entry_translation(&r).is_some() {
-                        continue;
-                    }
+                let r = db.get_entry(eid)?;
+                if !covered_by_job(&r, &previous, cfg.only_untranslated) {
                     rows.push(r);
                 }
             }
@@ -1920,79 +2004,35 @@ async fn run_harness_pipeline_file_worker(
                 }
             }
 
-            if let Ok(parsed) = extract_json_array(&out.final_text) {
-                let rev_map: HashMap<i64, i64> =
-                    active_entries.iter().map(|e| (e.id, e.rev)).collect();
-                let mut edits = Vec::new();
-                for item in parsed {
-                    let Some(eid) = item.get("id").and_then(|v| v.as_i64()) else {
-                        continue;
-                    };
-                    let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if let Some(&rev) = rev_map.get(&eid) {
-                        edits.push(StageEditInput {
-                            entry_id: eid,
-                            proposed_text: text.to_string(),
-                            expected_rev: Some(rev),
-                            reason: Some(format!("batch #{job_id} ({})", profile.id)),
-                        });
-                    }
-                }
-                let staged_report = {
-                    let mut db = ProjectDb::open(db_path)?;
-                    db.stage_edits(Some(run_id), &edits)?
-                };
-                let mut bad_ids = BTreeSet::new();
-                qa_feedback.clear();
-                for outcome in &staged_report.outcomes {
-                    if outcome.qa_status == QaStatus::Error {
-                        bad_ids.insert(outcome.entry_id);
-                        let bad_text = edits
-                            .iter()
-                            .find(|e| e.entry_id == outcome.entry_id)
-                            .map(|e| e.proposed_text.clone())
-                            .unwrap_or_default();
-                        let msgs: Vec<String> = outcome
-                            .qa_issues
-                            .iter()
-                            .map(|i| format!("{}: {}", i.code.as_str(), i.message))
-                            .collect();
-                        qa_feedback.push((outcome.entry_id, bad_text, msgs.join("; ")));
-                    }
-                }
-                if bad_ids.is_empty() {
-                    chunk_ok = true;
-                    break;
-                }
-                if attempt < cfg.max_qa_retries {
-                    let db = ProjectDb::open(db_path)?;
-                    db.update_batch_chunk(
-                        chunk.id,
-                        "qa_retry",
-                        chunk.attempts + 1 + i64::from(attempt),
-                        Some(&format!("QA errors: {}", bad_ids.len())),
-                    )?;
-                    active_entries.retain(|e| bad_ids.contains(&e.id));
-                } else {
-                    chunk_ok = true;
-                }
-            } else {
-                let staged_via_mcp = {
-                    let db = ProjectDb::open(db_path)?;
-                    active_entries.iter().any(|e| {
-                        db.get_entry(e.id)
-                            .map(|r| r.pending_staged.iter().any(|s| s.run_id == Some(run_id)))
-                            .unwrap_or(false)
-                    })
-                };
-                if staged_via_mcp {
-                    chunk_ok = true;
-                    break;
-                }
-                last_err_msg =
-                    Some("harness response did not return JSON array or call stage_edits".into());
+            qa_feedback = {
+                let mut db = ProjectDb::open(db_path)?;
+                stage_pipeline_reply(
+                    &mut db,
+                    run_id,
+                    &active_entries,
+                    &out.final_text,
+                    &format!("batch #{job_id} ({})", profile.id),
+                )?
+            };
+            if qa_feedback.is_empty() {
+                chunk_ok = true;
+                break;
+            }
+            let missing: BTreeSet<_> = qa_feedback.iter().map(|(id, _, _)| *id).collect();
+            last_err_msg = Some(format!(
+                "Не переведены или не прошли QA: {}. ID: {:?}",
+                missing.len(),
+                missing
+            ));
+            if attempt < cfg.max_qa_retries {
+                let db = ProjectDb::open(db_path)?;
+                db.update_batch_chunk(
+                    chunk.id,
+                    "qa_retry",
+                    chunk.attempts + 1 + i64::from(attempt),
+                    last_err_msg.as_deref(),
+                )?;
+                active_entries.retain(|e| missing.contains(&e.id));
             }
         }
 
@@ -2125,6 +2165,320 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn partial_pipeline_fails_then_resumes_only_missing_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "retr-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tl = dir.join("tl/russian");
+        std::fs::create_dir_all(&tl).unwrap();
+        std::fs::write(tl.join("script.rpy"),
+            "translate russian start_1:\n    # s \"One\"\n    s \"\"\n\ntranslate russian start_2:\n    # s \"Two\"\n    s \"\"\n").unwrap();
+        let path = dir.join("project.db");
+        let mut db = ProjectDb::open(&path).unwrap();
+        db.import_tl_dir(&tl, None).unwrap();
+        let rows = db.query_entries(&EntryFilter::default()).unwrap();
+        let (a, b) = (rows[0].id, rows[1].id);
+        let run = db.start_agent_run("test", None, None).unwrap();
+        for answer in [
+            "[]".into(),
+            format!(
+                r#"[{{"id":{a},"text":"A"}},{{"id":{a},"text":"B"}},{{"id":999,"text":"unknown"}},{{"id":{b},"text":"  "}}]"#
+            ),
+        ] {
+            assert_eq!(
+                stage_pipeline_reply(&mut db, run, &rows, &answer, "test")
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        // Only the first row was staged by a tool. An empty textual reply does not complete the second.
+        db.stage_edits(
+            Some(run),
+            &[StageEditInput {
+                entry_id: a,
+                proposed_text: "Первый".into(),
+                expected_rev: Some(rows[0].rev),
+                reason: None,
+            }],
+        )
+        .unwrap();
+        let missing = stage_pipeline_reply(&mut db, run, &rows, "tool response", "test").unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, b);
+        db.reject_scope(&retr_project::RejectTarget::Entry { entry_id: a })
+            .unwrap();
+        let cfg = BatchConfig {
+            max_qa_retries: 0,
+            prefill_tm: false,
+            ..Default::default()
+        };
+        let job = BatchEngine::create_job(&mut db, "builtin_api", Some("mock"), Some("test"), &cfg)
+            .unwrap();
+        let reply = |id, text| {
+            let content = serde_json::json!([{"id":id,"text":text}]).to_string();
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices":[{"delta":{"content":content}}]})
+            )
+        };
+        let (url, _) = spawn_scripted_openai_server(vec![reply(a, "Один"), reply(b, "Два")]).await;
+        let ep = ApiEndpoint {
+            id: "mock".into(),
+            name: "Mock".into(),
+            protocol: ApiProtocol::OpenAiCompat,
+            base_url: url,
+            default_model: "test".into(),
+            reasoning: Reasoning::Auto,
+            max_concurrency: 1,
+            request_delay_ms: 0,
+            context_limit: None,
+        };
+        let (tx, _rx) = mpsc::channel(64);
+        let first = BatchEngine::run_job(
+            &path,
+            job.id,
+            None,
+            ep.clone(),
+            None,
+            None,
+            tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (&*first.status, first.failed_chunks, first.done_chunks),
+            ("failed", 1, 0)
+        );
+        let id = db.get_entry(a).unwrap().pending_staged[0].id;
+        let second = BatchEngine::run_job(
+            &path,
+            job.id,
+            None,
+            ep,
+            None,
+            None,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((&*second.status, second.done_chunks), ("completed", 1));
+        let first_row = db.get_entry(a).unwrap();
+        assert_eq!(first_row.pending_staged.len(), 1);
+        assert_eq!(first_row.pending_staged[0].id, id);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_failure_is_not_discarded() {
+        let mut workers = JoinSet::new();
+        workers.spawn(async { Err(AgentError::Other("worker".into())) });
+        assert!(collect_workers(workers).await);
+    }
+
+    #[tokio::test]
+    async fn autonomous_agent_partial_failure_resumes_and_ignores_unrelated_staged_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "retr-auto-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tl = dir.join("game/tl/russian");
+        std::fs::create_dir_all(&tl).unwrap();
+        std::fs::write(
+            tl.join("script.rpy"),
+            "translate russian ch1_1:\n    # s \"One\"\n    s \"\"\n\ntranslate russian ch1_2:\n    # s \"Two\"\n    s \"\"\n",
+        )
+        .unwrap();
+        let db_path = dir.join(".retr/project.db");
+        let (a, b, job_id) = {
+            let mut db = ProjectDb::open(&db_path).unwrap();
+            db.import_tl_dir(&tl, None).unwrap();
+            let rows = db.query_entries(&EntryFilter::default()).unwrap();
+            let (a, b) = (rows[0].id, rows[1].id);
+            // Несвязанный более ранний run поставил staged-правку для b — батч не должен считать её своей.
+            let unrelated_run = db.start_agent_run("chat", None, None).unwrap();
+            db.stage_edits(
+                Some(unrelated_run),
+                &[StageEditInput {
+                    entry_id: b,
+                    proposed_text: "Старое несвязанное предложение".into(),
+                    expected_rev: Some(rows[1].rev),
+                    reason: None,
+                }],
+            )
+            .unwrap();
+            let job = BatchEngine::create_job(
+                &mut db,
+                "builtin_api",
+                Some("mock"),
+                Some("test-m"),
+                &BatchConfig {
+                    mode: BatchMode::AutonomousAgent,
+                    prefill_tm: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (a, b, job.id)
+        };
+
+        // Запуск 1: ход 1 ставит только `a`, ход 2 завершает текст, продолжение (cont=1) ничего не меняет -> failed!
+        let stage_a = serde_json::json!({
+            "edits": [{ "entry_id": a, "proposed_text": "Один" }]
+        })
+        .to_string();
+        let r1_tool = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"t1\",\"function\":{{\"name\":\"stage_edits\",\"arguments\":{}}}}}]}}}}]}}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(&stage_a).unwrap()
+        );
+        let r1_done = "data: {\"choices\":[{\"delta\":{\"content\":\"Переведена строка a.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let r1_cont_noop = "data: {\"choices\":[{\"delta\":{\"content\":\"Больше нечего переводить.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+
+        // Запуск 2 (resume): ставит оставшуюся `b` и завершается -> completed!
+        let stage_b = serde_json::json!({
+            "edits": [{ "entry_id": b, "proposed_text": "Два" }]
+        })
+        .to_string();
+        let r2_tool = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"t2\",\"function\":{{\"name\":\"stage_edits\",\"arguments\":{}}}}}]}}}}]}}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(&stage_b).unwrap()
+        );
+        let r2_done = "data: {\"choices\":[{\"delta\":{\"content\":\"Переведена строка b.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+
+        let (url, _) =
+            spawn_scripted_openai_server(vec![r1_tool, r1_done, r1_cont_noop, r2_tool, r2_done])
+                .await;
+        let ep = ApiEndpoint {
+            id: "mock".into(),
+            name: "Mock".into(),
+            protocol: ApiProtocol::OpenAiCompat,
+            base_url: url,
+            default_model: "test-m".into(),
+            reasoning: Reasoning::Auto,
+            max_concurrency: 1,
+            request_delay_ms: 0,
+            context_limit: Some(128_000),
+        };
+        let (tx, _rx) = mpsc::channel(64);
+
+        let first = BatchEngine::run_job(
+            &db_path,
+            job_id,
+            None,
+            ep.clone(),
+            None,
+            None,
+            tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status, "failed");
+        assert_eq!(first.done_chunks, 0);
+        assert_eq!(first.failed_chunks, 1);
+
+        let staged_a_id = ProjectDb::open(&db_path)
+            .unwrap()
+            .get_entry(a)
+            .unwrap()
+            .pending_staged[0]
+            .id;
+
+        let second = BatchEngine::run_job(
+            &db_path,
+            job_id,
+            None,
+            ep,
+            None,
+            None,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.status, "completed");
+        assert_eq!(second.done_chunks, 1);
+        assert_eq!(second.failed_chunks, 0);
+
+        let db = ProjectDb::open(&db_path).unwrap();
+        let row_a = db.get_entry(a).unwrap();
+        assert_eq!(row_a.pending_staged.len(), 1);
+        assert_eq!(row_a.pending_staged[0].id, staged_a_id);
+        let row_b = db.get_entry(b).unwrap();
+        assert!(row_b
+            .pending_staged
+            .iter()
+            .any(|s| s.proposed_text == "Два"));
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finish_batch_preserves_cancelled_rate_limited_and_paused_statuses() {
+        let dir = std::env::temp_dir().join(format!(
+            "retr-finish-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tl = dir.join("tl/russian");
+        std::fs::create_dir_all(&tl).unwrap();
+        std::fs::write(
+            tl.join("script.rpy"),
+            "translate russian s_1:\n    # s \"Hi\"\n    s \"\"\n",
+        )
+        .unwrap();
+        let mut db = ProjectDb::open(&dir.join("project.db")).unwrap();
+        db.import_tl_dir(&tl, None).unwrap();
+        let job = BatchEngine::create_job(
+            &mut db,
+            "builtin_api",
+            Some("mock"),
+            Some("m"),
+            &BatchConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            finish_batch(&db, job.id, false, true, false).unwrap(),
+            "rate_limited"
+        );
+        assert_eq!(db.get_batch_job(job.id).unwrap().status, "rate_limited");
+
+        db.update_batch_job_status(job.id, "running").unwrap();
+        assert_eq!(
+            finish_batch(&db, job.id, false, false, true).unwrap(),
+            "paused"
+        );
+        assert_eq!(db.get_batch_job(job.id).unwrap().status, "paused");
+
+        db.update_batch_job_status(job.id, "cancelled").unwrap();
+        assert_eq!(
+            finish_batch(&db, job.id, true, false, true).unwrap(),
+            "cancelled"
+        );
+        assert_eq!(db.get_batch_job(job.id).unwrap().status, "cancelled");
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     async fn spawn_scripted_openai_server(
         responses: Vec<String>,

@@ -6,13 +6,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use retr_mcp::{McpHttpServer, McpService};
 use retr_project::ProjectDb;
 use rpy_ai::Reasoning;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +52,7 @@ struct TurnAccumulator<'a> {
     tokens_out: i64,
     cache_read_tokens: i64,
     context_used: Option<i64>,
-    context_limit: i64,
+    context_limit: Option<i64>,
 }
 
 impl<'a> TurnAccumulator<'a> {
@@ -69,7 +69,7 @@ impl<'a> TurnAccumulator<'a> {
             tokens_out: 0,
             cache_read_tokens: 0,
             context_used: None,
-            context_limit: 200_000,
+            context_limit: None,
         }
     }
 
@@ -203,7 +203,7 @@ impl<'a> TurnAccumulator<'a> {
                     tokens_in: self.tokens_in,
                     tokens_out: self.tokens_out,
                     context_used: ctx_used,
-                    context_limit: self.context_limit,
+                    context_limit: self.context_limit.unwrap_or(0),
                     cache_read_tokens: self.cache_read_tokens,
                 })
                 .await;
@@ -514,7 +514,7 @@ impl ExternalHarnessRunner {
             profile,
             model_override.unwrap_or(profile.default_model.as_str()),
         ) {
-            acc.context_limit = lim;
+            acc.context_limit = Some(lim);
         }
 
         let driver_res = match profile.driver_kind {
@@ -601,7 +601,7 @@ impl ExternalHarnessRunner {
                     acc.context_used = Some(last_ctx);
                 }
                 if let Some(win) = tel.model_context_window {
-                    acc.context_limit = win;
+                    acc.context_limit = Some(win);
                 }
                 if let Some(q) = tel.quota {
                     record_live_harness_quota(q);
@@ -619,7 +619,7 @@ impl ExternalHarnessRunner {
             tokens_out: acc.tokens_out,
             cache_read_tokens: acc.cache_read_tokens,
             context_used: acc.context_used,
-            context_limit: Some(acc.context_limit),
+            context_limit: acc.context_limit,
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -688,33 +688,8 @@ async fn run_acp_turn(
     });
 
     let mut lines = BufReader::new(stdout).lines();
-
-    // 1. initialize (Слой 2 изоляции: fs и terminal явно отключены в clientCapabilities!)
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientInfo": { "name": "ReTR", "version": env!("CARGO_PKG_VERSION") },
-            "clientCapabilities": {
-                "fs": { "readTextFile": !profile.strict_isolation, "writeTextFile": false },
-                "terminal": false
-            }
-        }
-    });
-    write_ndjson(&mut stdin, &init_req).await?;
-    let _init_resp = wait_acp_response(
-        &mut lines,
-        &mut stdin,
-        1,
-        profile.strict_isolation,
-        acc,
-        &cancel,
-    )
-    .await?;
-
-    // 2. session/new (или session/load при наличии сохранённого external_session_id)
+    let is_opencode = profile.resolved_kind() == HarnessKind::Opencode;
+    let cwd = sandbox_dir.to_string_lossy().into_owned();
     let mcp_servers = json!([{
         "type": "http",
         "name": "retr",
@@ -722,177 +697,31 @@ async fn run_acp_turn(
         "headers": [{ "name": "Authorization", "value": format!("Bearer {mcp_token}") }]
     }]);
 
-    let acp_session_id = if let Some(prev_id) = external_session_id {
-        let load_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/load",
-            "params": {
-                "sessionId": prev_id,
-                "cwd": sandbox_dir.to_string_lossy(),
-                "mcpServers": mcp_servers,
-            }
-        });
-        write_ndjson(&mut stdin, &load_req).await?;
-        match wait_acp_response(
-            &mut lines,
-            &mut stdin,
-            2,
-            profile.strict_isolation,
-            acc,
-            &cancel,
-        )
-        .await
-        {
-            Ok(_) => prev_id.to_string(),
-            Err(_) => {
-                // Если сервер не поддерживает resume — создаём свежую сессию.
-                let new_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "session/new",
-                    "params": {
-                        "cwd": sandbox_dir.to_string_lossy(),
-                        "mcpServers": mcp_servers,
-                    }
-                });
-                write_ndjson(&mut stdin, &new_req).await?;
-                let resp = wait_acp_response(
-                    &mut lines,
-                    &mut stdin,
-                    3,
-                    profile.strict_isolation,
-                    acc,
-                    &cancel,
-                )
-                .await?;
-                resp.get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        AgentError::Other("ACP session/new did not return sessionId".into())
-                    })?
-                    .to_string()
-            }
-        }
-    } else {
-        let new_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": {
-                "cwd": sandbox_dir.to_string_lossy(),
-                "mcpServers": mcp_servers,
-            }
-        });
-        write_ndjson(&mut stdin, &new_req).await?;
-        let resp = wait_acp_response(
-            &mut lines,
-            &mut stdin,
-            2,
-            profile.strict_isolation,
-            acc,
-            &cancel,
-        )
-        .await?;
-        resp.get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AgentError::Other("ACP session/new did not return sessionId".into()))?
-            .to_string()
-    };
-    acc.external_session_id = Some(acp_session_id.clone());
-
-    let mut next_id = 4i64;
-    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let req_id = next_id;
-        next_id += 1;
-        let set_model = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/set_model",
-            "params": { "sessionId": acp_session_id, "modelId": m }
-        });
-        let _ = write_ndjson(&mut stdin, &set_model).await;
-        let _ = wait_acp_response(
-            &mut lines,
-            &mut stdin,
-            req_id,
-            profile.strict_isolation,
-            acc,
-            &cancel,
-        )
-        .await;
-    }
-
-    if reasoning != Reasoning::Auto && profile.resolved_kind() != HarnessKind::Antigravity {
-        if let Some(effort) = map_codex_reasoning_effort(reasoning) {
-            let req_id = next_id;
-            next_id += 1;
-            let set_cfg = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "session/set_config_option",
-                "params": {
-                    "sessionId": acp_session_id,
-                    "configId": "reasoning_effort",
-                    "value": effort,
-                }
-            });
-            let _ = write_ndjson(&mut stdin, &set_cfg).await;
-            let _ = wait_acp_response(
-                &mut lines,
-                &mut stdin,
-                req_id,
-                profile.strict_isolation,
-                acc,
-                &cancel,
-            )
-            .await;
-        }
-    }
-
-    // 3. session/prompt (на первом ходе передаём системные инструкции переводчика Ren'Py)
-    let full_text_prompt = if external_session_id.is_none() {
-        format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}")
-    } else {
-        prompt.to_string()
-    };
-    let prompt_id = next_id;
-    let prompt_req = json!({
-        "jsonrpc": "2.0",
-        "id": prompt_id,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": acp_session_id,
-            "prompt": [{ "type": "text", "text": full_text_prompt }]
-        }
-    });
-    write_ndjson(&mut stdin, &prompt_req).await?;
-
-    let res = wait_acp_response(
+    let res = run_acp_protocol(
         &mut lines,
         &mut stdin,
-        prompt_id,
+        is_opencode,
         profile.strict_isolation,
+        &cwd,
+        &mcp_servers,
+        model_override,
+        reasoning,
+        external_session_id,
+        prompt,
         acc,
         &cancel,
     )
     .await;
 
-    if matches!(res, Err(AgentError::Cancelled)) {
-        let cancel_notif = json!({
-            "jsonrpc": "2.0",
-            "method": "session/cancel",
-            "params": { "sessionId": acp_session_id }
-        });
-        let _ = write_ndjson(&mut stdin, &cancel_notif).await;
-        let _ = child.kill().await;
-        return Err(AgentError::Cancelled);
-    }
-
     drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_millis(350), child.wait()).await;
     let _ = child.kill().await;
+    let _ = child.wait().await;
     let stderr_str = stderr_task.await.unwrap_or_default();
     if let Err(err) = res {
+        if matches!(err, AgentError::Cancelled) {
+            return Err(AgentError::Cancelled);
+        }
         let extra = stderr_str.trim();
         if !extra.is_empty() && !err.to_string().contains(extra) {
             return Err(AgentError::Other(format!(
@@ -905,10 +734,367 @@ async fn run_acp_turn(
     Ok(())
 }
 
-async fn write_ndjson(
-    stdin: &mut tokio::process::ChildStdin,
-    val: &Value,
-) -> Result<(), AgentError> {
+#[allow(clippy::too_many_arguments)]
+async fn run_acp_protocol<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    stdin: &mut W,
+    is_opencode: bool,
+    strict_isolation: bool,
+    cwd: &str,
+    mcp_servers: &Value,
+    model_override: Option<&str>,
+    reasoning: Reasoning,
+    external_session_id: Option<&str>,
+    prompt: &str,
+    acc: &mut TurnAccumulator<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // 1. initialize (Слой 2 изоляции: fs и terminal явно отключены в clientCapabilities!)
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientInfo": { "name": "ReTR", "version": env!("CARGO_PKG_VERSION") },
+            "clientCapabilities": {
+                "fs": { "readTextFile": !strict_isolation, "writeTextFile": false },
+                "terminal": false
+            }
+        }
+    });
+    write_ndjson(stdin, &init_req).await?;
+    let mut latest_config_options: Option<Value> = None;
+    let _init_resp = wait_acp_response(
+        lines,
+        stdin,
+        1,
+        strict_isolation,
+        acc,
+        &mut latest_config_options,
+        cancel,
+    )
+    .await?;
+
+    // 2. session/new (или session/load при наличии сохранённого external_session_id)
+    let mut resumed = false;
+    let mut next_id: i64 = 2;
+    let mut session = None;
+    if let Some(prev_id) = external_session_id {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "session/load",
+            "params": { "sessionId": prev_id, "cwd": cwd, "mcpServers": mcp_servers }
+        });
+        write_ndjson(stdin, &req).await?;
+        // session/load может переслать всю прошлую переписку — отбрасываем повтор,
+        // но сохраняем актуальные config_option_update, если сервер их пришлёт.
+        let (discard, sink) = mpsc::channel(1);
+        drop(sink);
+        let mut replay = TurnAccumulator::new(acc.session_id, &discard);
+        latest_config_options = None;
+        match wait_acp_response(
+            lines,
+            stdin,
+            next_id,
+            strict_isolation,
+            &mut replay,
+            &mut latest_config_options,
+            cancel,
+        )
+        .await
+        {
+            Ok(mut response) => {
+                merge_config_options(&mut response, &latest_config_options);
+                resumed = true;
+                session = Some((prev_id.to_string(), response));
+            }
+            Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+            Err(_) => {}
+        }
+        next_id += 1;
+    }
+
+    let (acp_session_id, mut metadata) = if let Some(existing) = session {
+        existing
+    } else {
+        latest_config_options = None;
+        write_ndjson(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "method": "session/new",
+                "params": { "cwd": cwd, "mcpServers": mcp_servers }
+            }),
+        )
+        .await?;
+        let mut resp = wait_acp_response(
+            lines,
+            stdin,
+            next_id,
+            strict_isolation,
+            acc,
+            &mut latest_config_options,
+            cancel,
+        )
+        .await?;
+        merge_config_options(&mut resp, &latest_config_options);
+        next_id += 1;
+        let sid = resp["sessionId"]
+            .as_str()
+            .ok_or_else(|| AgentError::Other("ACP session/new did not return sessionId".into()))?;
+        (sid.to_string(), resp)
+    };
+    acc.external_session_id = Some(acp_session_id.clone());
+
+    // 3. Явный выбор модели и уровня рассуждения строго ДО session/prompt (отказ без генерации!).
+    let requested_model = model_override.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(model) = requested_model {
+        let model_opt = acp_option(&metadata, "model");
+        if is_opencode {
+            let opt = model_opt.ok_or_else(|| {
+                AgentError::Other(
+                    "OpenCode ACP не вернул параметр выбора модели (configOptions).".into(),
+                )
+            })?;
+            let config_id = opt["id"].as_str().unwrap_or("model").to_string();
+            let current = opt["currentValue"].as_str();
+            if current != Some(model) {
+                metadata = set_acp_config_option_verified(
+                    lines,
+                    stdin,
+                    &acp_session_id,
+                    &mut next_id,
+                    "model",
+                    &config_id,
+                    model,
+                    strict_isolation,
+                    acc,
+                    cancel,
+                )
+                .await
+                .map_err(|e| match e {
+                    AgentError::Cancelled => AgentError::Cancelled,
+                    other => AgentError::Other(format!(
+                        "OpenCode не применил выбранную модель {model}: {other}"
+                    )),
+                })?;
+            }
+        } else {
+            let request = if let Some(opt) = model_opt {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "session/set_config_option",
+                    "params": { "sessionId": acp_session_id, "configId": opt["id"], "value": model }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "session/set_model",
+                    "params": { "sessionId": acp_session_id, "modelId": model }
+                })
+            };
+            latest_config_options = None;
+            write_ndjson(stdin, &request).await?;
+            let mut response = wait_acp_response(
+                lines,
+                stdin,
+                next_id,
+                strict_isolation,
+                acc,
+                &mut latest_config_options,
+                cancel,
+            )
+            .await?;
+            merge_config_options(&mut response, &latest_config_options);
+            next_id += 1;
+            if response["configOptions"].is_array() {
+                if let Some(actual) =
+                    acp_option(&response, "model").and_then(|o| o["currentValue"].as_str())
+                {
+                    if actual != model {
+                        return Err(AgentError::Other(format!(
+                            "ACP не выбрал модель {model} (активна {actual})"
+                        )));
+                    }
+                }
+                metadata = response;
+            }
+        }
+    }
+
+    if is_opencode {
+        if let Some((config_id, value)) = opencode_effort(&metadata, reasoning)? {
+            let config_id = config_id.to_string();
+            let value = value.to_string();
+            let response = set_acp_config_option_verified(
+                lines,
+                stdin,
+                &acp_session_id,
+                &mut next_id,
+                "thought_level",
+                &config_id,
+                &value,
+                strict_isolation,
+                acc,
+                cancel,
+            )
+            .await
+            .map_err(|e| match e {
+                AgentError::Cancelled => AgentError::Cancelled,
+                other => AgentError::Other(format!(
+                    "OpenCode не применил уровень рассуждения {value}: {other}"
+                )),
+            })?;
+            // Убеждаемся, что после установки thought_level не сбросилась явно запрошенная модель.
+            if let Some(model) = requested_model {
+                if let Some(actual_model) =
+                    acp_option(&response, "model").and_then(|o| o["currentValue"].as_str())
+                {
+                    if actual_model != model {
+                        return Err(AgentError::Other(format!(
+                            "OpenCode сбросил выбранную модель {model} (активна {actual_model}) при настройке рассуждения"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. session/prompt
+    let full_text_prompt = if resumed {
+        prompt.to_string()
+    } else {
+        format!("{SYSTEM_PROMPT_TRANSLATOR}\n\n---\nЗапрос пользователя:\n{prompt}")
+    };
+    let prompt_id = next_id;
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": acp_session_id,
+            "prompt": [{ "type": "text", "text": full_text_prompt }]
+        }
+    });
+    write_ndjson(stdin, &prompt_req).await?;
+
+    let mut prompt_cfg: Option<Value> = None;
+    let res = wait_acp_response(
+        lines,
+        stdin,
+        prompt_id,
+        strict_isolation,
+        acc,
+        &mut prompt_cfg,
+        cancel,
+    )
+    .await;
+
+    if matches!(res, Err(AgentError::Cancelled)) {
+        let cancel_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": acp_session_id }
+        });
+        let _ = write_ndjson(stdin, &cancel_notif).await;
+        return Err(AgentError::Cancelled);
+    }
+
+    res?;
+    Ok(())
+}
+
+/// Устанавливает `session/set_config_option` и проверяет `currentValue` в ответе.
+/// При кратковременном расхождении состояния (например, при инициализации сессии OpenCode)
+/// повторяет установку один раз; при неуспехе возвращает ошибку до запуска генерации.
+#[allow(clippy::too_many_arguments)]
+async fn set_acp_config_option_verified<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    stdin: &mut W,
+    acp_session_id: &str,
+    next_id: &mut i64,
+    category: &str,
+    config_id: &str,
+    expected_value: &str,
+    strict_isolation: bool,
+    acc: &mut TurnAccumulator<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value, AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut last_actual: Option<String> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+        }
+        let req_id = *next_id;
+        *next_id += 1;
+        write_ndjson(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": acp_session_id,
+                    "configId": config_id,
+                    "value": expected_value
+                }
+            }),
+        )
+        .await?;
+        let mut updated_cfg: Option<Value> = None;
+        let mut response = wait_acp_response(
+            lines,
+            stdin,
+            req_id,
+            strict_isolation,
+            acc,
+            &mut updated_cfg,
+            cancel,
+        )
+        .await?;
+        merge_config_options(&mut response, &updated_cfg);
+        let actual = acp_option(&response, category)
+            .or_else(|| acp_option(&response, config_id))
+            .and_then(|opt| opt["currentValue"].as_str())
+            .map(ToString::to_string);
+        if actual.as_deref() == Some(expected_value) {
+            return Ok(response);
+        }
+        last_actual = actual;
+    }
+    Err(AgentError::Other(match last_actual {
+        Some(actual) => format!("активно значение `{actual}` вместо `{expected_value}`"),
+        None => format!("сервер не подтвердил параметр `{config_id}`"),
+    }))
+}
+
+fn merge_config_options(response: &mut Value, update_opts: &Option<Value>) {
+    if !response["configOptions"].is_array() {
+        if let Some(opts) = update_opts.as_ref().filter(|v| v.is_array()) {
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("configOptions".to_string(), opts.clone());
+            }
+        }
+    }
+}
+
+async fn write_ndjson<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), AgentError> {
     let mut line =
         serde_json::to_string(val).map_err(|e| AgentError::Other(format!("json encode: {e}")))?;
     line.push('\n');
@@ -923,14 +1109,61 @@ async fn write_ndjson(
     Ok(())
 }
 
-async fn wait_acp_response(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    stdin: &mut tokio::process::ChildStdin,
+fn acp_option<'a>(metadata: &'a Value, category: &str) -> Option<&'a Value> {
+    metadata["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|o| o["category"] == category || o["id"] == category)
+}
+
+fn opencode_effort(
+    metadata: &Value,
+    reasoning: Reasoning,
+) -> Result<Option<(&str, &str)>, AgentError> {
+    let Some(opt) =
+        acp_option(metadata, "thought_level").or_else(|| acp_option(metadata, "effort"))
+    else {
+        if reasoning == Reasoning::Auto {
+            return Ok(None);
+        }
+        return Err(AgentError::Other(
+            "Выбранная модель OpenCode не поддерживает настройку рассуждения. Выберите «Авто»."
+                .into(),
+        ));
+    };
+    let options = opt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["value"].as_str());
+    let selected = options.into_iter().find(|v| {
+        (*v == "default" && reasoning == Reasoning::Auto)
+            || Reasoning::parse_strict(v) == Some(reasoning)
+    });
+    match (opt["id"].as_str(), selected) {
+        (_, None) if reasoning == Reasoning::Auto => Ok(None),
+        (Some(_), Some(value)) if opt["currentValue"] == value => Ok(None),
+        (Some(id), Some(value)) => Ok(Some((id, value))),
+        _ => Err(AgentError::Other(format!(
+            "Уровень рассуждения {} недоступен для выбранной модели OpenCode",
+            reasoning.as_str()
+        ))),
+    }
+}
+
+async fn wait_acp_response<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    stdin: &mut W,
     expected_id: i64,
     strict_isolation: bool,
     acc: &mut TurnAccumulator<'_>,
+    latest_config_options: &mut Option<Value>,
     cancel: &CancellationToken,
-) -> Result<Value, AgentError> {
+) -> Result<Value, AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     loop {
         let line_opt = tokio::select! {
             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
@@ -976,6 +1209,17 @@ async fn wait_acp_response(
         // Потоковое уведомление `session/update`
         if msg.get("method").and_then(|m| m.as_str()) == Some("session/update") {
             if let Some(params) = msg.get("params") {
+                let upd = params.get("update").unwrap_or(params);
+                let kind = upd
+                    .get("sessionUpdate")
+                    .or_else(|| upd.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if kind == "config_option_update" {
+                    if let Some(opts) = upd.get("configOptions").filter(|v| v.is_array()) {
+                        *latest_config_options = Some(opts.clone());
+                    }
+                }
                 handle_acp_update(params, acc).await;
             }
         }
@@ -999,26 +1243,30 @@ pub fn handle_acp_server_request(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_retr_mcp = tool_name.contains("retr")
-            || matches!(
-                tool_name.as_str(),
-                "project_overview"
-                    | "list_scenes"
-                    | "read_scene"
-                    | "search_entries"
-                    | "get_bible"
-                    | "update_bible_rules"
-                    | "upsert_character"
-                    | "upsert_glossary_term"
-                    | "stage_edits"
-                    | "run_qa"
-                    | "resolve_qa_issue"
-                    | "upsert_qa_rule"
-                    | "start_batch_translate"
-                    | "spawn_subagent"
-                    | "subagent_status"
-                    | "cancel_subagent"
-            );
+        let name = tool_name
+            .strip_prefix("retr_")
+            .or_else(|| tool_name.strip_prefix("retr/"))
+            .or_else(|| tool_name.strip_prefix("mcp__retr__"))
+            .unwrap_or(&tool_name);
+        let is_retr_mcp = matches!(
+            name,
+            "project_overview"
+                | "list_scenes"
+                | "read_scene"
+                | "search_entries"
+                | "get_bible"
+                | "update_bible_rules"
+                | "upsert_character"
+                | "upsert_glossary_term"
+                | "stage_edits"
+                | "run_qa"
+                | "resolve_qa_issue"
+                | "upsert_qa_rule"
+                | "start_batch_translate"
+                | "spawn_subagent"
+                | "subagent_status"
+                | "cancel_subagent"
+        );
         let allow = !strict_isolation || is_retr_mcp;
         let options = p
             .get("options")
@@ -2211,5 +2459,367 @@ mod tests {
         );
         assert!(resume_args.contains(&"sess-uuid-123".to_string()));
         assert_eq!(resume_prompt, "continue");
+    }
+
+    #[test]
+    fn opencode_effort_maps_auto_explicit_and_unsupported_levels() {
+        let with_effort = json!({
+            "configOptions": [
+                {
+                    "id": "effort",
+                    "category": "thought_level",
+                    "currentValue": "default",
+                    "options": [
+                        { "value": "low" },
+                        { "value": "medium" },
+                        { "value": "high" },
+                        { "value": "default" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            opencode_effort(&with_effort, Reasoning::Auto).unwrap(),
+            None
+        );
+        assert_eq!(
+            opencode_effort(&with_effort, Reasoning::High).unwrap(),
+            Some(("effort", "high"))
+        );
+        assert!(opencode_effort(&with_effort, Reasoning::Xhigh).is_err());
+
+        let already_high = json!({
+            "configOptions": [
+                {
+                    "id": "effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low" },
+                        { "value": "high" },
+                        { "value": "default" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            opencode_effort(&already_high, Reasoning::High).unwrap(),
+            None
+        );
+        assert_eq!(
+            opencode_effort(&already_high, Reasoning::Auto).unwrap(),
+            Some(("effort", "default"))
+        );
+
+        let no_effort = json!({
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "local/plain" }
+            ]
+        });
+        assert_eq!(opencode_effort(&no_effort, Reasoning::Auto).unwrap(), None);
+        assert!(opencode_effort(&no_effort, Reasoning::High).is_err());
+    }
+
+    #[tokio::test]
+    async fn opencode_acp_retries_transient_effort_lag_and_blocks_generation_on_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Кратковременное расхождение: первый set_config_option(effort=high) вернул default,
+        //    повторная установка подтвердила high — ход завершается успешно.
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (c_read, mut c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let prompt_calls = Arc::new(AtomicUsize::new(0));
+        let prompt_calls_s = prompt_calls.clone();
+
+        let server = tokio::spawn(async move {
+            let mut s_lines = BufReader::new(s_read).lines();
+            let mut effort_attempts = 0usize;
+            while let Ok(Some(line)) = s_lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}),
+                    "session/new" => json!({
+                        "jsonrpc":"2.0","id":id,"result":{
+                            "sessionId":"ses-1",
+                            "configOptions":[
+                                {"id":"model","category":"model","currentValue":"local/demo","options":[{"value":"local/demo"},{"value":"local/other"}]},
+                                {"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"low"},{"value":"high"},{"value":"default"}]}
+                            ]
+                        }
+                    }),
+                    "session/set_config_option" => {
+                        let cid = req["params"]["configId"].as_str().unwrap();
+                        let val = req["params"]["value"].as_str().unwrap();
+                        let (m_cur, e_cur) = if cid == "model" {
+                            (val, "default")
+                        } else {
+                            effort_attempts += 1;
+                            if effort_attempts == 1 {
+                                ("local/other", "default")
+                            } else {
+                                ("local/other", val)
+                            }
+                        };
+                        json!({
+                            "jsonrpc":"2.0","id":id,"result":{
+                                "configOptions":[
+                                    {"id":"model","category":"model","currentValue":m_cur,"options":[{"value":"local/demo"},{"value":"local/other"}]},
+                                    {"id":"effort","category":"thought_level","currentValue":e_cur,"options":[{"value":"low"},{"value":"high"},{"value":"default"}]}
+                                ]
+                            }
+                        })
+                    }
+                    "session/prompt" => {
+                        prompt_calls_s.fetch_add(1, Ordering::SeqCst);
+                        write_ndjson(
+                            &mut s_write,
+                            &json!({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok-after-retry"}}}}),
+                        )
+                        .await
+                        .unwrap();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                write_ndjson(&mut s_write, &resp).await.unwrap();
+            }
+        });
+
+        let (tx, _rx) = mpsc::channel(32);
+        let mut acc = TurnAccumulator::new(1, &tx);
+        let mut c_lines = BufReader::new(c_read).lines();
+        run_acp_protocol(
+            &mut c_lines,
+            &mut c_write,
+            true,
+            true,
+            "/sandbox",
+            &json!([]),
+            Some("local/other"),
+            Reasoning::High,
+            None,
+            "hello",
+            &mut acc,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(c_lines);
+        drop(c_write);
+        let _ = server.await;
+        assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(acc.final_text, "ok-after-retry");
+
+        // 2. Устойчивый отказ применить модель или effort: session/prompt НЕ вызывается!
+        for fail_mode in ["model_mismatch", "effort_mismatch", "model_error"] {
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let (c_read, mut c_write) = tokio::io::split(client_io);
+            let (s_read, mut s_write) = tokio::io::split(server_io);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_s = calls.clone();
+            let mode = fail_mode.to_string();
+
+            let srv = tokio::spawn(async move {
+                let mut s_lines = BufReader::new(s_read).lines();
+                while let Ok(Some(line)) = s_lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].as_i64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let resp = match method {
+                        "initialize" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                        }
+                        "session/new" => json!({
+                            "jsonrpc":"2.0","id":id,"result":{
+                                "sessionId":"ses-fail",
+                                "configOptions":[
+                                    {"id":"model","category":"model","currentValue":"local/demo","options":[{"value":"local/demo"},{"value":"local/other"}]},
+                                    {"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"high"},{"value":"default"}]}
+                                ]
+                            }
+                        }),
+                        "session/set_config_option" => {
+                            let cid = req["params"]["configId"].as_str().unwrap();
+                            if cid == "model" && mode == "model_error" {
+                                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"model not found"}})
+                            } else if cid == "model" && mode == "model_mismatch" {
+                                json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"local/demo"}]}})
+                            } else {
+                                json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[
+                                    {"id":"model","category":"model","currentValue":"local/other"},
+                                    {"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"high"},{"value":"default"}]}
+                                ]}})
+                            }
+                        }
+                        "session/prompt" => {
+                            calls_s.fetch_add(1, Ordering::SeqCst);
+                            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                        }
+                        other => panic!("unexpected method {other}"),
+                    };
+                    write_ndjson(&mut s_write, &resp).await.unwrap();
+                }
+            });
+
+            let mut acc2 = TurnAccumulator::new(2, &tx);
+            let mut c_lines = BufReader::new(c_read).lines();
+            let err = run_acp_protocol(
+                &mut c_lines,
+                &mut c_write,
+                true,
+                true,
+                "/sandbox",
+                &json!([]),
+                Some("local/other"),
+                Reasoning::High,
+                None,
+                "do not generate",
+                &mut acc2,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            drop(c_lines);
+            drop(c_write);
+            let _ = srv.await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "session/prompt must NOT run on {fail_mode} (err={err})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_discards_replay_and_failed_load_falls_back_with_system_prompt() {
+        // 1. Успешный session/load: пересылаемая история не попадает в final_text, системный промпт не дублируется.
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (c_read, mut c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let captured_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_s = captured_prompt.clone();
+
+        let srv = tokio::spawn(async move {
+            let mut s_lines = BufReader::new(s_read).lines();
+            while let Ok(Some(line)) = s_lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}),
+                    "session/load" => {
+                        write_ndjson(
+                            &mut s_write,
+                            &json!({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OLD_HISTORY"}}}}),
+                        )
+                        .await
+                        .unwrap();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"local/other"}]}})
+                    }
+                    "session/prompt" => {
+                        let txt = req["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                        *cap_s.lock().unwrap() = txt.to_string();
+                        write_ndjson(
+                            &mut s_write,
+                            &json!({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"NEW_REPLY"}}}}),
+                        )
+                        .await
+                        .unwrap();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                write_ndjson(&mut s_write, &resp).await.unwrap();
+            }
+        });
+
+        let (tx, _rx) = mpsc::channel(32);
+        let mut acc = TurnAccumulator::new(1, &tx);
+        let mut c_lines = BufReader::new(c_read).lines();
+        run_acp_protocol(
+            &mut c_lines,
+            &mut c_write,
+            true,
+            true,
+            "/sandbox",
+            &json!([]),
+            Some("local/other"),
+            Reasoning::Auto,
+            Some("ses-existing"),
+            "follow up",
+            &mut acc,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(c_lines);
+        drop(c_write);
+        let _ = srv.await;
+        assert_eq!(acc.final_text, "NEW_REPLY");
+        assert_eq!(*captured_prompt.lock().unwrap(), "follow up");
+
+        // 2. Неудачный session/load: создаётся новая сессия и передаётся SYSTEM_PROMPT_TRANSLATOR.
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (c_read, mut c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let fallback_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let fb_s = fallback_prompt.clone();
+
+        let srv2 = tokio::spawn(async move {
+            let mut s_lines = BufReader::new(s_read).lines();
+            while let Ok(Some(line)) = s_lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}),
+                    "session/load" => {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"session not found"}})
+                    }
+                    "session/new" => json!({
+                        "jsonrpc":"2.0","id":id,"result":{
+                            "sessionId":"ses-fresh",
+                            "configOptions":[{"id":"model","category":"model","currentValue":"local/other"}]
+                        }
+                    }),
+                    "session/prompt" => {
+                        let txt = req["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                        *fb_s.lock().unwrap() = txt.to_string();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                write_ndjson(&mut s_write, &resp).await.unwrap();
+            }
+        });
+
+        let mut acc2 = TurnAccumulator::new(2, &tx);
+        let mut c_lines = BufReader::new(c_read).lines();
+        run_acp_protocol(
+            &mut c_lines,
+            &mut c_write,
+            true,
+            true,
+            "/sandbox",
+            &json!([]),
+            Some("local/other"),
+            Reasoning::Auto,
+            Some("ses-missing"),
+            "fresh prompt",
+            &mut acc2,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(c_lines);
+        drop(c_write);
+        let _ = srv2.await;
+        assert_eq!(acc2.external_session_id.as_deref(), Some("ses-fresh"));
+        let sent = fallback_prompt.lock().unwrap().clone();
+        assert!(sent.contains(SYSTEM_PROMPT_TRANSLATOR));
+        assert!(sent.contains("fresh prompt"));
     }
 }

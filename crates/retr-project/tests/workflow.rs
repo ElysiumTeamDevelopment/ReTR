@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use retr_project::{
-    BibleWritePolicy, CharacterCard, EntryFilter, GlossaryTermInput, MergeScope, ProjectDb,
-    ProjectError, QaAction, QaSuppressionRuleInput, RejectTarget, ReviewStatus, StageEditInput,
+    ensure_lang_db_path, find_existing_db_path_for_lang, has_any_project_db,
+    legacy_project_db_path, project_db_path_for_lang, BibleWritePolicy, CharacterCard, EntryFilter,
+    ExportSkipReason, GlossaryTermInput, MergeScope, ProjectDb, ProjectError, QaAction,
+    QaSuppressionRuleInput, RejectTarget, ReviewStatus, StageEditInput,
 };
 use retr_qa::QaStatus;
 
@@ -379,5 +381,950 @@ translate russian strings:
     assert!(disk.contains("translate russian day1_bbbb2222:\n\n    # \"The rain started pouring.\"\n    \"Хлынул дождь.\""));
     assert!(disk.contains("old \"Save\"\n    new \"Сохранить\""));
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn staged_ids_scope_preserves_accept_rules_and_rejects_only_confirmed() {
+    let dir = temp_dir("staged-ids-safety");
+    let tl_dir = dir.join("tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    std::fs::write(
+        tl_dir.join("day1.rpy"),
+        r#"# day1.rpy:10
+translate russian day1_0001:
+
+    # m "Hello, [player]!"
+    m ""
+
+# day1.rpy:12
+translate russian day1_0002:
+
+    # "The rain started pouring."
+    ""
+
+# day1.rpy:14
+translate russian day1_0003:
+
+    # "Good morning."
+    ""
+
+# day1.rpy:16
+translate russian day1_0004:
+
+    # "Hidden outside selection."
+    ""
+
+translate russian strings:
+
+    # day1.rpy:20
+    old "Save"
+    new ""
+"#,
+    )
+    .unwrap();
+
+    let mut db = ProjectDb::open_in_memory().unwrap();
+    db.import_tl_dir(&tl_dir, None).unwrap();
+    let entries = db.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(entries.len(), 5);
+    let e_stale = entries[0].id;
+    let e_comp = entries[1].id;
+    let e_clean = entries[2].id;
+    let e_hidden = entries[3].id;
+    let e_warn = entries[4].id;
+
+    // 1. Ручная правка на e_stale (rev 1 -> 2), затем устаревший staged (base_rev = 1).
+    db.update_entry_text(e_stale, "Ручной перевод, [player]!", None)
+        .unwrap();
+
+    let run1 = db.start_agent_run("builtin_api", Some("m1"), None).unwrap();
+    let run2 = db.start_agent_run("codex", Some("m2"), None).unwrap();
+
+    let r1 = db
+        .stage_edits(
+            Some(run1),
+            &[
+                StageEditInput {
+                    entry_id: e_stale,
+                    proposed_text: "Устаревшее, [player]!".into(),
+                    expected_rev: Some(1),
+                    reason: None,
+                },
+                StageEditInput {
+                    entry_id: e_comp,
+                    proposed_text: "Пошёл дождь.".into(),
+                    expected_rev: Some(1),
+                    reason: None,
+                },
+                StageEditInput {
+                    entry_id: e_clean,
+                    proposed_text: "Доброе утро.".into(),
+                    expected_rev: Some(1),
+                    reason: None,
+                },
+                StageEditInput {
+                    entry_id: e_warn,
+                    proposed_text: "Сохранить текущую игру прямо сейчас".into(),
+                    expected_rev: Some(1),
+                    reason: None,
+                },
+                StageEditInput {
+                    entry_id: e_hidden,
+                    proposed_text: "Скрытая строка.".into(),
+                    expected_rev: Some(1),
+                    reason: None,
+                },
+            ],
+        )
+        .unwrap();
+    let s_stale = r1.outcomes[0].staged_id;
+    let s_comp1 = r1.outcomes[1].staged_id;
+    let s_clean = r1.outcomes[2].staged_id;
+    let s_warn = r1.outcomes[3].staged_id;
+    let s_hidden = r1.outcomes[4].staged_id;
+    assert_eq!(r1.outcomes[3].qa_status, QaStatus::Warning);
+    assert_eq!(r1.outcomes[2].qa_status, QaStatus::Ok);
+
+    // Конкурирующий кандидат для e_comp из другого запуска.
+    let r2 = db
+        .stage_edits(
+            Some(run2),
+            &[StageEditInput {
+                entry_id: e_comp,
+                proposed_text: "Хлынул ливень.".into(),
+                expected_rev: Some(1),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let s_comp2 = r2.outcomes[0].staged_id;
+
+    // Даже если передать только s_comp1 (без s_comp2), БД обязана увидеть второго pending-кандидата и пропустить!
+    let clean_report = db
+        .accept_scope(
+            &MergeScope::StagedIds {
+                staged_ids: vec![s_stale, s_comp1, s_clean, s_warn],
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(clean_report.accepted_count, 1);
+    assert_eq!(clean_report.skipped_conflicts, 1);
+    assert_eq!(clean_report.skipped_competing, 1);
+    assert_eq!(clean_report.skipped_qa, 1);
+
+    // Повторный вызов по тем же staged_ids — безопасный no-op без двойного применения.
+    let repeat_report = db
+        .accept_scope(
+            &MergeScope::StagedIds {
+                staged_ids: vec![s_stale, s_comp1, s_clean, s_warn],
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(repeat_report.accepted_count, 0);
+
+    // Accept All (clean_only = false) по выборке принимает e_warn (QA warning),
+    // но по-прежнему защищает e_stale (ручная правка) и e_comp (2 кандидата), и не трогает s_hidden!
+    let all_report = db
+        .accept_scope(
+            &MergeScope::StagedIds {
+                staged_ids: vec![s_stale, s_comp1, s_comp2, s_warn],
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(all_report.accepted_count, 1);
+    assert_eq!(all_report.skipped_conflicts, 1);
+    assert_eq!(all_report.skipped_competing, 1);
+
+    let after = db.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(after[0].current_text, "Ручной перевод, [player]!");
+    assert_eq!(after[1].current_text, "");
+    assert_eq!(after[2].current_text, "Доброе утро.");
+    assert_eq!(after[2].review_status, ReviewStatus::Draft);
+    assert_eq!(after[3].current_text, ""); // s_hidden не тронут
+    assert_eq!(after[3].pending_staged.len(), 1);
+    assert_eq!(after[4].current_text, "Сохранить текущую игру прямо сейчас");
+    assert_eq!(after[4].review_status, ReviewStatus::Draft);
+
+    // RejectTarget::StagedIds удаляет только подтверждённые предложения, оставляя новые и невыбранные.
+    let rejected = db
+        .reject_scope(&RejectTarget::StagedIds {
+            staged_ids: vec![s_stale, s_comp1],
+        })
+        .unwrap();
+    assert_eq!(rejected, 2);
+
+    let after_rej = db.query_entries(&EntryFilter::default()).unwrap();
+    assert!(after_rej[0].pending_staged.is_empty());
+    assert_eq!(after_rej[1].pending_staged.len(), 1);
+    assert_eq!(after_rej[1].pending_staged[0].id, s_comp2);
+    assert_eq!(after_rej[3].pending_staged[0].id, s_hidden);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn query_entries_distinguishes_unnamed_scene_from_no_scene_filter() {
+    let dir = temp_dir("unnamed-scene");
+    let tl_dir = dir.join("tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    std::fs::write(
+        tl_dir.join("script.rpy"),
+        r#"translate russian intro_1111:
+
+    # m "Named scene line"
+    m ""
+
+translate russian strings:
+
+    old "Unnamed global string"
+    new ""
+"#,
+    )
+    .unwrap();
+    let ctx_path = dir.join("context.json");
+    std::fs::write(
+        &ctx_path,
+        r#"{
+  "version": 1,
+  "lang": "russian",
+  "characters": [],
+  "entries": {
+    "intro_1111": {
+      "source_file": "script.rpy",
+      "line": 10,
+      "scene_label": "intro",
+      "block_kind": "dialogue",
+      "speaker_tag": "m",
+      "speaker_attrs": [],
+      "stage_directions": []
+    }
+  },
+  "strings": {}
+}"#,
+    )
+    .unwrap();
+
+    let mut db = ProjectDb::open_in_memory().unwrap();
+    db.import_tl_dir(&tl_dir, Some(&ctx_path)).unwrap();
+    let files = db.list_files().unwrap();
+    let file_id = files[0].id;
+
+    // Отсутствие фильтра сцены возвращает обе строки.
+    let all_in_file = db
+        .query_entries(&EntryFilter {
+            file_id: Some(file_id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_in_file.len(), 2);
+
+    // Именованная сцена возвращает только intro.
+    let named = db
+        .query_entries(&EntryFilter {
+            file_id: Some(file_id),
+            scene_label: Some("intro".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].scene_label.as_deref(), Some("intro"));
+
+    // Безымянная сцена (scene_label_is_null = true) возвращает только SQL NULL,
+    // совпадая с областью MergeScope::Scene { file_id, scene_label: None }.
+    let unnamed = db
+        .query_entries(&EntryFilter {
+            file_id: Some(file_id),
+            scene_label: None,
+            scene_label_is_null: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unnamed.len(), 1);
+    assert_eq!(unnamed[0].scene_label, None);
+    assert_eq!(unnamed[0].original_text, "Unnamed global string");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn r1_per_language_file_dbs_isolate_edits_staged_checkpoints_and_tm() {
+    let dir = temp_dir("r1-lang-isolation");
+    let tl_ru = dir.join("game/tl/russian");
+    let tl_es = dir.join("game/tl/spanish");
+    std::fs::create_dir_all(&tl_ru).unwrap();
+    std::fs::create_dir_all(&tl_es).unwrap();
+
+    std::fs::write(
+        tl_ru.join("script.rpy"),
+        r#"translate russian start_aaaa1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate russian start_bbbb2222:
+
+    # m "See you soon."
+    m ""
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tl_es.join("script.rpy"),
+        r#"translate spanish start_aaaa1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate spanish start_bbbb2222:
+
+    # m "See you soon."
+    m ""
+"#,
+    )
+    .unwrap();
+
+    // 1. Импортируем русский, редактируем без экспорта, добавляем staged и checkpoint.
+    let ru_db_path = ensure_lang_db_path(&dir, "russian").unwrap();
+    assert_eq!(ru_db_path, project_db_path_for_lang(&dir, "russian"));
+    {
+        let mut ru_db = ProjectDb::open(&ru_db_path).unwrap();
+        ru_db.set_meta("target_lang", "russian").unwrap();
+        ru_db.import_tl_dir(&tl_ru, None).unwrap();
+        let entries = ru_db.query_entries(&EntryFilter::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        ru_db
+            .update_entry_text(entries[0].id, "Привет, [player]!", None)
+            .unwrap();
+        let run_id = ru_db
+            .start_agent_run("builtin_api", Some("m"), None)
+            .unwrap();
+        ru_db
+            .stage_edits(
+                Some(run_id),
+                &[StageEditInput {
+                    entry_id: entries[1].id,
+                    proposed_text: "До скорого.".into(),
+                    expected_rev: Some(entries[1].rev),
+                    reason: Some("ru draft".into()),
+                }],
+            )
+            .unwrap();
+        let ov = ru_db.overview().unwrap();
+        assert_eq!(ov.dirty_files_count, 1);
+        assert_eq!(ov.pending_staged_count, 1);
+        assert_eq!(
+            ru_db
+                .find_tm_exact("Hello, [player]!")
+                .unwrap()
+                .unwrap()
+                .translated_text,
+            "Привет, [player]!"
+        );
+    }
+
+    // 2. Открываем испанский — полностью изолированная БД.
+    let es_db_path = ensure_lang_db_path(&dir, "spanish").unwrap();
+    assert_ne!(es_db_path, ru_db_path);
+    {
+        let mut es_db = ProjectDb::open(&es_db_path).unwrap();
+        es_db.set_meta("target_lang", "spanish").unwrap();
+        es_db.import_tl_dir(&tl_es, None).unwrap();
+        let es_entries = es_db.query_entries(&EntryFilter::default()).unwrap();
+        assert_eq!(es_entries.len(), 2);
+        assert_eq!(es_entries[0].current_text, "");
+        assert_eq!(es_db.overview().unwrap().dirty_files_count, 0);
+        assert_eq!(es_db.overview().unwrap().pending_staged_count, 0);
+        assert!(es_db.list_checkpoints(10).unwrap().is_empty());
+        // В испанском проекте TM НЕ возвращает русский перевод.
+        assert!(es_db.find_tm_exact("Hello, [player]!").unwrap().is_none());
+    }
+
+    // 3. Возвращаемся в русский — повторно открываем файловую БД.
+    {
+        let ru_db = ProjectDb::open(&ru_db_path).unwrap();
+        let entries = ru_db.query_entries(&EntryFilter::default()).unwrap();
+        assert_eq!(entries[0].current_text, "Привет, [player]!");
+        assert_eq!(ru_db.overview().unwrap().dirty_files_count, 1);
+        assert_eq!(ru_db.overview().unwrap().pending_staged_count, 1);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn r1_legacy_beta1_db_migrates_losslessly_with_wal_and_keeps_original_intact() {
+    let dir = temp_dir("r1-beta1-compat");
+    let tl_ru = dir.join("game/tl/russian");
+    let tl_es = dir.join("game/tl/spanish");
+    std::fs::create_dir_all(&tl_ru).unwrap();
+    std::fs::create_dir_all(&tl_es).unwrap();
+    std::fs::write(
+        tl_ru.join("script.rpy"),
+        "translate russian s_11111111:\n\n    # m \"Hello\"\n    m \"\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tl_es.join("script.rpy"),
+        "translate spanish s_11111111:\n\n    # m \"Hello\"\n    m \"\"\n",
+    )
+    .unwrap();
+
+    // Создаём legacy-БД beta.1 по пути `.retr/project.db` с WAL-правками, Библией и TM.
+    let legacy_path = legacy_project_db_path(&dir);
+    let legacy_db = {
+        let mut db = ProjectDb::open(&legacy_path).unwrap();
+        db.set_meta("game_root", &dir.to_string_lossy()).unwrap();
+        db.set_meta("target_lang", "russian").unwrap();
+        db.import_tl_dir(&tl_ru, None).unwrap();
+        let entries = db.query_entries(&EntryFilter::default()).unwrap();
+        db.update_entry_text(entries[0].id, "Привет из beta.1", None)
+            .unwrap();
+        db.upsert_character(
+            &CharacterCard {
+                tag: "m".into(),
+                original_name: "Mira".into(),
+                translated_name: "Мира".into(),
+                gender: None,
+                speech_style: None,
+                addressing: Default::default(),
+                notes: None,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        // Держим соединение открытым, чтобы в .db-wal гарантированно оставались нечекпоинченные кадры!
+        db
+    };
+
+    assert!(has_any_project_db(&dir));
+    assert_eq!(
+        find_existing_db_path_for_lang(&dir, "russian").as_deref(),
+        Some(legacy_path.as_path())
+    );
+    assert!(find_existing_db_path_for_lang(&dir, "spanish").is_none());
+
+    // Открытие spanish НЕ должно клонировать русскую legacy-БД.
+    let es_path = ensure_lang_db_path(&dir, "spanish").unwrap();
+    {
+        let mut es_db = ProjectDb::open(&es_path).unwrap();
+        es_db.set_meta("target_lang", "spanish").unwrap();
+        es_db.import_tl_dir(&tl_es, None).unwrap();
+        assert_eq!(es_db.overview().unwrap().dirty_files_count, 0);
+        assert!(es_db.get_bible().unwrap().characters.is_empty());
+        assert!(es_db.find_tm_exact("Hello").unwrap().is_none());
+    }
+
+    // Открытие russian выполняет lossless-клонирование (включая WAL) и НЕ удаляет `.retr/project.db`!
+    let ru_path = ensure_lang_db_path(&dir, "russian").unwrap();
+    drop(legacy_db);
+
+    assert!(
+        legacy_path.is_file(),
+        "исходная БД beta.1 не должна удаляться"
+    );
+    assert!(ru_path.is_file());
+    let ru_db = ProjectDb::open(&ru_path).unwrap();
+    let entries = ru_db.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(entries[0].current_text, "Привет из beta.1");
+    assert_eq!(ru_db.overview().unwrap().dirty_files_count, 1);
+    assert_eq!(ru_db.get_bible().unwrap().characters.len(), 1);
+    assert_eq!(
+        ru_db
+            .find_tm_exact("Hello")
+            .unwrap()
+            .unwrap()
+            .translated_text,
+        "Привет из beta.1"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn r1_repeated_import_preserves_dirty_edits_and_reports_disk_conflict() {
+    let dir = temp_dir("r1-reimport");
+    let tl_dir = dir.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    let tl_file = tl_dir.join("script.rpy");
+    std::fs::write(
+        &tl_file,
+        "translate russian s_11111111:\n\n    # m \"Hello\"\n    m \"\"\n",
+    )
+    .unwrap();
+
+    let db_path = project_db_path_for_lang(&dir, "russian");
+    let mut db = ProjectDb::open(&db_path).unwrap();
+    db.import_tl_dir(&tl_dir, None).unwrap();
+    let e0 = db.query_entries(&EntryFilter::default()).unwrap()[0].id;
+    db.update_entry_text(e0, "Локальная правка", None).unwrap();
+    assert_eq!(db.overview().unwrap().dirty_files_count, 1);
+
+    // 1. Повторный импорт при неизменённом файле на диске сохраняет локальную правку и dirty_export.
+    let rep_same = db.import_tl_dir(&tl_dir, None).unwrap();
+    assert!(rep_same.conflicts.is_empty());
+    let after_same = db.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(after_same[0].current_text, "Локальная правка");
+    assert_eq!(db.overview().unwrap().dirty_files_count, 1);
+
+    // 2. Внешняя правка файла на диске одновременно с dirty в БД -> конфликт, локальная правка цела!
+    std::fs::write(
+        &tl_file,
+        "translate russian s_11111111:\n\n    # m \"Hello\"\n    m \"Внешняя правка\"\n",
+    )
+    .unwrap();
+    let rep_conflict = db.import_tl_dir(&tl_dir, None).unwrap();
+    assert_eq!(rep_conflict.conflicts, vec!["script.rpy"]);
+
+    drop(db);
+    let reopened = ProjectDb::open(&db_path).unwrap();
+    let after_conflict = reopened.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(after_conflict[0].current_text, "Локальная правка");
+    assert_eq!(reopened.overview().unwrap().dirty_files_count, 1);
+    assert_eq!(
+        reopened.check_external_modifications(&tl_dir).unwrap(),
+        vec!["script.rpy"]
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn r2_force_export_reports_unmatched_and_ambiguous_keeps_dirty_and_syncs_after_fix() {
+    let dir = temp_dir("r2-export-skipped");
+    let tl_dir = dir.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    let tl_file = tl_dir.join("day1.rpy");
+    let original_disk = r#"# day1.rpy:10
+translate russian day1_aaaa1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate russian strings:
+
+    # day1.rpy:20
+    old "Save"
+    new ""
+"#;
+    std::fs::write(&tl_file, original_disk).unwrap();
+
+    let db_path = project_db_path_for_lang(&dir, "russian");
+    let mut db = ProjectDb::open(&db_path).unwrap();
+    db.import_tl_dir(&tl_dir, None).unwrap();
+    let entries = db.query_entries(&EntryFilter::default()).unwrap();
+    db.update_entry_text(entries[0].id, "Привет, [player]!", None)
+        .unwrap();
+    db.update_entry_text(entries[1].id, "Сохранить", None)
+        .unwrap();
+
+    // 1. Во внешнем редакторе переименовали tl_id первой реплики.
+    std::fs::write(
+        &tl_file,
+        original_disk.replace("day1_aaaa1111", "day1_renamed99"),
+    )
+    .unwrap();
+
+    // Обычный Sync сообщает о конфликте.
+    assert!(matches!(
+        db.export_dirty_files(&tl_dir, false),
+        Err(ProjectError::ExternalFileModified { .. })
+    ));
+
+    // Принудительный Sync честно сообщает о пропущенной реплике и НЕ снимает dirty_export!
+    let rep = db.export_dirty_files(&tl_dir, true).unwrap();
+    assert_eq!(rep.files_exported, 0);
+    assert_eq!(rep.entries_written, 1); // строка Save записалась, но day1_aaaa1111 пропущена!
+    assert_eq!(rep.skipped_entries.len(), 1);
+    assert_eq!(rep.skipped_entries[0].rel_tl_path, "day1.rpy");
+    assert_eq!(
+        rep.skipped_entries[0].tl_id.as_deref(),
+        Some("day1_aaaa1111")
+    );
+    assert_eq!(rep.skipped_entries[0].reason, ExportSkipReason::NotFound);
+    assert_eq!(db.overview().unwrap().dirty_files_count, 1);
+
+    // 2. Дублирование блока с тем же tl_id и строки Save -> неоднозначное совпадение (Ambiguous).
+    let duplicated_disk = r#"translate russian day1_aaaa1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate russian day1_aaaa1111:
+
+    # m "Hello, [player]!"
+    m ""
+
+translate russian strings:
+
+    old "Save"
+    new ""
+
+    old "Save"
+    new ""
+"#;
+    std::fs::write(&tl_file, duplicated_disk).unwrap();
+    let rep_amb = db.export_dirty_files(&tl_dir, true).unwrap();
+    assert_eq!(rep_amb.files_exported, 0);
+    assert_eq!(rep_amb.entries_written, 0);
+    assert_eq!(rep_amb.skipped_entries.len(), 2);
+    assert!(rep_amb
+        .skipped_entries
+        .iter()
+        .all(|s| s.reason == ExportSkipReason::Ambiguous));
+    assert_eq!(db.overview().unwrap().dirty_files_count, 1);
+
+    // 3. После разрешения конфликта (и даже со вставкой постороннего блока сверху!) повторный Sync переносит всё.
+    let resolved_shifted = format!(
+        "translate russian extra_00000000:\n\n    # \"Inserted\"\n    \"\"\n\n{original_disk}"
+    );
+    std::fs::write(&tl_file, &resolved_shifted).unwrap();
+    let rep_ok = db.export_dirty_files(&tl_dir, true).unwrap();
+    assert_eq!(rep_ok.files_exported, 1);
+    assert_eq!(rep_ok.entries_written, 2);
+    assert!(rep_ok.skipped_entries.is_empty());
+    assert_eq!(db.overview().unwrap().dirty_files_count, 0);
+    let disk_after = std::fs::read_to_string(&tl_file).unwrap();
+    assert!(disk_after.contains("m \"Привет, [player]!\""));
+    assert!(disk_after.contains("new \"Сохранить\""));
+
+    // 4. Ноль записей допустим, когда текст уже совпадает на диске (без пропусков).
+    db.update_entry_text(entries[0].id, "Привет, [player]!", None)
+        .unwrap();
+    assert_eq!(db.overview().unwrap().dirty_files_count, 1);
+    let rep_noop = db.export_dirty_files(&tl_dir, false).unwrap();
+    assert_eq!(rep_noop.files_exported, 1);
+    assert_eq!(rep_noop.entries_written, 0);
+    assert!(rep_noop.skipped_entries.is_empty());
+    assert_eq!(db.overview().unwrap().dirty_files_count, 0);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn r3_rollback_refuses_newer_text_or_status_and_syncs_tm_on_normal_rollback() {
+    let dir = temp_dir("r3-rollback-guard");
+    let tl_dir = dir.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+    let tl_file = tl_dir.join("day1.rpy");
+    let initial_disk = r#"translate russian day1_aaaa1111:
+
+    # m "Hello!"
+    m ""
+
+translate russian day1_bbbb2222:
+
+    # m "Goodbye!"
+    m ""
+
+translate russian strings:
+
+    old "Save"
+    new ""
+
+    old "Save"
+    new "Сохранить (база)"
+"#;
+    std::fs::write(&tl_file, initial_disk).unwrap();
+    let initial_bytes = std::fs::read(&tl_file).unwrap();
+
+    let db_path = project_db_path_for_lang(&dir, "russian");
+    let mut db = ProjectDb::open(&db_path).unwrap();
+    db.import_tl_dir(&tl_dir, None).unwrap();
+    let entries = db.query_entries(&EntryFilter::default()).unwrap();
+    let e_text = entries[0].id;
+    let e_status = entries[1].id;
+    let e_save_empty = entries[2].id;
+
+    // 1. Принимаем предложение для e_text, затем вручную правим текст -> откат должен безопасно отказать!
+    let st1 = db
+        .stage_edits(
+            None,
+            &[StageEditInput {
+                entry_id: e_text,
+                proposed_text: "Привет (ИИ)".into(),
+                expected_rev: Some(entries[0].rev),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let cp1 = db
+        .accept_single(st1.outcomes[0].staged_id, None, false)
+        .unwrap()
+        .checkpoint_id
+        .unwrap();
+
+    db.update_entry_text(e_text, "Привет (ручная правка)", None)
+        .unwrap();
+
+    let err_text = db.rollback_checkpoint(cp1).unwrap_err();
+    match err_text {
+        ProjectError::RollbackConflict {
+            checkpoint_id,
+            conflicts,
+        } => {
+            assert_eq!(checkpoint_id, cp1);
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].entry_id, e_text);
+            assert_eq!(conflicts[0].current_text, "Привет (ручная правка)");
+            assert_eq!(conflicts[0].expected_text, "Привет (ИИ)");
+        }
+        other => panic!("ожидался RollbackConflict, получено: {other:?}"),
+    }
+
+    // Повторно открываем файловую БД: ручная правка, TM и сам чекпоинт нетронуты!
+    drop(db);
+    let mut db = ProjectDb::open(&db_path).unwrap();
+    assert_eq!(
+        db.get_entry(e_text).unwrap().current_text,
+        "Привет (ручная правка)"
+    );
+    assert_eq!(
+        db.find_tm_exact("Hello!").unwrap().unwrap().translated_text,
+        "Привет (ручная правка)"
+    );
+    assert!(db.list_checkpoints(20).unwrap().iter().any(|c| c.id == cp1));
+
+    // 2. Принимаем предложение для e_status в draft, затем меняем только статус на approved -> откат отказывает!
+    let st2 = db
+        .stage_edits(
+            None,
+            &[StageEditInput {
+                entry_id: e_status,
+                proposed_text: "Пока!".into(),
+                expected_rev: Some(db.get_entry(e_status).unwrap().rev),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let cp2 = db
+        .accept_single(st2.outcomes[0].staged_id, None, false)
+        .unwrap()
+        .checkpoint_id
+        .unwrap();
+    db.set_entry_review_status(e_status, ReviewStatus::Approved)
+        .unwrap();
+
+    assert!(matches!(
+        db.rollback_checkpoint(cp2),
+        Err(ProjectError::RollbackConflict { .. })
+    ));
+    assert_eq!(
+        db.get_entry(e_status).unwrap().review_status,
+        ReviewStatus::Approved
+    );
+    assert!(db.list_checkpoints(20).unwrap().iter().any(|c| c.id == cp2));
+
+    // 3. Нормальный откат без конфликта: побайтовый цикл export -> rollback -> export и синхронная TM!
+    // Вернём e_text и e_status к исходному виду и экспортируем, чтобы проверить побайтовый цикл для e_save_empty.
+    let e_save_before_rev = db.get_entry(e_save_empty).unwrap().rev;
+    // Для Save уже есть живая вторая строка "Сохранить (база)".
+    assert_eq!(
+        db.find_tm_exact("Save").unwrap().unwrap().translated_text,
+        "Сохранить (база)"
+    );
+    let st3 = db
+        .stage_edits(
+            None,
+            &[StageEditInput {
+                entry_id: e_save_empty,
+                proposed_text: "Сохранить (новый)".into(),
+                expected_rev: Some(e_save_before_rev),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let cp3 = db
+        .accept_single(st3.outcomes[0].staged_id, None, false)
+        .unwrap()
+        .checkpoint_id
+        .unwrap();
+    assert_eq!(
+        db.find_tm_exact("Save").unwrap().unwrap().translated_text,
+        "Сохранить (новый)"
+    );
+    // Откат cp3 восстанавливает e_save_empty в "" и синхронно возвращает TM на живой вариант "Сохранить (база)"!
+    assert_eq!(db.rollback_checkpoint(cp3).unwrap(), 1);
+    assert_eq!(db.get_entry(e_save_empty).unwrap().current_text, "");
+    assert_eq!(
+        db.find_tm_exact("Save").unwrap().unwrap().translated_text,
+        "Сохранить (база)"
+    );
+
+    // Отдельный чистый проект для побайтового цикла export -> rollback -> export и полной очистки TM.
+    let dir2 = temp_dir("r3-byte-cycle");
+    let tl2 = dir2.join("game/tl/russian");
+    std::fs::create_dir_all(&tl2).unwrap();
+    let f2 = tl2.join("day1.rpy");
+    std::fs::write(&f2, &initial_bytes).unwrap();
+    let mut db2 = ProjectDb::open(&project_db_path_for_lang(&dir2, "russian")).unwrap();
+    db2.import_tl_dir(&tl2, None).unwrap();
+    let row0 = db2.query_entries(&EntryFilter::default()).unwrap()[0].clone();
+    let s0 = db2
+        .stage_edits(
+            None,
+            &[StageEditInput {
+                entry_id: row0.id,
+                proposed_text: "Привет!".into(),
+                expected_rev: Some(row0.rev),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let cp_clean = db2
+        .accept_single(s0.outcomes[0].staged_id, None, false)
+        .unwrap()
+        .checkpoint_id
+        .unwrap();
+    db2.export_dirty_files(&tl2, false).unwrap();
+    assert_ne!(std::fs::read(&f2).unwrap(), initial_bytes);
+    assert_eq!(
+        db2.find_tm_exact("Hello!")
+            .unwrap()
+            .unwrap()
+            .translated_text,
+        "Привет!"
+    );
+
+    db2.rollback_checkpoint(cp_clean).unwrap();
+    assert!(db2.find_tm_exact("Hello!").unwrap().is_none());
+    db2.export_dirty_files(&tl2, false).unwrap();
+    assert_eq!(std::fs::read(&f2).unwrap(), initial_bytes);
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
+#[ignore = "R7 synthetic 50k multi-file benchmark"]
+fn r7_50k_synthetic_benchmark() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const FILES: usize = 20;
+    const PER_FILE: usize = 2_500;
+    const TOTAL: usize = FILES * PER_FILE;
+
+    let dir = temp_dir("r7-50k-bench");
+    let tl_dir = dir.join("game/tl/russian");
+    std::fs::create_dir_all(&tl_dir).unwrap();
+
+    for f in 0..FILES {
+        let mut buf = String::with_capacity(PER_FILE * 110);
+        for i in 0..PER_FILE {
+            let _ = writeln!(
+                buf,
+                "translate russian f{f:02}_{i:05}:\n    # s \"Dialogue line {f}-{i} with [player] and some realistic visual novel text.\"\n    s \"\"\n"
+            );
+        }
+        std::fs::write(tl_dir.join(format!("day_{f:02}.rpy")), buf).unwrap();
+    }
+
+    let db_path = project_db_path_for_lang(&dir, "russian");
+    let mut db = ProjectDb::open(&db_path).unwrap();
+
+    let t_import = Instant::now();
+    let imp = db.import_tl_dir(&tl_dir, None).unwrap();
+    let import_ms = t_import.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(imp.entries_inserted, TOTAL);
+
+    let files = db.list_files().unwrap();
+    assert_eq!(files.len(), FILES);
+    let first_file_id = files[0].id;
+
+    // Ставим 500 staged-правок в первом файле (имитация активного батча).
+    let first_rows = db
+        .query_entries(&EntryFilter {
+            file_id: Some(first_file_id),
+            ..Default::default()
+        })
+        .unwrap();
+    let stage_inputs: Vec<StageEditInput> = first_rows
+        .iter()
+        .take(500)
+        .map(|r| StageEditInput {
+            entry_id: r.id,
+            proposed_text: format!("Перевод строки {} для [player].", r.order_index),
+            expected_rev: Some(r.rev),
+            reason: Some("batch #1".into()),
+        })
+        .collect();
+    db.stage_edits(None, &stage_inputs).unwrap();
+
+    let t_state = Instant::now();
+    let ov = db.overview().unwrap();
+    let list_f = db.list_files().unwrap();
+    let ext = db.check_external_modifications(&tl_dir).unwrap();
+    let state_ms = t_state.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(ov.total_entries, TOTAL);
+    assert_eq!(list_f.len(), FILES);
+    assert!(ext.is_empty());
+
+    let t_one = Instant::now();
+    let one_rows = db
+        .query_entries(&EntryFilter {
+            file_id: Some(first_file_id),
+            ..Default::default()
+        })
+        .unwrap();
+    let one_query_ms = t_one.elapsed().as_secs_f64() * 1000.0;
+    let t_one_ser = Instant::now();
+    let one_json = serde_json::to_vec(&one_rows).unwrap();
+    let one_ser_ms = t_one_ser.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(one_rows.len(), PER_FILE);
+
+    let t_all = Instant::now();
+    let all_rows = db.query_entries(&EntryFilter::default()).unwrap();
+    let all_query_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+    let t_all_ser = Instant::now();
+    let all_json = serde_json::to_vec(&all_rows).unwrap();
+    let all_ser_ms = t_all_ser.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(all_rows.len(), TOTAL);
+
+    let t_prev = Instant::now();
+    let prev_rows = db
+        .query_entries(&EntryFilter {
+            only_staged: true,
+            limit: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+    let prev_ms = t_prev.elapsed().as_secs_f64() * 1000.0;
+    let prev_json = serde_json::to_vec(&prev_rows).unwrap();
+    assert_eq!(prev_rows.len(), 6);
+
+    println!("=== R7 50k Synthetic Benchmark (20 files x 2,500 = {TOTAL} entries, 500 staged) ===");
+    println!("import_tl_dir: {:.1} ms", import_ms);
+    println!(
+        "project_state (overview+list_files+sha256): {:.1} ms",
+        state_ms
+    );
+    println!(
+        "one_file (2,500 rows): query={:.1} ms, json_ser={:.1} ms, payload={:.2} MB ({} bytes)",
+        one_query_ms,
+        one_ser_ms,
+        one_json.len() as f64 / (1024.0 * 1024.0),
+        one_json.len()
+    );
+    println!(
+        "whole_project (50,000 rows): query={:.1} ms, json_ser={:.1} ms, payload={:.2} MB ({} bytes)",
+        all_query_ms,
+        all_ser_ms,
+        all_json.len() as f64 / (1024.0 * 1024.0),
+        all_json.len()
+    );
+    println!(
+        "staged_preview (limit=6): query={:.1} ms, payload={:.2} KB ({} bytes)",
+        prev_ms,
+        prev_json.len() as f64 / 1024.0,
+        prev_json.len()
+    );
+
+    drop(db);
     std::fs::remove_dir_all(&dir).ok();
 }

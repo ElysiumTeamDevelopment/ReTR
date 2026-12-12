@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
 use crate::keystore::mask_key_tail;
-use crate::{lock, AppState};
+use crate::{db_scope_key, lock, AppState};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiEndpointInfo {
@@ -93,21 +93,69 @@ fn endpoint_key_name(id: &str) -> String {
     format!("endpoint:{id}")
 }
 
-fn active_db_path_lang_and_tl(state: &AppState) -> Result<(PathBuf, String, PathBuf), AppError> {
+#[derive(Clone, Debug)]
+struct ActiveProjectContext {
+    db_path: PathBuf,
+    game_root: String,
+    target_lang: String,
+    tl_dir: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ScopedAgentEvent<'a> {
+    game_root: &'a str,
+    target_lang: &'a str,
+    #[serde(flatten)]
+    event: &'a AgentEvent,
+}
+
+fn emit_scoped_agent_event<R: Runtime>(
+    app: &AppHandle<R>,
+    game_root: &str,
+    target_lang: &str,
+    ev: &AgentEvent,
+) {
+    let payload = ScopedAgentEvent {
+        game_root,
+        target_lang,
+        event: ev,
+    };
+    let _ = app.emit("agent://event", &payload);
+}
+
+fn ensure_expected_project(
+    proj: &crate::commands::retr::ActiveRetrProject,
+    expected_project_key: Option<&str>,
+) -> Result<(), AppError> {
+    if let Some(expected) = expected_project_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if proj.project_key() != expected {
+            return Err(AppError::Conflict(
+                "активный проект или язык уже переключён — операция отменена для защиты данных"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn active_project_context(
+    state: &AppState,
+    expected_project_key: Option<&str>,
+) -> Result<ActiveProjectContext, AppError> {
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".to_string()))?;
-    Ok((
-        proj.db_path.clone(),
-        proj.target_lang.clone(),
-        proj.tl_dir.clone(),
-    ))
-}
-
-fn active_db_path_and_lang(state: &AppState) -> Result<(PathBuf, String), AppError> {
-    let (db, lang, _) = active_db_path_lang_and_tl(state)?;
-    Ok((db, lang))
+    ensure_expected_project(proj, expected_project_key)?;
+    Ok(ActiveProjectContext {
+        db_path: proj.db_path.clone(),
+        game_root: proj.game_root.to_string_lossy().into_owned(),
+        target_lang: proj.target_lang.clone(),
+        tl_dir: proj.tl_dir.clone(),
+    })
 }
 
 fn resolve_harness_profile(
@@ -1062,11 +1110,13 @@ pub async fn retr_resolve_qa_issue(
     qa_code: String,
     action: QaAction,
     reason: String,
+    expected_project_key: Option<String>,
 ) -> Result<QaResolveResult, AppError> {
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     let resolution = proj
         .db
         .resolve_qa_issue(entry_id, &qa_code, action, &reason, false, None)?;
@@ -1084,11 +1134,13 @@ pub async fn retr_clear_qa_resolution(
     state: State<'_, AppState>,
     entry_id: i64,
     qa_code: String,
+    expected_project_key: Option<String>,
 ) -> Result<EntryRow, AppError> {
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     proj.db.clear_qa_resolution(entry_id, &qa_code)?;
     Ok(proj.db.get_entry(entry_id)?)
 }
@@ -1108,11 +1160,13 @@ pub async fn retr_list_qa_rules(
 pub async fn retr_upsert_qa_rule(
     state: State<'_, AppState>,
     rule: QaSuppressionRuleInput,
+    expected_project_key: Option<String>,
 ) -> Result<QaRuleMutationResult, AppError> {
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     let (saved, checkpoint_id) = proj.db.upsert_qa_rule(&rule, false, None)?;
     Ok(QaRuleMutationResult {
         rule: Some(saved),
@@ -1127,11 +1181,13 @@ pub async fn retr_upsert_qa_rule(
 pub async fn retr_delete_qa_rule(
     state: State<'_, AppState>,
     rule_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<QaRuleMutationResult, AppError> {
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     let checkpoint_id = proj.db.delete_qa_rule(rule_id, false, None)?;
     Ok(QaRuleMutationResult {
         rule: None,
@@ -1162,11 +1218,13 @@ pub async fn retr_create_session(
     driver_kind: Option<String>,
     profile_id: Option<String>,
     model: Option<String>,
+    expected_project_key: Option<String>,
 ) -> Result<ChatSessionRow, AppError> {
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     Ok(proj.db.create_chat_session(
         &title,
         "main",
@@ -1184,11 +1242,13 @@ pub async fn retr_rename_session(
     state: State<'_, AppState>,
     session_id: i64,
     title: String,
+    expected_project_key: Option<String>,
 ) -> Result<ChatSessionRow, AppError> {
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
     Ok(proj.db.rename_chat_session(session_id, &title)?)
 }
 
@@ -1196,14 +1256,17 @@ pub async fn retr_rename_session(
 pub async fn retr_delete_session(
     state: State<'_, AppState>,
     session_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<bool, AppError> {
-    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
-        tok.cancel();
-    }
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
+    let scope_key = (db_scope_key(&proj.db_path), session_id);
+    if let Some(tok) = lock(&state.chat_cancels).remove(&scope_key) {
+        tok.cancel();
+    }
     Ok(proj.db.delete_chat_session(session_id)?)
 }
 
@@ -1252,14 +1315,17 @@ pub async fn retr_delete_chat_message(
     session_id: i64,
     message_id: i64,
     discard_staged: bool,
+    expected_project_key: Option<String>,
 ) -> Result<MessageRewindResult, AppError> {
-    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
-        tok.cancel();
-    }
     let mut guard = lock(&state.retr);
     let proj = guard
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
+    let scope_key = (db_scope_key(&proj.db_path), session_id);
+    if let Some(tok) = lock(&state.chat_cancels).remove(&scope_key) {
+        tok.cancel();
+    }
     Ok(proj
         .db
         .delete_chat_message_from(session_id, message_id, discard_staged)?)
@@ -1281,21 +1347,31 @@ pub async fn retr_edit_chat_message<R: Runtime>(
     harness_id: Option<String>,
     model: Option<String>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<MessageRewindResult, AppError> {
-    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
-        tok.cancel();
-    }
-    let res = {
+    let (res, ctx) = {
         let mut guard = lock(&state.retr);
         let proj = guard
             .as_mut()
             .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
-        proj.db.edit_chat_message_and_rewind(
+        ensure_expected_project(proj, expected_project_key.as_deref())?;
+        let scope_key = (db_scope_key(&proj.db_path), session_id);
+        if let Some(tok) = lock(&state.chat_cancels).remove(&scope_key) {
+            tok.cancel();
+        }
+        let ctx = ActiveProjectContext {
+            db_path: proj.db_path.clone(),
+            game_root: proj.game_root.to_string_lossy().into_owned(),
+            target_lang: proj.target_lang.clone(),
+            tl_dir: proj.tl_dir.clone(),
+        };
+        let res = proj.db.edit_chat_message_and_rewind(
             session_id,
             message_id,
             &new_content,
             discard_staged,
-        )?
+        )?;
+        (res, ctx)
     };
 
     if resend.unwrap_or(true) {
@@ -1305,6 +1381,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
             spawn_harness_chat_turn(
                 &app,
                 &state,
+                ctx,
                 HarnessTurnArgs {
                     session_id,
                     prompt: new_content,
@@ -1324,6 +1401,7 @@ pub async fn retr_edit_chat_message<R: Runtime>(
             spawn_chat_turn(
                 &app,
                 &state,
+                ctx,
                 ChatTurnArgs {
                     session_id,
                     prompt: new_content,
@@ -1358,7 +1436,7 @@ struct ChatTurnArgs {
 /// (API Endpoint ↔ внешний CLI/ACP Harness через слоты `fast`/`strong` или явный override).
 fn build_batch_trigger<R: Runtime>(
     app: &AppHandle<R>,
-    db_path: PathBuf,
+    ctx: ActiveProjectContext,
     session_id: i64,
     parent_target: ExecutionTarget,
 ) -> BatchTriggerFn {
@@ -1375,7 +1453,7 @@ fn build_batch_trigger<R: Runtime>(
         )
         .map_err(|e| e.to_string())?;
 
-        let mut db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+        let mut db = ProjectDb::open(&ctx.db_path).map_err(|e| e.to_string())?;
         let mode = match req.mode.as_deref() {
             Some("pipeline") => BatchMode::Pipeline,
             Some("autonomous_agent") => BatchMode::AutonomousAgent,
@@ -1414,7 +1492,7 @@ fn build_batch_trigger<R: Runtime>(
                 spawn_batch_job_runner(
                     &app_batch,
                     &st,
-                    db_path.clone(),
+                    ctx.clone(),
                     job.id,
                     Some(session_id),
                     target_ep,
@@ -1447,7 +1525,7 @@ fn build_batch_trigger<R: Runtime>(
                 spawn_harness_batch_job_runner(
                     &app_batch,
                     &st,
-                    db_path.clone(),
+                    ctx.clone(),
                     job.id,
                     Some(session_id),
                     target_prof,
@@ -1474,8 +1552,7 @@ fn build_batch_trigger<R: Runtime>(
 #[allow(clippy::too_many_arguments)]
 fn build_subagent_trigger<R: Runtime>(
     app: &AppHandle<R>,
-    db_path: PathBuf,
-    tl_dir: PathBuf,
+    ctx: ActiveProjectContext,
     session_id: i64,
     parent_target: ExecutionTarget,
     run_cfg: AgentRunConfig,
@@ -1523,19 +1600,19 @@ fn build_subagent_trigger<R: Runtime>(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(profile.default_model.trim())
                     .to_string();
-                let ctx = resolve_harness_model_context_limit(profile, &eff);
+                let ctx_lim = resolve_harness_model_context_limit(profile, &eff);
                 (
                     profile.driver_kind.as_str().to_string(),
                     profile.id.clone(),
                     eff,
-                    ctx,
+                    ctx_lim,
                     ("harness_id", profile.id.clone()),
                 )
             }
         };
 
         let child_session = {
-            let db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+            let db = ProjectDb::open(&ctx.db_path).map_err(|e| e.to_string())?;
             let model_opt = (!effective_model.is_empty()).then_some(effective_model.as_str());
             let sess = db
                 .create_chat_session(
@@ -1553,8 +1630,10 @@ fn build_subagent_trigger<R: Runtime>(
             sess
         };
 
-        let _ = app_sub.emit(
-            "agent://event",
+        emit_scoped_agent_event(
+            &app_sub,
+            &ctx.game_root,
+            &ctx.target_lang,
             &AgentEvent::SubagentCreated {
                 parent_session_id: Some(session_id),
                 child_session_id: child_session.id,
@@ -1563,7 +1642,7 @@ fn build_subagent_trigger<R: Runtime>(
         );
 
         // Вложенные субагенты намеренно отключены (без subagent_trigger), чтобы исключить бесконечную рекурсию.
-        let child_mcp = Arc::new(McpService::from_db_path(db_path.clone()));
+        let child_mcp = Arc::new(McpService::from_db_path(ctx.db_path.clone()));
 
         // Независимый канал событий и токен отмены для каждого субагента —
         // фоновый субагент продолжает жить и стримить даже после завершения родительского хода,
@@ -1573,19 +1652,22 @@ fn build_subagent_trigger<R: Runtime>(
         } else {
             cancel_parent_for_sync.child_token()
         };
-        lock(&st.chat_cancels).insert(child_session.id, child_cancel.clone());
+        let cancel_key = (db_scope_key(&ctx.db_path), child_session.id);
+        lock(&st.chat_cancels).insert(cancel_key.clone(), child_cancel.clone());
 
         let (child_tx, mut child_rx) = mpsc::channel::<AgentEvent>(128);
         let app_child_emit = app_sub.clone();
+        let emit_root = ctx.game_root.clone();
+        let emit_lang = ctx.target_lang.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(ev) = child_rx.recv().await {
-                let _ = app_child_emit.emit("agent://event", &ev);
+                emit_scoped_agent_event(&app_child_emit, &emit_root, &emit_lang, &ev);
             }
         });
 
         let child_id = child_session.id;
-        let db_run = db_path.clone();
-        let tl_run = tl_dir.clone();
+        let db_run = ctx.db_path.clone();
+        let tl_run = ctx.tl_dir.clone();
         let task_run = req.task;
         let eff_model_run = effective_model.clone();
         let run_cfg_child = AgentRunConfig {
@@ -1649,7 +1731,7 @@ fn build_subagent_trigger<R: Runtime>(
             tauri::async_runtime::spawn(async move {
                 let _ = fut.await;
                 let st_done = app_bg_done.state::<AppState>();
-                lock(&st_done.chat_cancels).remove(&child_id);
+                lock(&st_done.chat_cancels).remove(&cancel_key);
             });
 
             let mut out = serde_json::json!({
@@ -1670,7 +1752,7 @@ fn build_subagent_trigger<R: Runtime>(
 
         let handle = tokio::runtime::Handle::current();
         let child_result = handle.block_on(fut);
-        lock(&st.chat_cancels).remove(&child_id);
+        lock(&st.chat_cancels).remove(&cancel_key);
         let final_text = child_result.map_err(|e| e.to_string())?;
 
         let mut out = serde_json::json!({
@@ -1691,11 +1773,14 @@ fn build_subagent_trigger<R: Runtime>(
     })
 }
 
-fn build_subagent_cancel<R: Runtime>(app: &AppHandle<R>, db_path: PathBuf) -> SubagentCancelFn {
+fn build_subagent_cancel<R: Runtime>(
+    app: &AppHandle<R>,
+    ctx: ActiveProjectContext,
+) -> SubagentCancelFn {
     let app_cancel = app.clone();
     Arc::new(
         move |target_session_id: i64| -> Result<serde_json::Value, String> {
-            let db = ProjectDb::open(&db_path).map_err(|e| e.to_string())?;
+            let db = ProjectDb::open(&ctx.db_path).map_err(|e| e.to_string())?;
             let sess = db
                 .get_chat_session(target_session_id)
                 .map_err(|e| e.to_string())?;
@@ -1707,7 +1792,8 @@ fn build_subagent_cancel<R: Runtime>(app: &AppHandle<R>, db_path: PathBuf) -> Su
             }
 
             let st = app_cancel.state::<AppState>();
-            let was_running = if let Some(tok) = lock(&st.chat_cancels).remove(&target_session_id) {
+            let cancel_key = (db_scope_key(&ctx.db_path), target_session_id);
+            let was_running = if let Some(tok) = lock(&st.chat_cancels).remove(&cancel_key) {
                 tok.cancel();
                 true
             } else {
@@ -1729,8 +1815,10 @@ fn build_subagent_cancel<R: Runtime>(app: &AppHandle<R>, db_path: PathBuf) -> Su
             };
 
             if was_running || sess.status == "running" {
-                let _ = app_cancel.emit(
-                    "agent://event",
+                emit_scoped_agent_event(
+                    &app_cancel,
+                    &ctx.game_root,
+                    &ctx.target_lang,
                     &AgentEvent::SubagentCancelled {
                         session_id: target_session_id,
                         title: sess.title.clone(),
@@ -1752,6 +1840,7 @@ fn build_subagent_cancel<R: Runtime>(app: &AppHandle<R>, db_path: PathBuf) -> Su
 fn spawn_chat_turn<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
+    ctx: ActiveProjectContext,
     args: ChatTurnArgs,
 ) -> Result<(), AppError> {
     let ChatTurnArgs {
@@ -1764,7 +1853,6 @@ fn spawn_chat_turn<R: Runtime>(
         reuse_user_message_id,
         context_limit,
     } = args;
-    let (db_path, _, tl_dir) = active_db_path_lang_and_tl(state)?;
     let run_cfg = {
         let s = lock(&state.settings).get().clone();
         AgentRunConfig {
@@ -1775,20 +1863,23 @@ fn spawn_chat_turn<R: Runtime>(
         }
     };
 
-    // Отменяем предыдущий незавершённый ход в этой же сессии, если он был.
+    // Отменяем предыдущий незавершённый ход в этой же сессии (в пределах той же БД), если он был.
     let cancel = CancellationToken::new();
+    let cancel_key = (db_scope_key(&ctx.db_path), session_id);
     {
         let mut cancels = lock(&state.chat_cancels);
-        if let Some(prev) = cancels.insert(session_id, cancel.clone()) {
+        if let Some(prev) = cancels.insert(cancel_key.clone(), cancel.clone()) {
             prev.cancel();
         }
     }
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
     let app_emit = app.clone();
+    let emit_root = ctx.game_root.clone();
+    let emit_lang = ctx.target_lang.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let _ = app_emit.emit("agent://event", &ev);
+            emit_scoped_agent_event(&app_emit, &emit_root, &emit_lang, &ev);
         }
     });
 
@@ -1797,26 +1888,26 @@ fn spawn_chat_turn<R: Runtime>(
         api_key: api_key.clone(),
         model_override: model_override.clone(),
     };
-    let trigger = build_batch_trigger(app, db_path.clone(), session_id, parent_target.clone());
+    let trigger = build_batch_trigger(app, ctx.clone(), session_id, parent_target.clone());
     let subagent_trigger = build_subagent_trigger(
         app,
-        db_path.clone(),
-        tl_dir,
+        ctx.clone(),
         session_id,
         parent_target,
         run_cfg.clone(),
         cancel.clone(),
     );
 
-    let subagent_cancel = build_subagent_cancel(app, db_path.clone());
+    let subagent_cancel = build_subagent_cancel(app, ctx.clone());
 
     let mcp = Arc::new(
-        McpService::from_db_path(db_path.clone())
+        McpService::from_db_path(ctx.db_path.clone())
             .with_batch_trigger(trigger)
             .with_subagent_trigger(subagent_trigger)
             .with_subagent_cancel(subagent_cancel),
     );
     let app_done = app.clone();
+    let db_path = ctx.db_path;
     tauri::async_runtime::spawn(async move {
         let _ = BuiltinApiDriver::run_chat_turn_with_config(
             &db_path,
@@ -1834,7 +1925,7 @@ fn spawn_chat_turn<R: Runtime>(
         )
         .await;
         let st = app_done.state::<AppState>();
-        lock(&st.chat_cancels).remove(&session_id);
+        lock(&st.chat_cancels).remove(&cancel_key);
     });
     Ok(())
 }
@@ -1853,6 +1944,7 @@ struct HarnessTurnArgs {
 fn spawn_harness_chat_turn<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
+    ctx: ActiveProjectContext,
     args: HarnessTurnArgs,
 ) -> Result<(), AppError> {
     let HarnessTurnArgs {
@@ -1865,7 +1957,6 @@ fn spawn_harness_chat_turn<R: Runtime>(
         attachments,
         reuse_user_message_id,
     } = args;
-    let (db_path, _, tl_dir) = active_db_path_lang_and_tl(state)?;
     let run_cfg = {
         let s = lock(&state.settings).get().clone();
         AgentRunConfig {
@@ -1877,18 +1968,21 @@ fn spawn_harness_chat_turn<R: Runtime>(
     };
 
     let cancel = CancellationToken::new();
+    let cancel_key = (db_scope_key(&ctx.db_path), session_id);
     {
         let mut cancels = lock(&state.chat_cancels);
-        if let Some(prev) = cancels.insert(session_id, cancel.clone()) {
+        if let Some(prev) = cancels.insert(cancel_key.clone(), cancel.clone()) {
             prev.cancel();
         }
     }
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
     let app_emit = app.clone();
+    let emit_root = ctx.game_root.clone();
+    let emit_lang = ctx.target_lang.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let _ = app_emit.emit("agent://event", &ev);
+            emit_scoped_agent_event(&app_emit, &emit_root, &emit_lang, &ev);
         }
     });
 
@@ -1897,27 +1991,27 @@ fn spawn_harness_chat_turn<R: Runtime>(
         model_override: model_override.clone(),
         reasoning: reasoning_override.unwrap_or(profile.reasoning),
     };
-    let batch_trigger =
-        build_batch_trigger(app, db_path.clone(), session_id, parent_target.clone());
+    let batch_trigger = build_batch_trigger(app, ctx.clone(), session_id, parent_target.clone());
     let subagent_trigger = build_subagent_trigger(
         app,
-        db_path.clone(),
-        tl_dir.clone(),
+        ctx.clone(),
         session_id,
         parent_target,
         run_cfg,
         cancel.clone(),
     );
 
-    let subagent_cancel = build_subagent_cancel(app, db_path.clone());
+    let subagent_cancel = build_subagent_cancel(app, ctx.clone());
 
     let mcp = Arc::new(
-        McpService::from_db_path(db_path.clone())
+        McpService::from_db_path(ctx.db_path.clone())
             .with_batch_trigger(batch_trigger)
             .with_subagent_trigger(subagent_trigger)
             .with_subagent_cancel(subagent_cancel),
     );
     let app_done = app.clone();
+    let db_path = ctx.db_path;
+    let tl_dir = ctx.tl_dir;
     tauri::async_runtime::spawn(async move {
         let _ = ExternalHarnessRunner::run_chat_turn(
             &db_path,
@@ -1936,7 +2030,7 @@ fn spawn_harness_chat_turn<R: Runtime>(
         )
         .await;
         let st = app_done.state::<AppState>();
-        lock(&st.chat_cancels).remove(&session_id);
+        lock(&st.chat_cancels).remove(&cancel_key);
     });
     Ok(())
 }
@@ -1954,16 +2048,19 @@ pub async fn retr_agent_send<R: Runtime>(
     attachments: Option<Vec<EntryAttachment>>,
     context_limit: Option<i64>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<(), AppError> {
     if prompt.trim().is_empty() {
         return Err(AppError::Validation("empty prompt".into()));
     }
+    let ctx = active_project_context(&state, expected_project_key.as_deref())?;
     if let Some(profile) =
         resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
     {
         return spawn_harness_chat_turn(
             &app,
             &state,
+            ctx,
             HarnessTurnArgs {
                 session_id,
                 prompt,
@@ -1983,6 +2080,7 @@ pub async fn retr_agent_send<R: Runtime>(
     spawn_chat_turn(
         &app,
         &state,
+        ctx,
         ChatTurnArgs {
             session_id,
             prompt,
@@ -2009,19 +2107,29 @@ pub async fn retr_agent_retry<R: Runtime>(
     model: Option<String>,
     context_limit: Option<i64>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<(), AppError> {
-    let last_user = {
+    let (last_user, ctx) = {
         let guard = lock(&state.retr);
         let proj = guard
             .as_ref()
             .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        ensure_expected_project(proj, expected_project_key.as_deref())?;
         let msgs = proj.db.list_chat_messages(session_id)?;
-        msgs.into_iter()
+        let last = msgs
+            .into_iter()
             .rev()
             .find(|m| m.role == "user")
             .ok_or_else(|| {
                 AppError::NotFound("в этой сессии нет сообщения для повторной отправки".into())
-            })?
+            })?;
+        let ctx = ActiveProjectContext {
+            db_path: proj.db_path.clone(),
+            game_root: proj.game_root.to_string_lossy().into_owned(),
+            target_lang: proj.target_lang.clone(),
+            tl_dir: proj.tl_dir.clone(),
+        };
+        (last, ctx)
     };
     if let Some(profile) =
         resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
@@ -2029,6 +2137,7 @@ pub async fn retr_agent_retry<R: Runtime>(
         return spawn_harness_chat_turn(
             &app,
             &state,
+            ctx,
             HarnessTurnArgs {
                 session_id,
                 prompt: last_user.content,
@@ -2048,6 +2157,7 @@ pub async fn retr_agent_retry<R: Runtime>(
     spawn_chat_turn(
         &app,
         &state,
+        ctx,
         ChatTurnArgs {
             session_id,
             prompt: last_user.content,
@@ -2070,17 +2180,20 @@ pub async fn retr_agent_compact_session<R: Runtime>(
     session_id: i64,
     endpoint_id: Option<String>,
     model: Option<String>,
+    expected_project_key: Option<String>,
 ) -> Result<String, AppError> {
-    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let ctx = active_project_context(&state, expected_project_key.as_deref())?;
     let (ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
     let app_emit = app.clone();
+    let emit_root = ctx.game_root.clone();
+    let emit_lang = ctx.target_lang.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let _ = app_emit.emit("agent://event", &ev);
+            emit_scoped_agent_event(&app_emit, &emit_root, &emit_lang, &ev);
         }
     });
-    BuiltinApiDriver::compact_session(&db_path, ep, key, model, session_id, 6, Some(tx))
+    BuiltinApiDriver::compact_session(&ctx.db_path, ep, key, model, session_id, 6, Some(tx))
         .await
         .map_err(|e| match e {
             retr_agent::AgentError::Ai(ai) => AppError::from(ai),
@@ -2093,8 +2206,11 @@ pub async fn retr_agent_compact_session<R: Runtime>(
 pub async fn retr_agent_cancel(
     state: State<'_, AppState>,
     session_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<bool, AppError> {
-    if let Some(tok) = lock(&state.chat_cancels).remove(&session_id) {
+    let ctx = active_project_context(&state, expected_project_key.as_deref())?;
+    let cancel_key = (db_scope_key(&ctx.db_path), session_id);
+    if let Some(tok) = lock(&state.chat_cancels).remove(&cancel_key) {
         tok.cancel();
         return Ok(true);
     }
@@ -2111,15 +2227,17 @@ pub async fn retr_agent_build_bible<R: Runtime>(
     harness_id: Option<String>,
     model: Option<String>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<(), AppError> {
-    let (_, target_lang) = active_db_path_and_lang(&state)?;
-    let prompt = build_bible_prompt(&target_lang);
+    let ctx = active_project_context(&state, expected_project_key.as_deref())?;
+    let prompt = build_bible_prompt(&ctx.target_lang);
     if let Some(profile) =
         resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
     {
         return spawn_harness_chat_turn(
             &app,
             &state,
+            ctx,
             HarnessTurnArgs {
                 session_id,
                 prompt,
@@ -2139,6 +2257,7 @@ pub async fn retr_agent_build_bible<R: Runtime>(
     spawn_chat_turn(
         &app,
         &state,
+        ctx,
         ChatTurnArgs {
             session_id,
             prompt,
@@ -2160,14 +2279,15 @@ pub async fn retr_agent_inline_edit(
     endpoint_id: Option<String>,
     model: Option<String>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<InlineEditResult, AppError> {
-    let (db_path, _) = active_db_path_and_lang(&state)?;
+    let ctx = active_project_context(&state, expected_project_key.as_deref())?;
     let (mut ep, key) = resolve_endpoint_and_key(&state, endpoint_id.as_deref())?;
     if let Some(r) = reasoning {
         ep.reasoning = r;
     }
     let report = BuiltinApiDriver::run_inline_edit(
-        &db_path,
+        &ctx.db_path,
         ep,
         key,
         InlineEditRequest {
@@ -2183,13 +2303,8 @@ pub async fn retr_agent_inline_edit(
         other => AppError::Internal(other.to_string()),
     })?;
 
-    let overview = {
-        let guard = lock(&state.retr);
-        let proj = guard
-            .as_ref()
-            .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
-        proj.db.overview()?
-    };
+    // Читаем overview именно из той БД, в которую записали inline-edit (независимо от переключения активного проекта).
+    let overview = ProjectDb::open(&ctx.db_path)?.overview()?;
     Ok(InlineEditResult { report, overview })
 }
 
@@ -2199,7 +2314,7 @@ pub async fn retr_agent_inline_edit(
 fn spawn_batch_job_runner<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
-    db_path: PathBuf,
+    ctx: ActiveProjectContext,
     job_id: i64,
     parent_session_id: Option<i64>,
     endpoint: ApiEndpoint,
@@ -2207,22 +2322,26 @@ fn spawn_batch_job_runner<R: Runtime>(
     model_override: Option<String>,
 ) {
     let cancel = CancellationToken::new();
+    let cancel_key = (db_scope_key(&ctx.db_path), job_id);
     {
         let mut cancels = lock(&state.batch_cancels);
-        if let Some(prev) = cancels.insert(job_id, cancel.clone()) {
+        if let Some(prev) = cancels.insert(cancel_key.clone(), cancel.clone()) {
             prev.cancel();
         }
     }
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
     let app_emit = app.clone();
+    let emit_root = ctx.game_root.clone();
+    let emit_lang = ctx.target_lang.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let _ = app_emit.emit("agent://event", &ev);
+            emit_scoped_agent_event(&app_emit, &emit_root, &emit_lang, &ev);
         }
     });
 
     let app_done = app.clone();
+    let db_path = ctx.db_path;
     tauri::async_runtime::spawn(async move {
         let _ = BatchEngine::run_job(
             &db_path,
@@ -2236,7 +2355,7 @@ fn spawn_batch_job_runner<R: Runtime>(
         )
         .await;
         let st = app_done.state::<AppState>();
-        lock(&st.batch_cancels).remove(&job_id);
+        lock(&st.batch_cancels).remove(&cancel_key);
     });
 }
 
@@ -2244,7 +2363,7 @@ fn spawn_batch_job_runner<R: Runtime>(
 fn spawn_harness_batch_job_runner<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
-    db_path: PathBuf,
+    ctx: ActiveProjectContext,
     job_id: i64,
     parent_session_id: Option<i64>,
     profile: HarnessProfile,
@@ -2252,22 +2371,26 @@ fn spawn_harness_batch_job_runner<R: Runtime>(
     reasoning: Reasoning,
 ) {
     let cancel = CancellationToken::new();
+    let cancel_key = (db_scope_key(&ctx.db_path), job_id);
     {
         let mut cancels = lock(&state.batch_cancels);
-        if let Some(prev) = cancels.insert(job_id, cancel.clone()) {
+        if let Some(prev) = cancels.insert(cancel_key.clone(), cancel.clone()) {
             prev.cancel();
         }
     }
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(128);
     let app_emit = app.clone();
+    let emit_root = ctx.game_root.clone();
+    let emit_lang = ctx.target_lang.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let _ = app_emit.emit("agent://event", &ev);
+            emit_scoped_agent_event(&app_emit, &emit_root, &emit_lang, &ev);
         }
     });
 
     let app_done = app.clone();
+    let db_path = ctx.db_path;
     tauri::async_runtime::spawn(async move {
         let _ = BatchEngine::run_job_with_harness(
             &db_path,
@@ -2281,7 +2404,7 @@ fn spawn_harness_batch_job_runner<R: Runtime>(
         )
         .await;
         let st = app_done.state::<AppState>();
-        lock(&st.batch_cancels).remove(&job_id);
+        lock(&st.batch_cancels).remove(&cancel_key);
     });
 }
 
@@ -2291,6 +2414,13 @@ pub async fn retr_batch_list(state: State<'_, AppState>) -> Result<Vec<BatchJobS
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    let scope_key = db_scope_key(&proj.db_path);
+    let active_ids: std::collections::HashSet<i64> = lock(&state.batch_cancels)
+        .keys()
+        .filter(|(k, _)| k == &scope_key)
+        .map(|(_, id)| *id)
+        .collect();
+    let _ = proj.db.recover_interrupted_batches(&active_ids);
     Ok(proj.db.list_batch_jobs(20)?)
 }
 
@@ -2305,8 +2435,8 @@ pub async fn retr_batch_start<R: Runtime>(
     model: Option<String>,
     parent_session_id: Option<i64>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<BatchJobSummary, AppError> {
-    let (db_path, _) = active_db_path_and_lang(&state)?;
     if let Some(profile) =
         resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
     {
@@ -2317,25 +2447,33 @@ pub async fn retr_batch_start<R: Runtime>(
                 Some(profile.default_model.as_str())
             },
         );
-        let job = {
+        let (job, ctx) = {
             let mut guard = lock(&state.retr);
             let proj = guard
                 .as_mut()
                 .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
-            BatchEngine::create_job(
+            ensure_expected_project(proj, expected_project_key.as_deref())?;
+            let ctx = ActiveProjectContext {
+                db_path: proj.db_path.clone(),
+                game_root: proj.game_root.to_string_lossy().into_owned(),
+                target_lang: proj.target_lang.clone(),
+                tl_dir: proj.tl_dir.clone(),
+            };
+            let job = BatchEngine::create_job(
                 &mut proj.db,
                 profile.driver_kind.as_str(),
                 Some(&profile.id),
                 eff_model,
                 &config,
             )
-            .map_err(|e| AppError::Validation(e.to_string()))?
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+            (job, ctx)
         };
         let eff_reasoning = reasoning.unwrap_or(profile.reasoning);
         spawn_harness_batch_job_runner(
             &app,
             &state,
-            db_path,
+            ctx,
             job.id,
             parent_session_id,
             profile,
@@ -2349,31 +2487,30 @@ pub async fn retr_batch_start<R: Runtime>(
     if let Some(r) = reasoning {
         ep.reasoning = r;
     }
-    let job = {
+    let (job, ctx) = {
         let mut guard = lock(&state.retr);
         let proj = guard
             .as_mut()
             .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
-        BatchEngine::create_job(
+        ensure_expected_project(proj, expected_project_key.as_deref())?;
+        let ctx = ActiveProjectContext {
+            db_path: proj.db_path.clone(),
+            game_root: proj.game_root.to_string_lossy().into_owned(),
+            target_lang: proj.target_lang.clone(),
+            tl_dir: proj.tl_dir.clone(),
+        };
+        let job = BatchEngine::create_job(
             &mut proj.db,
             "builtin_api",
             Some(&ep.id),
             model.as_deref().or(Some(&ep.default_model)),
             &config,
         )
-        .map_err(|e| AppError::Validation(e.to_string()))?
+        .map_err(|e| AppError::Validation(e.to_string()))?;
+        (job, ctx)
     };
 
-    spawn_batch_job_runner(
-        &app,
-        &state,
-        db_path,
-        job.id,
-        parent_session_id,
-        ep,
-        key,
-        model,
-    );
+    spawn_batch_job_runner(&app, &state, ctx, job.id, parent_session_id, ep, key, model);
     Ok(job)
 }
 
@@ -2381,14 +2518,17 @@ pub async fn retr_batch_start<R: Runtime>(
 pub async fn retr_batch_pause(
     state: State<'_, AppState>,
     job_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<BatchJobSummary, AppError> {
-    if let Some(tok) = lock(&state.batch_cancels).remove(&job_id) {
-        tok.cancel();
-    }
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
+    let cancel_key = (db_scope_key(&proj.db_path), job_id);
+    if let Some(tok) = lock(&state.batch_cancels).remove(&cancel_key) {
+        tok.cancel();
+    }
     proj.db.update_batch_job_status(job_id, "paused")?;
     Ok(proj.db.get_batch_job(job_id)?)
 }
@@ -2404,24 +2544,32 @@ pub async fn retr_batch_resume<R: Runtime>(
     model: Option<String>,
     parent_session_id: Option<i64>,
     reasoning: Option<Reasoning>,
+    expected_project_key: Option<String>,
 ) -> Result<BatchJobSummary, AppError> {
-    let (db_path, _) = active_db_path_and_lang(&state)?;
     if let Some(profile) =
         resolve_harness_profile(&state, harness_id.as_deref(), endpoint_id.as_deref())
     {
-        let job = {
+        let (job, ctx) = {
             let guard = lock(&state.retr);
             let proj = guard
                 .as_ref()
                 .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+            ensure_expected_project(proj, expected_project_key.as_deref())?;
+            let ctx = ActiveProjectContext {
+                db_path: proj.db_path.clone(),
+                game_root: proj.game_root.to_string_lossy().into_owned(),
+                target_lang: proj.target_lang.clone(),
+                tl_dir: proj.tl_dir.clone(),
+            };
             proj.db.update_batch_job_status(job_id, "running")?;
-            proj.db.get_batch_job(job_id)?
+            let job = proj.db.get_batch_job(job_id)?;
+            (job, ctx)
         };
         let eff_reasoning = reasoning.unwrap_or(profile.reasoning);
         spawn_harness_batch_job_runner(
             &app,
             &state,
-            db_path,
+            ctx,
             job_id,
             parent_session_id,
             profile,
@@ -2435,24 +2583,23 @@ pub async fn retr_batch_resume<R: Runtime>(
     if let Some(r) = reasoning {
         ep.reasoning = r;
     }
-    let job = {
+    let (job, ctx) = {
         let guard = lock(&state.retr);
         let proj = guard
             .as_ref()
             .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+        ensure_expected_project(proj, expected_project_key.as_deref())?;
+        let ctx = ActiveProjectContext {
+            db_path: proj.db_path.clone(),
+            game_root: proj.game_root.to_string_lossy().into_owned(),
+            target_lang: proj.target_lang.clone(),
+            tl_dir: proj.tl_dir.clone(),
+        };
         proj.db.update_batch_job_status(job_id, "running")?;
-        proj.db.get_batch_job(job_id)?
+        let job = proj.db.get_batch_job(job_id)?;
+        (job, ctx)
     };
-    spawn_batch_job_runner(
-        &app,
-        &state,
-        db_path,
-        job_id,
-        parent_session_id,
-        ep,
-        key,
-        model,
-    );
+    spawn_batch_job_runner(&app, &state, ctx, job_id, parent_session_id, ep, key, model);
     Ok(job)
 }
 
@@ -2460,14 +2607,17 @@ pub async fn retr_batch_resume<R: Runtime>(
 pub async fn retr_batch_cancel(
     state: State<'_, AppState>,
     job_id: i64,
+    expected_project_key: Option<String>,
 ) -> Result<BatchJobSummary, AppError> {
-    if let Some(tok) = lock(&state.batch_cancels).remove(&job_id) {
-        tok.cancel();
-    }
     let guard = lock(&state.retr);
     let proj = guard
         .as_ref()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
+    ensure_expected_project(proj, expected_project_key.as_deref())?;
+    let cancel_key = (db_scope_key(&proj.db_path), job_id);
+    if let Some(tok) = lock(&state.batch_cancels).remove(&cancel_key) {
+        tok.cancel();
+    }
     proj.db.update_batch_job_status(job_id, "cancelled")?;
     Ok(proj.db.get_batch_job(job_id)?)
 }

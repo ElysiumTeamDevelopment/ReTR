@@ -1,4 +1,5 @@
-import { useEffect, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
+import { useDialogKeys } from "./useDialogKeys";
 import { useTranslation } from "react-i18next";
 
 export interface ModalProps {
@@ -11,14 +12,8 @@ export interface ModalProps {
 
 export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
   const { t } = useTranslation();
-  useEffect(() => {
-    if (!onClose) return;
-    function onKey(e: KeyboardEvent): void {
-      if (e.key === "Escape") onClose?.();
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const ref = useRef<HTMLDivElement>(null);
+  useDialogKeys(ref, onClose);
 
   return (
     <div
@@ -29,6 +24,7 @@ export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
     >
       <div
         className={wide ? "modal modal-wide" : "modal"}
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={title}

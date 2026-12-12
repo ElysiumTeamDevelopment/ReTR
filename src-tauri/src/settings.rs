@@ -79,11 +79,13 @@ pub struct Settings {
     pub request_delay_ms: u32,
     pub batch_delay_ms: u32,
     pub allow_empty_strings: bool,
-    /// Тема интерфейса: `"graphite"` (по умолчанию), `"obsidian"`, `"light"`, `"system"`.
+    /// Carbon, Index, Obsidian или системная тема. Старые имена разрешает фронтенд.
     pub theme: String,
+    pub ui_animations: bool,
     /// Плотность интерфейса: `"comfortable"` (по умолчанию) или `"compact"`.
     pub ui_density: String,
-    /// Вариант расцветки логотипа Concept D: `"d1"`..`"d6"` (по умолчанию `"d6"`).
+    /// Вариант значка приложения: `"auto"` (по теме) или `"carbon"` / `"index"` / `"obsidian"`.
+    /// Старые значения `"d1"`..`"d6"` трактуются как `"auto"`.
     pub logo_variant: String,
     pub ui_language: String,
     /// Максимум шагов вызова инструментов за один ход агента (`0` = без лимита).
@@ -140,9 +142,10 @@ impl Default for Settings {
             request_delay_ms: 1000,
             batch_delay_ms: 100,
             allow_empty_strings: true,
-            theme: "graphite".into(),
+            theme: "carbon".into(),
+            ui_animations: true,
             ui_density: "comfortable".into(),
-            logo_variant: "d6".into(),
+            logo_variant: "auto".into(),
             ui_language: "system".into(),
             agent_max_tool_turns: 200,
             auto_compact_enabled: true,

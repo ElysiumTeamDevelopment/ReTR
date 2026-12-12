@@ -9,6 +9,7 @@
 //! - импорт `game/tl/<lang>/*.rpy` + `.retr/cache/context.json` и lossless `export_tl`.
 
 pub mod bible;
+pub mod db_path;
 pub mod error;
 pub mod export;
 pub mod import;
@@ -26,6 +27,11 @@ use retr_qa::{BlockKind, QaIssue, QaStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+pub use db_path::{
+    detect_saved_target_lang, ensure_lang_db_path, find_existing_db_path_for_lang,
+    has_any_project_db, last_lang_marker_path, legacy_project_db_path, normalize_lang_slug,
+    peek_db_target_lang, project_db_path_for_lang, read_last_lang, write_last_lang,
+};
 pub use error::{ProjectError, Result};
 pub use model::*;
 
@@ -313,7 +319,9 @@ impl ProjectDb {
             values.push(fid.into());
             clauses.push(format!("e.file_id = ?{}", values.len()));
         }
-        if let Some(ref sc) = filter.scene_label {
+        if filter.scene_label_is_null {
+            clauses.push("e.scene_label IS NULL".to_string());
+        } else if let Some(ref sc) = filter.scene_label {
             values.push(sc.clone().into());
             clauses.push(format!("e.scene_label = ?{}", values.len()));
         }
@@ -741,19 +749,24 @@ translate russian strings:
         let ext = db.check_external_modifications(&tl_dir).unwrap();
         assert_eq!(ext, vec!["script.rpy"]);
 
-        // Откат чекпоинта восстанавливает entries[0] в исходное untranslated состояние!
+        // До отката TM содержит принятый перевод.
+        let tm_before = db
+            .find_tm_exact("Good morning, [player]!")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tm_before.translated_text, "Доброе утро, [player]!");
+
+        // Откат чекпоинта восстанавливает entries[0] в исходное untranslated состояние
+        // и синхронно очищает устаревшую запись в TM!
         let rolled = db.rollback_checkpoint(cp_id).unwrap();
         assert_eq!(rolled, 1);
         let after_rb = db.query_entries(&EntryFilter::default()).unwrap();
         assert_eq!(after_rb[0].current_text, "");
         assert_eq!(after_rb[0].review_status, ReviewStatus::Untranslated);
-
-        // Проверяем TM lookup.
-        let tm = db
+        assert!(db
             .find_tm_exact("Good morning, [player]!")
             .unwrap()
-            .unwrap();
-        assert_eq!(tm.translated_text, "Доброе утро, [player]!");
+            .is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }

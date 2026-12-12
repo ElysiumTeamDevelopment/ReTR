@@ -1,8 +1,12 @@
 //! Импорт `game/tl/<lang>/**/*.rpy` + `.retr/cache/context.json` в SQLite (RETR_ARCH §3.1, §4).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use retr_qa::{lint_entry, BlockKind, GlossaryTerm, QaInput, QaStatus};
+use retr_qa::{
+    lint_entry_with_rules, BlockKind, GlossaryTerm, QaInput, QaRuleContext, QaStatus,
+    QaSuppressionRule,
+};
 use rpy_core::{Document, ItemKind, Mode, ParseOptions};
 use rusqlite::{params, OptionalExtension};
 
@@ -71,10 +75,28 @@ fn infer_scene_label_from_tl_id(tl_id: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug)]
+struct ExistingEntryRow {
+    id: i64,
+    order_index: i64,
+    tl_id: Option<String>,
+    original_text: String,
+    current_text: String,
+    review_status: String,
+    rev: i64,
+}
+
 impl ProjectDb {
     /// Импортирует все `.rpy` из `tl_dir` и (если передан) связывает их с `context.json`.
-    /// Безопасно идемпотентен: не затирает существующие `approved`/`bookmarked`/`staged_edits`,
-    /// и пропускает файлы с неизменившимся `disk_sha256` (если не изменился контекст).
+    /// Безопасно идемпотентен:
+    /// - если `disk_sha256` файла не изменился, не трогает локальные правки (`current_text`,
+    ///   `review_status`, `rev`, `dirty_export`, `staged_edits`), при наличии `context.json`
+    ///   дополняет только отсутствующие метаданные контекста;
+    /// - если файл одновременно имеет несинхронизированные локальные правки (`dirty_export != 0`)
+    ///   и внешние изменения на диске (`old_sha != disk_sha`), сохраняет локальные правки
+    ///   и фиксирует путь в `report.conflicts`;
+    /// - если на диске изменился чистый (`dirty_export = 0`) файл, обновляет его без потери
+    ///   существующих статусов неизменённых строк (в том числе при сдвиге `order_index`).
     pub fn import_tl_dir(
         &mut self,
         tl_dir: &Path,
@@ -117,6 +139,11 @@ impl ProjectDb {
             .iter()
             .map(GlossaryTerm::from)
             .collect();
+        let rules: Vec<QaSuppressionRule> = self
+            .list_qa_rules()?
+            .iter()
+            .map(QaSuppressionRule::from)
+            .collect();
 
         let rpy_files = collect_tl_rpy_files(tl_dir);
         report.files_scanned = rpy_files.len();
@@ -124,46 +151,392 @@ impl ProjectDb {
         let parse_opts = ParseOptions {
             allow_empty_strings: true,
         };
+        let has_context_data = !context.entries.is_empty() || !context.strings.is_empty();
 
         for rpy_path in rpy_files {
             let bytes = std::fs::read(&rpy_path)?;
             let disk_sha = sha256_bytes(&bytes);
             let rel_tl = to_rel_posix(tl_dir, &rpy_path);
 
-            let raw_text = String::from_utf8_lossy(&bytes);
-            let doc = Document::from_text(&raw_text, Mode::Translate, parse_opts.clone());
-
             let tx = self.conn.transaction()?;
 
-            let existing_file: Option<(i64, String)> = tx
+            let existing_file: Option<(i64, String, i64)> = tx
                 .query_row(
-                    "SELECT id, disk_sha256 FROM files WHERE rel_tl_path = ?1",
+                    "SELECT id, disk_sha256, dirty_export FROM files WHERE rel_tl_path = ?1",
                     [&rel_tl],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
 
-            let file_id = match existing_file {
-                Some((id, old_sha)) => {
-                    if old_sha != disk_sha {
-                        tx.execute(
-                            "UPDATE files SET disk_sha256 = ?1, dirty_export = 0, updated_at = ?2 WHERE id = ?3",
-                            params![disk_sha, now, id],
-                        )?;
-                        report.files_updated += 1;
+            if let Some((file_id, old_sha, dirty_export)) = existing_file {
+                if old_sha == disk_sha {
+                    // Файл на диске не изменился: не затираем локальные правки, статусы и dirty_export!
+                    // При наличии context.json безопасно дополняем только отсутствующий контекст.
+                    if has_context_data {
+                        let existing_meta: Vec<(i64, Option<String>, String)> = {
+                            let mut stmt = tx.prepare(
+                                "SELECT id, tl_id, original_text FROM entries WHERE file_id = ?1",
+                            )?;
+                            let rows = stmt
+                                .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            rows
+                        };
+                        let mut updated_source_rpy: Option<String> = None;
+                        for (entry_id, tl_id, original_text) in existing_meta {
+                            let ctx_match = tl_id
+                                .as_deref()
+                                .and_then(|id| context.entries.get(id))
+                                .or_else(|| {
+                                    if tl_id.is_none() {
+                                        context.strings.get(&original_text)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(ctx) = ctx_match {
+                                if updated_source_rpy.is_none() {
+                                    if let Some(sf) = ctx.source_file.as_ref() {
+                                        updated_source_rpy = Some(sf.clone());
+                                    }
+                                }
+                                let ctx_json = serde_json::to_string(ctx)?;
+                                tx.execute(
+                                    "UPDATE entries
+                                     SET scene_label = COALESCE(scene_label, ?1),
+                                         speaker_tag = COALESCE(speaker_tag, ?2),
+                                         context_json = COALESCE(context_json, ?3)
+                                     WHERE id = ?4",
+                                    params![ctx.scene_label, ctx.speaker_tag, ctx_json, entry_id],
+                                )?;
+                            }
+                        }
+                        if let Some(sf) = updated_source_rpy {
+                            tx.execute(
+                                "UPDATE files SET source_rpy_path = ?1 WHERE id = ?2",
+                                params![sf, file_id],
+                            )?;
+                        }
+                        tx.commit()?;
                     }
-                    id
+                    continue;
                 }
-                None => {
-                    tx.execute(
-                        "INSERT INTO files (rel_tl_path, source_rpy_path, disk_sha256, dirty_export, updated_at)
-                         VALUES (?1, ?2, ?3, 0, ?4)",
-                        params![rel_tl, rel_tl, disk_sha, now],
+
+                if dirty_export != 0 {
+                    // Одновременные несинхронизированные правки в БД и внешнее изменение на диске:
+                    // сохраняем локальные правки и возвращаем конфликт.
+                    report.conflicts.push(rel_tl);
+                    continue;
+                }
+
+                // Чистый файл изменился на диске — обновляем хэш и синхронизируем строки.
+                tx.execute(
+                    "UPDATE files SET disk_sha256 = ?1, dirty_export = 0, updated_at = ?2 WHERE id = ?3",
+                    params![disk_sha, now, file_id],
+                )?;
+                report.files_updated += 1;
+
+                let raw_text = String::from_utf8_lossy(&bytes);
+                let doc = Document::from_text(&raw_text, Mode::Translate, parse_opts.clone());
+
+                let existing_rows: Vec<ExistingEntryRow> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, order_index, tl_id, original_text, current_text, review_status, rev
+                         FROM entries WHERE file_id = ?1 ORDER BY order_index ASC",
                     )?;
-                    report.files_updated += 1;
-                    tx.last_insert_rowid()
+                    let rows = stmt
+                        .query_map([file_id], |r| {
+                            Ok(ExistingEntryRow {
+                                id: r.get(0)?,
+                                order_index: r.get(1)?,
+                                tl_id: r.get(2)?,
+                                original_text: r.get(3)?,
+                                current_text: r.get(4)?,
+                                review_status: r.get(5)?,
+                                rev: r.get(6)?,
+                            })
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+
+                // Индексируем существующие строки для устойчивого сопоставления при сдвиге блоков.
+                let mut by_tl_id: HashMap<String, Vec<usize>> = HashMap::new();
+                let mut by_str_orig: HashMap<String, Vec<usize>> = HashMap::new();
+                for (idx, row) in existing_rows.iter().enumerate() {
+                    if let Some(ref tid) = row.tl_id {
+                        by_tl_id.entry(tid.clone()).or_default().push(idx);
+                    } else {
+                        by_str_orig
+                            .entry(row.original_text.clone())
+                            .or_default()
+                            .push(idx);
+                    }
                 }
-            };
+                let mut used_existing = vec![false; existing_rows.len()];
+                let mut tl_cursor: HashMap<String, usize> = HashMap::new();
+                let mut str_cursor: HashMap<String, usize> = HashMap::new();
+
+                let mut matched_existing: Vec<Option<usize>> = Vec::with_capacity(doc.items.len());
+                for item in &doc.items {
+                    let tl_id = match item.context.translate_id.as_deref() {
+                        Some("strings") | None => None,
+                        Some(id) => Some(id.to_string()),
+                    };
+                    let original_text = item
+                        .original
+                        .as_ref()
+                        .map(|o| o.text.clone())
+                        .unwrap_or_default();
+
+                    let found = if let Some(ref tid) = tl_id {
+                        let cursor = tl_cursor.entry(tid.clone()).or_insert(0);
+                        let mut pick = None;
+                        if let Some(list) = by_tl_id.get(tid) {
+                            while *cursor < list.len() {
+                                let idx = list[*cursor];
+                                *cursor += 1;
+                                if !used_existing[idx] {
+                                    used_existing[idx] = true;
+                                    pick = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        pick
+                    } else {
+                        let cursor = str_cursor.entry(original_text.clone()).or_insert(0);
+                        let mut pick = None;
+                        if let Some(list) = by_str_orig.get(&original_text) {
+                            while *cursor < list.len() {
+                                let idx = list[*cursor];
+                                *cursor += 1;
+                                if !used_existing[idx] {
+                                    used_existing[idx] = true;
+                                    pick = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        pick
+                    };
+                    matched_existing.push(found);
+                }
+
+                // Смещаем order_index обновляемых строк во временный отрицательный диапазон,
+                // чтобы исключить конфликт UNIQUE(file_id, tl_id, order_index) при сдвиге блоков.
+                let needs_reindex =
+                    matched_existing
+                        .iter()
+                        .enumerate()
+                        .any(|(new_ord, opt)| match opt {
+                            Some(ex_idx) => existing_rows[*ex_idx].order_index != new_ord as i64,
+                            None => false,
+                        });
+                if needs_reindex {
+                    for row in &existing_rows {
+                        tx.execute(
+                            "UPDATE entries SET order_index = ?1 WHERE id = ?2",
+                            params![-row.id - 1, row.id],
+                        )?;
+                    }
+                }
+
+                let mut updated_source_rpy: Option<String> = None;
+
+                for (order_idx, item) in doc.items.iter().enumerate() {
+                    let order_index = order_idx as i64;
+                    let tl_id = match item.context.translate_id.as_deref() {
+                        Some("strings") | None => None,
+                        Some(id) => Some(id.to_string()),
+                    };
+                    let original_text = item
+                        .original
+                        .as_ref()
+                        .map(|o| o.text.clone())
+                        .unwrap_or_default();
+                    let current_text = item.text.clone();
+
+                    let ctx_match = tl_id
+                        .as_deref()
+                        .and_then(|id| context.entries.get(id))
+                        .or_else(|| {
+                            if tl_id.is_none() {
+                                context.strings.get(&original_text)
+                            } else {
+                                None
+                            }
+                        });
+
+                    if updated_source_rpy.is_none() {
+                        if let Some(sf) = ctx_match.and_then(|c| c.source_file.as_ref()) {
+                            updated_source_rpy = Some(sf.clone());
+                        }
+                    }
+
+                    let block_kind = match ctx_match.and_then(|c| c.block_kind.as_deref()) {
+                        Some(k) => BlockKind::parse(k),
+                        None => match item.kind {
+                            ItemKind::Dialogue => BlockKind::Dialogue,
+                            ItemKind::Narration => BlockKind::Narration,
+                            ItemKind::Choice => BlockKind::Choice,
+                            _ => BlockKind::String,
+                        },
+                    };
+
+                    let scene_label = ctx_match
+                        .and_then(|c| c.scene_label.clone())
+                        .or_else(|| tl_id.as_deref().and_then(infer_scene_label_from_tl_id));
+
+                    let speaker_tag = item
+                        .char_tag
+                        .clone()
+                        .or_else(|| ctx_match.and_then(|c| c.speaker_tag.clone()));
+
+                    let context_json = ctx_match.map(serde_json::to_string).transpose()?;
+
+                    let existing_entry = matched_existing[order_idx].map(|i| &existing_rows[i]);
+
+                    let review_status = match existing_entry {
+                        Some(ex) if ex.current_text == current_text => {
+                            ReviewStatus::parse(&ex.review_status)
+                        }
+                        _ => {
+                            if current_text.trim().is_empty() {
+                                ReviewStatus::Untranslated
+                            } else {
+                                ReviewStatus::Draft
+                            }
+                        }
+                    };
+
+                    let qa = lint_entry_with_rules(
+                        &QaInput {
+                            original_text: &original_text,
+                            translated_text: &current_text,
+                            block_kind,
+                            glossary: &glossary,
+                            allow_empty: review_status == ReviewStatus::Untranslated,
+                        },
+                        &QaRuleContext {
+                            file_rel_path: Some(&rel_tl),
+                            scene_label: scene_label.as_deref(),
+                            speaker_tag: speaker_tag.as_deref(),
+                            block_kind: Some(block_kind),
+                        },
+                        &rules,
+                        &[],
+                    );
+                    let qa_json = serde_json::to_string(&qa.issues)?;
+
+                    match existing_entry {
+                        Some(ex) => {
+                            let new_rev = if ex.current_text != current_text {
+                                ex.rev + 1
+                            } else {
+                                ex.rev
+                            };
+                            tx.execute(
+                                "UPDATE entries
+                                 SET order_index = ?1,
+                                     block_kind = ?2,
+                                     scene_label = COALESCE(?3, scene_label),
+                                     speaker_tag = COALESCE(?4, speaker_tag),
+                                     original_text = ?5,
+                                     current_text = ?6,
+                                     rev = ?7,
+                                     context_json = COALESCE(?8, context_json),
+                                     review_status = ?9,
+                                     qa_status = ?10,
+                                     qa_json = ?11,
+                                     updated_at = ?12
+                                 WHERE id = ?13",
+                                params![
+                                    order_index,
+                                    block_kind.as_str(),
+                                    scene_label,
+                                    speaker_tag,
+                                    original_text,
+                                    current_text,
+                                    new_rev,
+                                    context_json,
+                                    review_status.as_str(),
+                                    qa.status.as_str(),
+                                    qa_json,
+                                    now,
+                                    ex.id
+                                ],
+                            )?;
+                            report.entries_updated += 1;
+                        }
+                        None => {
+                            tx.execute(
+                                "INSERT INTO entries (
+                                    file_id, order_index, tl_id, block_kind, scene_label, speaker_tag,
+                                    original_text, current_text, rev, context_json, review_status,
+                                    qa_status, qa_json, bookmarked, updated_at
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, 0, ?13)",
+                                params![
+                                    file_id,
+                                    order_index,
+                                    tl_id,
+                                    block_kind.as_str(),
+                                    scene_label,
+                                    speaker_tag,
+                                    original_text,
+                                    current_text,
+                                    context_json,
+                                    review_status.as_str(),
+                                    qa.status.as_str(),
+                                    qa_json,
+                                    now
+                                ],
+                            )?;
+                            report.entries_inserted += 1;
+                        }
+                    }
+
+                    if !original_text.trim().is_empty()
+                        && !current_text.trim().is_empty()
+                        && qa.status != QaStatus::Error
+                    {
+                        let norm = normalize_tm_key(&original_text);
+                        if !norm.is_empty() {
+                            tx.execute(
+                                "INSERT INTO tm_entries (normalized_orig, original_text, translated_text, hits, updated_at)
+                                 VALUES (?1, ?2, ?3, 1, ?4)
+                                 ON CONFLICT(normalized_orig) DO UPDATE SET
+                                     translated_text = excluded.translated_text,
+                                     hits = tm_entries.hits + 1,
+                                     updated_at = excluded.updated_at",
+                                params![norm, original_text, current_text, now],
+                            )?;
+                        }
+                    }
+                }
+
+                if let Some(sf) = updated_source_rpy {
+                    tx.execute(
+                        "UPDATE files SET source_rpy_path = ?1 WHERE id = ?2",
+                        params![sf, file_id],
+                    )?;
+                }
+
+                tx.commit()?;
+                continue;
+            }
+
+            // Новый файл в БД.
+            let raw_text = String::from_utf8_lossy(&bytes);
+            let doc = Document::from_text(&raw_text, Mode::Translate, parse_opts.clone());
+
+            tx.execute(
+                "INSERT INTO files (rel_tl_path, source_rpy_path, disk_sha256, dirty_export, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![rel_tl, rel_tl, disk_sha, now],
+            )?;
+            report.files_updated += 1;
+            let file_id = tx.last_insert_rowid();
 
             let mut updated_source_rpy: Option<String> = None;
 
@@ -180,7 +553,6 @@ impl ProjectDb {
                     .unwrap_or_default();
                 let current_text = item.text.clone();
 
-                // Связываем с context.json (сначала по tl_id, для strings — по original_text).
                 let ctx_match = tl_id
                     .as_deref()
                     .and_then(|id| context.entries.get(id))
@@ -219,114 +591,55 @@ impl ProjectDb {
 
                 let context_json = ctx_match.map(serde_json::to_string).transpose()?;
 
-                // Проверяем, есть ли уже эта строка в БД.
-                let existing_entry: Option<(i64, String, String, i64)> =
-                    if let Some(ref tid) = tl_id {
-                        tx.query_row(
-                            "SELECT id, current_text, review_status, rev FROM entries
-                         WHERE file_id = ?1 AND tl_id = ?2 AND order_index = ?3",
-                            params![file_id, tid, order_index],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()?
-                    } else {
-                        tx.query_row(
-                            "SELECT id, current_text, review_status, rev FROM entries
-                         WHERE file_id = ?1 AND tl_id IS NULL AND order_index = ?2",
-                            params![file_id, order_index],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()?
-                    };
-
-                let review_status = match &existing_entry {
-                    Some((_, old_text, old_status, _)) if old_text == &current_text => {
-                        ReviewStatus::parse(old_status)
-                    }
-                    _ => {
-                        if current_text.trim().is_empty() {
-                            ReviewStatus::Untranslated
-                        } else {
-                            ReviewStatus::Draft
-                        }
-                    }
+                let review_status = if current_text.trim().is_empty() {
+                    ReviewStatus::Untranslated
+                } else {
+                    ReviewStatus::Draft
                 };
 
-                let qa = lint_entry(&QaInput {
-                    original_text: &original_text,
-                    translated_text: &current_text,
-                    block_kind,
-                    glossary: &glossary,
-                    allow_empty: review_status == ReviewStatus::Untranslated,
-                });
+                let qa = lint_entry_with_rules(
+                    &QaInput {
+                        original_text: &original_text,
+                        translated_text: &current_text,
+                        block_kind,
+                        glossary: &glossary,
+                        allow_empty: review_status == ReviewStatus::Untranslated,
+                    },
+                    &QaRuleContext {
+                        file_rel_path: Some(&rel_tl),
+                        scene_label: scene_label.as_deref(),
+                        speaker_tag: speaker_tag.as_deref(),
+                        block_kind: Some(block_kind),
+                    },
+                    &rules,
+                    &[],
+                );
                 let qa_json = serde_json::to_string(&qa.issues)?;
 
-                match existing_entry {
-                    Some((entry_id, old_text, _, old_rev)) => {
-                        let new_rev = if old_text != current_text {
-                            old_rev + 1
-                        } else {
-                            old_rev
-                        };
-                        tx.execute(
-                            "UPDATE entries
-                             SET block_kind = ?1,
-                                 scene_label = COALESCE(?2, scene_label),
-                                 speaker_tag = COALESCE(?3, speaker_tag),
-                                 original_text = ?4,
-                                 current_text = ?5,
-                                 rev = ?6,
-                                 context_json = COALESCE(?7, context_json),
-                                 review_status = ?8,
-                                 qa_status = ?9,
-                                 qa_json = ?10,
-                                 updated_at = ?11
-                             WHERE id = ?12",
-                            params![
-                                block_kind.as_str(),
-                                scene_label,
-                                speaker_tag,
-                                original_text,
-                                current_text,
-                                new_rev,
-                                context_json,
-                                review_status.as_str(),
-                                qa.status.as_str(),
-                                qa_json,
-                                now,
-                                entry_id
-                            ],
-                        )?;
-                        report.entries_updated += 1;
-                    }
-                    None => {
-                        tx.execute(
-                            "INSERT INTO entries (
-                                file_id, order_index, tl_id, block_kind, scene_label, speaker_tag,
-                                original_text, current_text, rev, context_json, review_status,
-                                qa_status, qa_json, bookmarked, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, 0, ?13)",
-                            params![
-                                file_id,
-                                order_index,
-                                tl_id,
-                                block_kind.as_str(),
-                                scene_label,
-                                speaker_tag,
-                                original_text,
-                                current_text,
-                                context_json,
-                                review_status.as_str(),
-                                qa.status.as_str(),
-                                qa_json,
-                                now
-                            ],
-                        )?;
-                        report.entries_inserted += 1;
-                    }
-                }
+                tx.execute(
+                    "INSERT INTO entries (
+                        file_id, order_index, tl_id, block_kind, scene_label, speaker_tag,
+                        original_text, current_text, rev, context_json, review_status,
+                        qa_status, qa_json, bookmarked, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, 0, ?13)",
+                    params![
+                        file_id,
+                        order_index,
+                        tl_id,
+                        block_kind.as_str(),
+                        scene_label,
+                        speaker_tag,
+                        original_text,
+                        current_text,
+                        context_json,
+                        review_status.as_str(),
+                        qa.status.as_str(),
+                        qa_json,
+                        now
+                    ],
+                )?;
+                report.entries_inserted += 1;
 
-                // Подпитываем Translation Memory для уже переведённых и технически чистых строк.
                 if !original_text.trim().is_empty()
                     && !current_text.trim().is_empty()
                     && qa.status != QaStatus::Error

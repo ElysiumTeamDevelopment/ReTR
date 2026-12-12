@@ -1,6 +1,8 @@
 /** Типизированные обёртки invoke (RETR_ARCH). Аргументы — snake_case, как в Rust. */
 
 import { invoke } from "@tauri-apps/api/core";
+import { getActiveProjectKeyForIpc, setActiveProjectKeyForIpc } from "./projectScope";
+export { setActiveProjectKeyForIpc };
 import type {
   AboutOk,
   ApiEndpoint,
@@ -8,6 +10,7 @@ import type {
   BatchConfig,
   BatchJobSummary,
   BibleMutationResult,
+  BibleSaveBatch,
   BibleSnapshot,
   BibleWritePolicy,
   CharacterCard,
@@ -27,6 +30,7 @@ import type {
   HarnessQuotaInfo,
   HarnessesListOk,
   InlineEditResult,
+  LogoVariant,
   MergeActionResult,
   MergeScope,
   MessageRewindPreview,
@@ -84,9 +88,23 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
+function callScoped<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  const key = getActiveProjectKeyForIpc();
+  if (key) {
+    return call<T>(cmd, { ...args, expected_project_key: key });
+  }
+  return call<T>(cmd, args);
+}
+
 export const api = {
   appAbout: () => call<AboutOk>("app_about"),
   appExit: () => call<void>("app_exit"),
+  appSetUnsavedState: (unsavedDrafts: number, pendingSaves: number) =>
+    call<void>("app_set_unsaved_state", {
+      unsaved_drafts: unsavedDrafts,
+      pending_saves: pendingSaves,
+    }),
+  appSetWindowIcon: (variant: LogoVariant) => call<void>("app_set_window_icon", { variant }),
 
   settingsGet: () => call<SettingsOk>("settings_get"),
   settingsSet: (patch: Partial<Settings>) => call<SettingsOk>("settings_set", { patch }),
@@ -115,58 +133,60 @@ export const api = {
   retrSearchEntries: (query: string, limit = 200) =>
     call<EntryRow[]>("retr_search_entries", { query, limit }),
   retrUpdateEntry: (entryId: number, newText: string, reviewStatus?: ReviewStatus | null) =>
-    call<UpdateEntryResult>("retr_update_entry", {
+    callScoped<UpdateEntryResult>("retr_update_entry", {
       entry_id: entryId,
       new_text: newText,
       review_status: reviewStatus ?? null,
     }),
   retrSetBookmarked: (entryId: number, bookmarked: boolean) =>
-    call<EntryRow>("retr_set_bookmarked", { entry_id: entryId, bookmarked }),
+    callScoped<EntryRow>("retr_set_bookmarked", { entry_id: entryId, bookmarked }),
   retrSetReviewStatus: (entryId: number, reviewStatus: ReviewStatus) =>
-    call<UpdateEntryResult>("retr_set_review_status", {
+    callScoped<UpdateEntryResult>("retr_set_review_status", {
       entry_id: entryId,
       review_status: reviewStatus,
     }),
   retrApproveEntries: (entryIds: number[]) =>
-    call<ProjectOverview>("retr_approve_entries", { entry_ids: entryIds }),
+    callScoped<ProjectOverview>("retr_approve_entries", { entry_ids: entryIds }),
   retrStageEdits: (
     edits: StageEditInput[],
     meta?: { driverKind?: string; model?: string; summary?: string },
   ) =>
-    call<StageEditsReport>("retr_stage_edits", {
+    callScoped<StageEditsReport>("retr_stage_edits", {
       edits,
       driver_kind: meta?.driverKind ?? null,
       model: meta?.model ?? null,
       summary: meta?.summary ?? null,
     }),
   retrAcceptSingle: (stagedId: number, overrideText?: string | null, markApproved = false) =>
-    call<MergeActionResult>("retr_accept_single", {
+    callScoped<MergeActionResult>("retr_accept_single", {
       staged_id: stagedId,
       override_text: overrideText ?? null,
       mark_approved: markApproved,
     }),
   retrAcceptScope: (scope: MergeScope, cleanOnly: boolean) =>
-    call<MergeActionResult>("retr_accept_scope", { scope, clean_only: cleanOnly }),
-  retrRejectScope: (target: RejectTarget) => call<number>("retr_reject_scope", { target }),
+    callScoped<MergeActionResult>("retr_accept_scope", { scope, clean_only: cleanOnly }),
+  retrRejectScope: (target: RejectTarget) => callScoped<number>("retr_reject_scope", { target }),
   retrListCheckpoints: (limit = 40) => call<CheckpointRow[]>("retr_list_checkpoints", { limit }),
   retrRollbackCheckpoint: (checkpointId: number) =>
-    call<RollbackResult>("retr_rollback_checkpoint", { checkpoint_id: checkpointId }),
+    callScoped<RollbackResult>("retr_rollback_checkpoint", { checkpoint_id: checkpointId }),
   retrGetBible: () => call<BibleSnapshot>("retr_get_bible"),
   retrUpdateStyleRules: (rulesMd: string) =>
-    call<BibleMutationResult>("retr_update_style_rules", { rules_md: rulesMd }),
+    callScoped<BibleMutationResult>("retr_update_style_rules", { rules_md: rulesMd }),
   retrSetBibleWritePolicy: (policy: BibleWritePolicy) =>
-    call<BibleSnapshot>("retr_set_bible_write_policy", { policy }),
+    callScoped<BibleSnapshot>("retr_set_bible_write_policy", { policy }),
   retrUpsertCharacter: (card: CharacterCard) =>
-    call<BibleMutationResult>("retr_upsert_character", { card }),
+    callScoped<BibleMutationResult>("retr_upsert_character", { card }),
   retrDeleteCharacter: (tag: string) =>
-    call<BibleMutationResult>("retr_delete_character", { tag }),
+    callScoped<BibleMutationResult>("retr_delete_character", { tag }),
   retrUpsertGlossaryTerm: (term: GlossaryTermInput) =>
-    call<BibleMutationResult>("retr_upsert_glossary_term", { term }),
+    callScoped<BibleMutationResult>("retr_upsert_glossary_term", { term }),
   retrDeleteGlossaryTerm: (sourceTerm: string) =>
-    call<BibleMutationResult>("retr_delete_glossary_term", { source_term: sourceTerm }),
-  retrRecomputeQa: () => call<ProjectOverview>("retr_recompute_qa"),
+    callScoped<BibleMutationResult>("retr_delete_glossary_term", { source_term: sourceTerm }),
+  retrSaveBibleBatch: (batch: BibleSaveBatch) =>
+    callScoped<BibleMutationResult>("retr_save_bible_batch", { batch }),
+  retrRecomputeQa: () => callScoped<ProjectOverview>("retr_recompute_qa", {}),
   retrExportTl: (forceOverwriteExternal = false) =>
-    call<ExportTlResult>("retr_export_tl", {
+    callScoped<ExportTlResult>("retr_export_tl", {
       force_overwrite_external: forceOverwriteExternal,
     }),
   retrFindTmExact: (originalText: string) =>
@@ -232,35 +252,35 @@ export const api = {
   retrHarnessAuthLogout: (id: string) => call<HarnessAuthInfo>("retr_harness_auth_logout", { id }),
 
   retrResolveQaIssue: (entryId: number, qaCode: string, action: QaAction, reason: string) =>
-    call<QaResolveResult>("retr_resolve_qa_issue", {
+    callScoped<QaResolveResult>("retr_resolve_qa_issue", {
       entry_id: entryId,
       qa_code: qaCode,
       action,
       reason,
     }),
   retrClearQaResolution: (entryId: number, qaCode: string) =>
-    call<EntryRow>("retr_clear_qa_resolution", { entry_id: entryId, qa_code: qaCode }),
+    callScoped<EntryRow>("retr_clear_qa_resolution", { entry_id: entryId, qa_code: qaCode }),
   retrListQaRules: () => call<QaSuppressionRuleRow[]>("retr_list_qa_rules"),
   retrUpsertQaRule: (rule: QaSuppressionRuleInput) =>
-    call<QaRuleMutationResult>("retr_upsert_qa_rule", { rule }),
+    callScoped<QaRuleMutationResult>("retr_upsert_qa_rule", { rule }),
   retrDeleteQaRule: (ruleId: number) =>
-    call<QaRuleMutationResult>("retr_delete_qa_rule", { rule_id: ruleId }),
+    callScoped<QaRuleMutationResult>("retr_delete_qa_rule", { rule_id: ruleId }),
 
   retrListSessions: () => call<ChatSessionRow[]>("retr_list_sessions"),
   retrCreateSession: (
     title: string,
     opts?: { driverKind?: string; profileId?: string | null; model?: string | null },
   ) =>
-    call<ChatSessionRow>("retr_create_session", {
+    callScoped<ChatSessionRow>("retr_create_session", {
       title,
       driver_kind: opts?.driverKind ?? "builtin_api",
       profile_id: opts?.profileId ?? null,
       model: opts?.model ?? null,
     }),
   retrRenameSession: (sessionId: number, title: string) =>
-    call<ChatSessionRow>("retr_rename_session", { session_id: sessionId, title }),
+    callScoped<ChatSessionRow>("retr_rename_session", { session_id: sessionId, title }),
   retrDeleteSession: (sessionId: number) =>
-    call<boolean>("retr_delete_session", { session_id: sessionId }),
+    callScoped<boolean>("retr_delete_session", { session_id: sessionId }),
   retrListMessages: (sessionId: number) =>
     call<ChatMessageRow[]>("retr_list_messages", { session_id: sessionId }),
   retrPreviewMessageRewind: (sessionId: number, messageId: number, mode: "edit" | "delete") =>
@@ -270,7 +290,7 @@ export const api = {
       mode,
     }),
   retrDeleteChatMessage: (sessionId: number, messageId: number, discardStaged: boolean) =>
-    call<MessageRewindResult>("retr_delete_chat_message", {
+    callScoped<MessageRewindResult>("retr_delete_chat_message", {
       session_id: sessionId,
       message_id: messageId,
       discard_staged: discardStaged,
@@ -288,7 +308,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<MessageRewindResult>("retr_edit_chat_message", {
+    callScoped<MessageRewindResult>("retr_edit_chat_message", {
       session_id: sessionId,
       message_id: messageId,
       new_content: newContent,
@@ -312,7 +332,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<void>("retr_agent_send", {
+    callScoped<void>("retr_agent_send", {
       session_id: sessionId,
       prompt,
       endpoint_id: opts?.endpointId ?? null,
@@ -332,7 +352,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<void>("retr_agent_retry", {
+    callScoped<void>("retr_agent_retry", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       harness_id: opts?.harnessId ?? null,
@@ -344,13 +364,13 @@ export const api = {
     sessionId: number,
     opts?: { endpointId?: string | null; model?: string | null },
   ) =>
-    call<string>("retr_agent_compact_session", {
+    callScoped<string>("retr_agent_compact_session", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       model: opts?.model ?? null,
     }),
   retrAgentCancel: (sessionId: number) =>
-    call<boolean>("retr_agent_cancel", { session_id: sessionId }),
+    callScoped<boolean>("retr_agent_cancel", { session_id: sessionId }),
   retrAgentBuildBible: (
     sessionId: number,
     opts?: {
@@ -360,7 +380,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<void>("retr_agent_build_bible", {
+    callScoped<void>("retr_agent_build_bible", {
       session_id: sessionId,
       endpoint_id: opts?.endpointId ?? null,
       harness_id: opts?.harnessId ?? null,
@@ -372,7 +392,7 @@ export const api = {
     instruction: string,
     opts?: { endpointId?: string | null; model?: string | null; reasoning?: ReasoningMode | null },
   ) =>
-    call<InlineEditResult>("retr_agent_inline_edit", {
+    callScoped<InlineEditResult>("retr_agent_inline_edit", {
       entry_ids: entryIds,
       instruction,
       endpoint_id: opts?.endpointId ?? null,
@@ -391,7 +411,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<BatchJobSummary>("retr_batch_start", {
+    callScoped<BatchJobSummary>("retr_batch_start", {
       config,
       endpoint_id: opts?.endpointId ?? null,
       harness_id: opts?.harnessId ?? null,
@@ -399,7 +419,7 @@ export const api = {
       parent_session_id: opts?.parentSessionId ?? null,
       reasoning: opts?.reasoning ?? null,
     }),
-  retrBatchPause: (jobId: number) => call<BatchJobSummary>("retr_batch_pause", { job_id: jobId }),
+  retrBatchPause: (jobId: number) => callScoped<BatchJobSummary>("retr_batch_pause", { job_id: jobId }),
   retrBatchResume: (
     jobId: number,
     opts?: {
@@ -410,7 +430,7 @@ export const api = {
       reasoning?: ReasoningMode | null;
     },
   ) =>
-    call<BatchJobSummary>("retr_batch_resume", {
+    callScoped<BatchJobSummary>("retr_batch_resume", {
       job_id: jobId,
       endpoint_id: opts?.endpointId ?? null,
       harness_id: opts?.harnessId ?? null,
@@ -418,5 +438,5 @@ export const api = {
       parent_session_id: opts?.parentSessionId ?? null,
       reasoning: opts?.reasoning ?? null,
     }),
-  retrBatchCancel: (jobId: number) => call<BatchJobSummary>("retr_batch_cancel", { job_id: jobId }),
+  retrBatchCancel: (jobId: number) => callScoped<BatchJobSummary>("retr_batch_cancel", { job_id: jobId }),
 };

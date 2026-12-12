@@ -21,7 +21,8 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<SettingsOk, AppE
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn settings_set(
+pub async fn settings_set<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     patch: serde_json::Value,
 ) -> Result<SettingsOk, AppError> {
@@ -29,5 +30,6 @@ pub async fn settings_set(
         let mut store = lock(&state.settings);
         store.patch(patch)?.clone()
     };
+    crate::icon::apply_window_icon_from_settings(&app, &settings);
     Ok(SettingsOk { settings })
 }

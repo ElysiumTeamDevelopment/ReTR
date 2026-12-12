@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod error;
+pub mod icon;
 pub mod jobs;
 pub mod keystore;
 pub mod prepare;
@@ -10,7 +11,7 @@ pub mod sidecar;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
@@ -20,15 +21,38 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
+/// Нормализованный ключ пути БД для изоляции отмен задач по проектам и языкам.
+pub fn db_scope_key(path: &Path) -> PathBuf {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase();
+    PathBuf::from(norm)
+}
+
+/// Нормализованный ключ пары `(game_root, target_lang)` (совпадает с фронтендом `makeProjectKey`).
+pub fn make_project_key(game_root: &Path, target_lang: &str) -> String {
+    let norm_root = game_root
+        .to_string_lossy()
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase();
+    format!("{}::{}", norm_root, target_lang.trim().to_lowercase())
+}
+
 pub struct AppState {
     pub settings: Mutex<settings::SettingsStore>,
     pub jobs: Mutex<jobs::JobRegistry>,
-    /// Активный открытый проект ReTR (`.retr/project.db`).
+    /// Активный открытый проект ReTR (`.retr/langs/<lang>/project.db`).
     pub retr: Mutex<Option<commands::retr::ActiveRetrProject>>,
-    /// Токены отмены активных чат-сессий агента.
-    pub chat_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
-    /// Токены отмены активных задач BatchEngine.
-    pub batch_cancels: Mutex<HashMap<i64, tokio_util::sync::CancellationToken>>,
+    /// Монотонный счётчик переключений проекта/языка для защиты от гонки `retr_open_project`.
+    pub open_epoch: AtomicU64,
+    /// Токены отмены активных чат-сессий агента, изолированные по `(db_scope_key, session_id)`.
+    pub chat_cancels: Mutex<HashMap<(PathBuf, i64), tokio_util::sync::CancellationToken>>,
+    /// Токены отмены активных задач BatchEngine, изолированные по `(db_scope_key, job_id)`.
+    pub batch_cancels: Mutex<HashMap<(PathBuf, i64), tokio_util::sync::CancellationToken>>,
     /// Токены отмены активных процессов входа в аккаунт внешних CLI harness'ов.
     pub harness_auth_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     /// Каналы stdin для процессов входа, ожидающих ввод кода/URL (напр. `agy login --no-browser`).
@@ -39,6 +63,10 @@ pub struct AppState {
     pub harness_presets_cache: Mutex<Vec<retr_agent::HarnessPresetInfo>>,
     /// API-ключи: keyring в проде, память в тестах.
     pub keys: Box<dyn keystore::KeyStore>,
+    /// Количество несохранённых черновиков в редакторе фронтенда (R6 exit guard).
+    pub unsaved_drafts: AtomicUsize,
+    /// Количество выполняющихся асинхронных записей черновиков в БД (R6 exit guard).
+    pub pending_saves: AtomicUsize,
     /// true после подтверждения выхода — не препятствовать закрытию окон.
     pub exiting: AtomicBool,
 }
@@ -56,6 +84,7 @@ impl AppState {
             settings: Mutex::new(settings::SettingsStore::load(config_dir)),
             jobs: Mutex::new(jobs::JobRegistry::new()),
             retr: Mutex::new(None),
+            open_epoch: AtomicU64::new(0),
             chat_cancels: Mutex::new(HashMap::new()),
             batch_cancels: Mutex::new(HashMap::new()),
             harness_auth_cancels: Mutex::new(HashMap::new()),
@@ -63,16 +92,30 @@ impl AppState {
             harness_detected_cache: Mutex::new(HashMap::new()),
             harness_presets_cache: Mutex::new(Vec::new()),
             keys,
+            unsaved_drafts: AtomicUsize::new(0),
+            pending_saves: AtomicUsize::new(0),
             exiting: AtomicBool::new(false),
         }
     }
 }
 
-/// Payload события `app://exit_requested` при наличии несинхронизированных файлов или активных задач.
-#[derive(Clone, Debug, Serialize)]
+/// Payload события `app://exit_requested` при наличии несинхронизированных файлов,
+/// несохранённых черновиков, выполняющихся записей или активных задач.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExitRequestedPayload {
     pub dirty_files: usize,
     pub active_jobs: usize,
+    pub unsaved_drafts: usize,
+    pub pending_saves: usize,
+}
+
+impl ExitRequestedPayload {
+    pub fn should_block_close(&self) -> bool {
+        self.dirty_files > 0
+            || self.active_jobs > 0
+            || self.unsaved_drafts > 0
+            || self.pending_saves > 0
+    }
 }
 
 /// Lock с восстановлением после poisoning (состояние не теряется).
@@ -148,16 +191,20 @@ fn save_window_geometry<R: tauri::Runtime>(window: &tauri::Window<R>) {
     }
 }
 
-fn compute_exit_guard(state: &AppState) -> ExitRequestedPayload {
+pub fn compute_exit_guard(state: &AppState) -> ExitRequestedPayload {
     let dirty_files = lock(&state.retr)
         .as_ref()
         .and_then(|proj| proj.db.overview().ok())
         .map(|ov| ov.dirty_files_count)
         .unwrap_or(0);
     let active_jobs = lock(&state.chat_cancels).len() + lock(&state.batch_cancels).len();
+    let unsaved_drafts = state.unsaved_drafts.load(Ordering::SeqCst);
+    let pending_saves = state.pending_saves.load(Ordering::SeqCst);
     ExitRequestedPayload {
         dirty_files,
         active_jobs,
+        unsaved_drafts,
+        pending_saves,
     }
 }
 
@@ -183,10 +230,27 @@ pub fn run() {
                 }
             }
             apply_window_settings(app);
+            {
+                let settings = lock(&app.state::<AppState>().settings).get().clone();
+                icon::apply_window_icon_from_settings(app.handle(), &settings);
+            }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::ThemeChanged(theme) => {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let settings = lock(&state.settings).get().clone();
+                    let variant = icon::resolve_icon_variant(
+                        &settings.logo_variant,
+                        &settings.theme,
+                        matches!(theme, tauri::Theme::Light),
+                    );
+                    if let Some(main_win) = window.app_handle().get_webview_window("main") {
+                        icon::apply_window_icon_variant(&main_win, variant);
+                    }
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 save_window_geometry(window);
                 let Some(state) = window.try_state::<AppState>() else {
                     return;
@@ -195,17 +259,20 @@ pub fn run() {
                     return;
                 }
                 let guard = compute_exit_guard(&state);
-                if guard.dirty_files > 0 || guard.active_jobs > 0 {
+                if guard.should_block_close() {
                     api.prevent_close();
                     if let Err(e) = window.emit("app://exit_requested", guard) {
                         tracing::warn!("failed to emit app://exit_requested: {e}");
                     }
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app::app_about,
             commands::app::app_exit,
+            commands::app::app_set_unsaved_state,
+            commands::app::app_set_window_icon,
             commands::settings::settings_get,
             commands::settings::settings_set,
             commands::retr::retr_list_recent_projects,
@@ -234,6 +301,7 @@ pub fn run() {
             commands::retr::retr_delete_character,
             commands::retr::retr_upsert_glossary_term,
             commands::retr::retr_delete_glossary_term,
+            commands::retr::retr_save_bible_batch,
             commands::retr::retr_recompute_qa,
             commands::retr::retr_export_tl,
             commands::retr::retr_find_tm_exact,

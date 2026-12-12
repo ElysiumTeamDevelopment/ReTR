@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { StreamBlock } from "../../store/retr";
+import { IconCheck, IconCopy, IconSparkles } from "../common/Icons";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 interface ToolItem {
@@ -279,6 +280,44 @@ export function AgentTimeline({
 
   return (
     <div className="agent-timeline">
+      {!compact && (
+        <div className="msg-agent-head" data-testid="msg-agent-head">
+          <IconSparkles size={14} className="msg-agent-ic" />
+          <strong className="msg-agent-author">ReTR</strong>
+          {model && (
+            <span className="msg-meta-model" title={`Модель ответа: ${model}`} data-testid="msg-model-label">
+              {model}
+            </span>
+          )}
+          {!isStreaming && durLabel && (
+            <span className="msg-meta-item" title="Время генерации ответа" data-testid="msg-duration">
+              {durLabel}
+            </span>
+          )}
+          {!isStreaming && timeLabel && (
+            <span className="msg-meta-item" title="Время ответа" data-testid="msg-timestamp">
+              {timeLabel}
+            </span>
+          )}
+          {!isStreaming && effectiveCopyText && (
+            <button
+              type="button"
+              className={`icon-btn msg-copy-icon-btn ${copied ? "copied" : ""}`}
+              onClick={() => {
+                void copyTextToClipboard(effectiveCopyText).then((ok) => {
+                  if (ok) setCopied(true);
+                });
+              }}
+              title={copied ? "Скопировано" : "Копировать ответ"}
+              aria-label={copied ? "Ответ скопирован" : "Копировать ответ"}
+              data-testid="msg-copy-btn"
+            >
+              {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+            </button>
+          )}
+        </div>
+      )}
+
       {intermediate.length > 0 && (
         <details className="agent-steps-collapse" data-testid="agent-steps-collapse">
           <summary className="agent-steps-summary" data-testid="agent-steps-summary">
@@ -286,7 +325,7 @@ export function AgentTimeline({
             <span className="agent-steps-label">{stepsSummary}</span>
             {!isStreaming && durLabel && <span className="agent-steps-dur">{durLabel}</span>}
             <span className="agent-steps-caret" aria-hidden="true">
-              ▸
+              ▾
             </span>
           </summary>
           <div className="agent-steps-body">
@@ -340,8 +379,8 @@ export function AgentTimeline({
         </div>
       )}
 
-      {!isStreaming && (effectiveCopyText || durLabel || timeLabel) && (
-        <div className={`msg-agent-footer ${compact ? "compact" : ""}`} data-testid="msg-agent-footer">
+      {compact && !isStreaming && (effectiveCopyText || durLabel || timeLabel || model) && (
+        <div className="msg-agent-footer compact" data-testid="msg-agent-footer">
           {effectiveCopyText && (
             <button
               type="button"
@@ -360,7 +399,7 @@ export function AgentTimeline({
           <div className="msg-agent-meta">
             {durLabel && (
               <span className="msg-meta-item" title="Время генерации ответа" data-testid="msg-duration">
-                ⏱ {durLabel}
+                {durLabel}
               </span>
             )}
             {timeLabel && (
@@ -368,8 +407,8 @@ export function AgentTimeline({
                 {timeLabel}
               </span>
             )}
-            {!compact && model && (
-              <span className="msg-meta-model" title={`Модель: ${model}`}>
+            {model && (
+              <span className="msg-meta-model" title={`Модель ответа: ${model}`} data-testid="msg-model-label">
                 {model}
               </span>
             )}

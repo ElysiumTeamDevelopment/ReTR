@@ -39,6 +39,7 @@ describe("useHotkeys (layout-independent via e.code)", () => {
     vi.clearAllMocks();
     useRetrStore.setState({
       uiMode: "agent",
+      startScreenMode: "auto",
       bibleDrawerOpen: false,
       settingsOpen: false,
       project: {
@@ -122,5 +123,42 @@ describe("useHotkeys (layout-independent via e.code)", () => {
     expect(useRetrStore.getState().inlineEditEntryId).toBe(42);
     pressKey({ ctrlKey: true, code: "KeyK", key: "л" });
     expect(useRetrStore.getState().inlineEditEntryId).toBeNull();
+  });
+
+  it("blocks editor and workspace hotkeys on Start screen while keeping Ctrl+,", () => {
+    useRetrStore.setState({
+      uiMode: "workbench",
+      startScreenMode: "open",
+      selectedEntryId: 42,
+      inlineEditEntryId: null,
+      inspectorOpen: true,
+      rightPanelTab: "chat",
+    });
+    render(<Harness />);
+    pressKey({ ctrlKey: true, shiftKey: true, code: "KeyE", key: "E" });
+    pressKey({ ctrlKey: true, code: "KeyS", key: "s" });
+    pressKey({ ctrlKey: true, code: "KeyB", key: "b" });
+    pressKey({ ctrlKey: true, code: "KeyL", key: "l" });
+    pressKey({ ctrlKey: true, code: "KeyK", key: "k" });
+
+    expect(useRetrStore.getState().uiMode).toBe("workbench");
+    expect(api.retrExportTl).not.toHaveBeenCalled();
+    expect(useRetrStore.getState().bibleDrawerOpen).toBe(false);
+    expect(useRetrStore.getState().inspectorOpen).toBe(true);
+    expect(useRetrStore.getState().inlineEditEntryId).toBeNull();
+
+    pressKey({ ctrlKey: true, code: "Comma", key: "," });
+    expect(useRetrStore.getState().settingsOpen).toBe(true);
+  });
+
+  it("does not enter Workbench via Ctrl+Shift+E when working without a project", () => {
+    useRetrStore.setState({
+      uiMode: "agent",
+      startScreenMode: "closed",
+      project: null,
+    });
+    render(<Harness />);
+    pressKey({ ctrlKey: true, shiftKey: true, code: "KeyE", key: "E" });
+    expect(useRetrStore.getState().uiMode).toBe("agent");
   });
 });

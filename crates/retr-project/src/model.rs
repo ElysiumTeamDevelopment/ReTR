@@ -229,6 +229,9 @@ pub enum MergeScope {
     File {
         file_id: i64,
     },
+    StagedIds {
+        staged_ids: Vec<i64>,
+    },
     All,
 }
 
@@ -238,6 +241,9 @@ pub enum MergeScope {
 pub enum RejectTarget {
     StagedId {
         staged_id: i64,
+    },
+    StagedIds {
+        staged_ids: Vec<i64>,
     },
     Entry {
         entry_id: i64,
@@ -322,6 +328,33 @@ pub struct BibleSnapshot {
     pub glossary: Vec<GlossaryEntry>,
 }
 
+/// Операция создания, обновления или переименования карточки персонажа в пакетном сохранении Библии.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterSaveItem {
+    #[serde(default)]
+    pub previous_tag: Option<String>,
+    pub card: CharacterCard,
+}
+
+/// Операция создания, обновления или переименования термина глоссария в пакетном сохранении Библии.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossarySaveItem {
+    #[serde(default)]
+    pub previous_source_term: Option<String>,
+    pub term: GlossaryTermInput,
+}
+
+/// Атомарный пакет изменений Библии (персонажи, глоссарий, правила стиля).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibleSaveBatch {
+    #[serde(default)]
+    pub characters: Vec<CharacterSaveItem>,
+    #[serde(default)]
+    pub glossary: Vec<GlossarySaveItem>,
+    #[serde(default)]
+    pub style_rules_md: Option<String>,
+}
+
 /// Чекпоинт в истории откатов.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckpointRow {
@@ -346,6 +379,8 @@ pub struct TmMatch {
 pub struct EntryFilter {
     pub file_id: Option<i64>,
     pub scene_label: Option<String>,
+    #[serde(default)]
+    pub scene_label_is_null: bool,
     pub speaker_tag: Option<String>,
     pub review_status: Option<ReviewStatus>,
     pub only_staged: bool,
@@ -364,6 +399,40 @@ pub struct ImportReport {
     pub entries_inserted: usize,
     pub entries_updated: usize,
     pub characters_seeded: usize,
+    /// Файлы, у которых одновременно есть несинхронизированные локальные правки в БД
+    /// и внешние изменения на диске — импорт их пропустил, сохранив локальные правки.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
+/// Причина пропуска реплики при экспорте в `game/tl/<lang>/*.rpy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportSkipReason {
+    NotFound,
+    Ambiguous,
+}
+
+/// Пропущенная (несопоставленная) реплика при экспорте файла.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSkippedEntry {
+    pub file_id: i64,
+    pub rel_tl_path: String,
+    pub entry_id: i64,
+    pub order_index: i64,
+    pub tl_id: Option<String>,
+    pub original_text: String,
+    pub current_text: String,
+    pub reason: ExportSkipReason,
+}
+
+/// Результат экспорта одного файла.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExportFileReport {
+    pub entries_written: usize,
+    pub synced: bool,
+    #[serde(default)]
+    pub skipped_entries: Vec<ExportSkippedEntry>,
 }
 
 /// Отчёт экспорта в `game/tl/<lang>/`.
@@ -371,6 +440,22 @@ pub struct ImportReport {
 pub struct ExportReport {
     pub files_exported: usize,
     pub entries_written: usize,
+    #[serde(default)]
+    pub skipped_entries: Vec<ExportSkippedEntry>,
+}
+
+/// Описание конфликта при попытке откатить чекпоинт поверх более свежих правок.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackConflictEntry {
+    pub entry_id: i64,
+    pub file_id: i64,
+    pub rel_tl_path: String,
+    pub order_index: i64,
+    pub tl_id: Option<String>,
+    pub expected_text: String,
+    pub current_text: String,
+    pub expected_status: String,
+    pub current_status: String,
 }
 
 /// Действие резолва QA-находки (RETR_ARCH §5.1).

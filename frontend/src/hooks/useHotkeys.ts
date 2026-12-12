@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useRetrStore } from "../store/retr";
+import { isStartScreenVisible, useRetrStore } from "../store/retr";
 
 /** Глобальные горячие клавиши ReTR (используют `e.code` для работы в любой раскладке, в т.ч. RU). */
 export function useHotkeys(): void {
@@ -8,43 +8,71 @@ export function useHotkeys(): void {
       const ctrl = e.ctrlKey || e.metaKey;
       if (!ctrl) return;
       const code = e.code;
+      const state = useRetrStore.getState();
+      const dialogs = document.querySelectorAll('[aria-modal="true"]');
+      if (state.onboardingOpen || dialogs.length) {
+        if (code === "Comma" && state.settingsOpen && dialogs.length === 1) {
+          e.preventDefault();
+          state.setSettingsOpen(false);
+        }
+        return;
+      }
 
-      // Ctrl+Shift+E — переключить Agent ↔ Workbench
-      if (e.shiftKey && code === "KeyE") {
+      // Ctrl+, — открыть/закрыть Настройки (доступно и на стартовом экране)
+      if (!e.shiftKey && code === "Comma") {
         e.preventDefault();
-        useRetrStore.getState().toggleUiMode();
+        state.setSettingsOpen(!state.settingsOpen);
+        return;
+      }
+
+      // На начальном экране скрытые горячие клавиши редактора и рабочего пространства не действуют.
+      if (isStartScreenVisible(state)) {
+        return;
+      }
+
+      // Ctrl+Shift+E — переключить Agent ↔ Workbench (требует открытого проекта)
+      if (e.shiftKey && code === "KeyE") {
+        if (state.project) {
+          e.preventDefault();
+          state.toggleUiMode();
+        }
         return;
       }
 
       // Ctrl+S — Sync dirty-файлов в game/tl/
       if (!e.shiftKey && code === "KeyS") {
-        const st = useRetrStore.getState();
-        if (st.project) {
+        if (state.project) {
           e.preventDefault();
-          void st.exportTl(false);
+          void state.exportTl(false);
         }
         return;
       }
 
       // Ctrl+B — открыть/закрыть Библию
       if (!e.shiftKey && code === "KeyB") {
-        const st = useRetrStore.getState();
-        if (st.project) {
+        if (state.project) {
           e.preventDefault();
-          st.setBibleDrawerOpen(!st.bibleDrawerOpen);
+          if (state.bibleDrawerOpen) {
+            state.setBibleDrawerOpen(false);
+          } else {
+            const speaker =
+              state.uiMode === "workbench" && state.selectedEntryId !== null
+                ? (state.entries.find((en) => en.id === state.selectedEntryId)?.speaker_tag ?? null)
+                : null;
+            state.setBibleDrawerOpen(true, speaker);
+          }
         }
         return;
       }
 
       // Ctrl+L — показать/скрыть правую панель чата агента в Workbench (как в Cursor)
       if (!e.shiftKey && code === "KeyL") {
-        const st = useRetrStore.getState();
-        if (st.uiMode === "workbench") {
+        if (state.project && state.uiMode === "workbench") {
           e.preventDefault();
-          if (st.inspectorOpen && st.rightPanelTab === "chat") {
-            st.setInspectorOpen(false);
+          if (state.inspectorOpen && state.rightPanelTab === "chat") {
+            state.setInspectorOpen(false);
           } else {
-            st.setRightPanelTab("chat");
+            state.setRightPanelTab("chat");
           }
         }
         return;
@@ -52,21 +80,12 @@ export function useHotkeys(): void {
 
       // Ctrl+K — inline правка выделенной строки в Workbench
       if (!e.shiftKey && code === "KeyK") {
-        const st = useRetrStore.getState();
-        if (st.uiMode === "workbench" && st.selectedEntryId !== null) {
+        if (state.project && state.uiMode === "workbench" && state.selectedEntryId !== null) {
           e.preventDefault();
-          st.setInlineEditEntryId(
-            st.inlineEditEntryId === st.selectedEntryId ? null : st.selectedEntryId,
+          state.setInlineEditEntryId(
+            state.inlineEditEntryId === state.selectedEntryId ? null : state.selectedEntryId,
           );
         }
-        return;
-      }
-
-      // Ctrl+, — открыть/закрыть Настройки
-      if (!e.shiftKey && code === "Comma") {
-        e.preventDefault();
-        const st = useRetrStore.getState();
-        st.setSettingsOpen(!st.settingsOpen);
       }
     };
     window.addEventListener("keydown", onKeyDown);

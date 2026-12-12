@@ -51,8 +51,11 @@ export function QuotaItemCard({
           <div key={`${quota.harness_id}-${idx}`} className="hud-quota-win">
             <div className="hud-row">
               <span className="hud-muted">{w.label}</span>
-              <span className="hud-mono">
-                {pct !== null ? `${pct}%` : (w.detail ?? "—")}
+              <span
+                className="hud-mono"
+                title={pct !== null ? `Использовано ${pct}%` : undefined}
+              >
+                {pct !== null ? `${pct}% исп.` : (w.detail ?? "—")}
                 {resetStr ? ` · ${resetStr}` : ""}
               </span>
             </div>
@@ -184,7 +187,7 @@ export function QuotasModal() {
                       ? "Этот CLI не отдаёт телеметрию квот."
                       : h.auth_status === "authenticated"
                         ? "Лимиты появятся после обновления или первого хода в чате."
-                        : "Требуется вход в аккаунт (Настройки → Внешние Harness'ы)."}
+                        : "Войдите в аккаунт через Настройки → Подключения → Программы CLI."}
                   </div>
                 </div>
               ))}

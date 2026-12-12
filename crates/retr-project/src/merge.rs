@@ -1,6 +1,6 @@
 //! Двухслойный движок Review, Staging, Merge и откатов чекпоинтов (RETR_ARCH §4.1).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use retr_qa::{
     lint_entry, lint_entry_with_rules, BlockKind, GlossaryTerm, QaInput, QaRuleContext, QaStatus,
@@ -11,9 +11,68 @@ use rusqlite::{params, OptionalExtension};
 use crate::error::{ProjectError, Result};
 use crate::model::{
     CharacterCard, CheckpointRow, GlossaryEntry, MergeReport, MergeScope, QaSuppressionRuleRow,
-    RejectTarget, ReviewStatus, StageEditInput, StageEditOutcome, StageEditsReport,
+    RejectTarget, ReviewStatus, RollbackConflictEntry, StageEditInput, StageEditOutcome,
+    StageEditsReport,
 };
 use crate::{normalize_tm_key, now_ts, ProjectDb};
+
+/// Синхронизирует `tm_entries` для заданных нормализованных оригиналов по актуальным живым строкам `entries`.
+fn sync_tm_keys_tx(
+    tx: &rusqlite::Transaction<'_>,
+    affected_norms: &HashSet<String>,
+    now: i64,
+) -> Result<()> {
+    if affected_norms.is_empty() {
+        return Ok(());
+    }
+
+    let mut best: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT original_text, current_text, updated_at
+             FROM entries
+             WHERE trim(current_text) != '' AND qa_status != 'error'
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (orig, cur, ts) = row?;
+            let norm = normalize_tm_key(&orig);
+            if !affected_norms.contains(&norm) {
+                continue;
+            }
+            best.entry(norm)
+                .and_modify(|entry| {
+                    entry.2 += 1;
+                })
+                .or_insert((orig, cur, 1, ts));
+        }
+    }
+
+    for norm in affected_norms {
+        if let Some((orig, trans, hits, ts)) = best.get(norm) {
+            tx.execute(
+                "INSERT INTO tm_entries (normalized_orig, original_text, translated_text, hits, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(normalized_orig) DO UPDATE SET
+                    original_text = excluded.original_text,
+                    translated_text = excluded.translated_text,
+                    hits = excluded.hits,
+                    updated_at = excluded.updated_at",
+                params![norm, orig, trans, hits, (*ts).max(now)],
+            )?;
+        } else {
+            tx.execute("DELETE FROM tm_entries WHERE normalized_orig = ?1", [norm])?;
+        }
+    }
+    Ok(())
+}
 
 impl ProjectDb {
     /// Ручное редактирование строки в слое 1 (`entries`).
@@ -130,6 +189,13 @@ impl ProjectDb {
                         updated_at = excluded.updated_at",
                     params![norm, orig, new_text, now],
                 )?;
+            }
+        } else if !orig.trim().is_empty() {
+            let norm = normalize_tm_key(&orig);
+            if !norm.is_empty() {
+                let mut affected = HashSet::new();
+                affected.insert(norm);
+                sync_tm_keys_tx(&tx, &affected, now)?;
             }
         }
 
@@ -428,6 +494,7 @@ impl ProjectDb {
             staged_id: i64,
             entry_id: i64,
             file_id: i64,
+            order_index: i64,
             run_id: Option<i64>,
             base_rev: i64,
             entry_rev: i64,
@@ -437,66 +504,58 @@ impl ProjectDb {
             before_text: String,
             before_status: String,
             block_kind_s: String,
+            pending_count: i64,
         }
+
+        let map_candidate = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Candidate> {
+            Ok(Candidate {
+                staged_id: r.get(0)?,
+                entry_id: r.get(1)?,
+                file_id: r.get(2)?,
+                order_index: r.get(3)?,
+                run_id: r.get(4)?,
+                base_rev: r.get(5)?,
+                entry_rev: r.get(6)?,
+                proposed_text: r.get(7)?,
+                staged_qa_status: r.get(8)?,
+                orig: r.get(9)?,
+                before_text: r.get(10)?,
+                before_status: r.get(11)?,
+                block_kind_s: r.get(12)?,
+                pending_count: r.get(13)?,
+            })
+        };
 
         let candidates: Vec<Candidate> = match scope {
             MergeScope::All => {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                    "SELECT s.id, s.entry_id, e.file_id, e.order_index, s.run_id, s.base_rev, e.rev,
                             s.proposed_text, s.qa_status, e.original_text, e.current_text,
-                            e.review_status, e.block_kind
+                            e.review_status, e.block_kind,
+                            (SELECT COUNT(*) FROM staged_edits s2 WHERE s2.entry_id = s.entry_id AND s2.state = 'pending')
                      FROM staged_edits s
                      JOIN entries e ON e.id = s.entry_id
                      WHERE s.state = 'pending'
                      ORDER BY e.file_id, e.order_index, s.id",
                 )?;
                 let rows = stmt
-                    .query_map([], |r| {
-                        Ok(Candidate {
-                            staged_id: r.get(0)?,
-                            entry_id: r.get(1)?,
-                            file_id: r.get(2)?,
-                            run_id: r.get(3)?,
-                            base_rev: r.get(4)?,
-                            entry_rev: r.get(5)?,
-                            proposed_text: r.get(6)?,
-                            staged_qa_status: r.get(7)?,
-                            orig: r.get(8)?,
-                            before_text: r.get(9)?,
-                            before_status: r.get(10)?,
-                            block_kind_s: r.get(11)?,
-                        })
-                    })?
+                    .query_map([], map_candidate)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             }
             MergeScope::File { file_id } => {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                    "SELECT s.id, s.entry_id, e.file_id, e.order_index, s.run_id, s.base_rev, e.rev,
                             s.proposed_text, s.qa_status, e.original_text, e.current_text,
-                            e.review_status, e.block_kind
+                            e.review_status, e.block_kind,
+                            (SELECT COUNT(*) FROM staged_edits s2 WHERE s2.entry_id = s.entry_id AND s2.state = 'pending')
                      FROM staged_edits s
                      JOIN entries e ON e.id = s.entry_id
                      WHERE s.state = 'pending' AND e.file_id = ?1
                      ORDER BY e.order_index, s.id",
                 )?;
                 let rows = stmt
-                    .query_map([file_id], |r| {
-                        Ok(Candidate {
-                            staged_id: r.get(0)?,
-                            entry_id: r.get(1)?,
-                            file_id: r.get(2)?,
-                            run_id: r.get(3)?,
-                            base_rev: r.get(4)?,
-                            entry_rev: r.get(5)?,
-                            proposed_text: r.get(6)?,
-                            staged_qa_status: r.get(7)?,
-                            orig: r.get(8)?,
-                            before_text: r.get(9)?,
-                            before_status: r.get(10)?,
-                            block_kind_s: r.get(11)?,
-                        })
-                    })?
+                    .query_map([file_id], map_candidate)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             }
@@ -505,48 +564,59 @@ impl ProjectDb {
                 scene_label,
             } => {
                 let mut stmt = tx.prepare(
-                    "SELECT s.id, s.entry_id, e.file_id, s.run_id, s.base_rev, e.rev,
+                    "SELECT s.id, s.entry_id, e.file_id, e.order_index, s.run_id, s.base_rev, e.rev,
                             s.proposed_text, s.qa_status, e.original_text, e.current_text,
-                            e.review_status, e.block_kind
+                            e.review_status, e.block_kind,
+                            (SELECT COUNT(*) FROM staged_edits s2 WHERE s2.entry_id = s.entry_id AND s2.state = 'pending')
                      FROM staged_edits s
                      JOIN entries e ON e.id = s.entry_id
                      WHERE s.state = 'pending' AND e.file_id = ?1 AND e.scene_label IS ?2
                      ORDER BY e.order_index, s.id",
                 )?;
                 let rows = stmt
-                    .query_map(params![file_id, scene_label], |r| {
-                        Ok(Candidate {
-                            staged_id: r.get(0)?,
-                            entry_id: r.get(1)?,
-                            file_id: r.get(2)?,
-                            run_id: r.get(3)?,
-                            base_rev: r.get(4)?,
-                            entry_rev: r.get(5)?,
-                            proposed_text: r.get(6)?,
-                            staged_qa_status: r.get(7)?,
-                            orig: r.get(8)?,
-                            before_text: r.get(9)?,
-                            before_status: r.get(10)?,
-                            block_kind_s: r.get(11)?,
-                        })
-                    })?
+                    .query_map(params![file_id, scene_label], map_candidate)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             }
+            MergeScope::StagedIds { staged_ids } => {
+                let unique: Vec<i64> = staged_ids
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut rows = Vec::new();
+                for chunk in unique.chunks(500) {
+                    let placeholders = (1..=chunk.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT s.id, s.entry_id, e.file_id, e.order_index, s.run_id, s.base_rev, e.rev,
+                                s.proposed_text, s.qa_status, e.original_text, e.current_text,
+                                e.review_status, e.block_kind,
+                                (SELECT COUNT(*) FROM staged_edits s2 WHERE s2.entry_id = s.entry_id AND s2.state = 'pending')
+                         FROM staged_edits s
+                         JOIN entries e ON e.id = s.entry_id
+                         WHERE s.state = 'pending' AND s.id IN ({placeholders})"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let chunk_rows = stmt
+                        .query_map(rusqlite::params_from_iter(chunk.iter()), map_candidate)?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows.extend(chunk_rows);
+                }
+                rows.sort_by_key(|c| (c.file_id, c.order_index, c.staged_id));
+                rows
+            }
         };
-
-        // Группируем по entry_id: если у строки >1 pending-кандидата, пропускаем (требует ручного выбора).
-        let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-        for c in &candidates {
-            *counts.entry(c.entry_id).or_insert(0) += 1;
-        }
 
         let mut report = MergeReport::default();
         let mut seen_competing = BTreeSet::new();
         let mut to_apply: Vec<&Candidate> = Vec::new();
 
         for c in &candidates {
-            if counts[&c.entry_id] > 1 {
+            if c.pending_count > 1 {
                 if seen_competing.insert(c.entry_id) {
                     report.skipped_competing += 1;
                 }
@@ -574,6 +644,7 @@ impl ProjectDb {
             MergeScope::Scene { scene_label, .. } => {
                 format!("сцена {}", scene_label.as_deref().unwrap_or("<global>"))
             }
+            MergeScope::StagedIds { .. } => "выборка".to_string(),
         };
         let label = format!(
             "{} ({scope_label}, {} строк)",
@@ -666,6 +737,32 @@ impl ProjectDb {
                 "UPDATE staged_edits SET state = 'rejected' WHERE id = ?1 AND state = 'pending'",
                 [staged_id],
             )?,
+            RejectTarget::StagedIds { staged_ids } => {
+                let unique: Vec<i64> = staged_ids
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if unique.is_empty() {
+                    0
+                } else {
+                    let tx = self.conn.transaction()?;
+                    let mut total = 0usize;
+                    for chunk in unique.chunks(500) {
+                        let placeholders = (1..=chunk.len())
+                            .map(|i| format!("?{i}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let sql = format!(
+                            "UPDATE staged_edits SET state = 'rejected' WHERE state = 'pending' AND id IN ({placeholders})"
+                        );
+                        total += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+                    }
+                    tx.commit()?;
+                    total
+                }
+            }
             RejectTarget::Entry { entry_id } => self.conn.execute(
                 "UPDATE staged_edits SET state = 'rejected' WHERE entry_id = ?1 AND state = 'pending'",
                 [entry_id],
@@ -714,11 +811,19 @@ impl ProjectDb {
     }
 
     /// Откатывает чекпоинт (либо `entries` через `checkpoint_deltas`, либо `bible` через `bible_revisions`).
+    /// Для чекпоинтов `entries` сначала проверяет, что ни одна строка не получила более свежих
+    /// изменений текста или статуса; при конфликте возвращает `ProjectError::RollbackConflict`,
+    /// не изменяя ни строки, ни TM, ни сам чекпоинт. При нормальном откате синхронизирует `tm_entries`.
     pub fn rollback_checkpoint(&mut self, checkpoint_id: i64) -> Result<usize> {
         let glossary: Vec<GlossaryTerm> = self
             .load_glossary_entries()?
             .iter()
             .map(GlossaryTerm::from)
+            .collect();
+        let rules: Vec<QaSuppressionRule> = self
+            .list_qa_rules()?
+            .iter()
+            .map(QaSuppressionRule::from)
             .collect();
         let now = now_ts();
         let tx = self.conn.transaction()?;
@@ -735,43 +840,140 @@ impl ProjectDb {
         let mut restored = 0usize;
 
         if kind == "entries" {
-            let deltas: Vec<(i64, String, String)> = {
+            struct EntryDelta {
+                entry_id: i64,
+                before_text: String,
+                after_text: String,
+                before_status: String,
+                after_status: String,
+            }
+            struct CurrentRow {
+                file_id: i64,
+                rel_tl_path: String,
+                order_index: i64,
+                tl_id: Option<String>,
+                orig: String,
+                current_text: String,
+                review_status: String,
+                block_kind_s: String,
+                scene_label: Option<String>,
+                speaker_tag: Option<String>,
+                old_rev: i64,
+            }
+
+            let deltas: Vec<EntryDelta> = {
                 let mut stmt = tx.prepare(
-                    "SELECT entry_id, before_text, before_status
-                     FROM checkpoint_deltas WHERE checkpoint_id = ?1",
+                    "SELECT entry_id, before_text, after_text, before_status, after_status
+                     FROM checkpoint_deltas WHERE checkpoint_id = ?1 ORDER BY entry_id ASC",
                 )?;
                 let rows = stmt
-                    .query_map([checkpoint_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .query_map([checkpoint_id], |r| {
+                        Ok(EntryDelta {
+                            entry_id: r.get(0)?,
+                            before_text: r.get(1)?,
+                            after_text: r.get(2)?,
+                            before_status: r.get(3)?,
+                            after_status: r.get(4)?,
+                        })
+                    })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             };
 
-            let mut dirty_files = BTreeSet::new();
-            for (entry_id, before_text, before_status) in deltas {
-                let Some((file_id, orig, block_kind_s, old_rev)): Option<(
-                    i64,
-                    String,
-                    String,
-                    i64,
-                )> = tx
+            let mut resolved_rows: Vec<(EntryDelta, CurrentRow)> = Vec::with_capacity(deltas.len());
+            let mut conflicts: Vec<RollbackConflictEntry> = Vec::new();
+
+            for delta in deltas {
+                let current_opt: Option<CurrentRow> = tx
                     .query_row(
-                        "SELECT file_id, original_text, block_kind, rev FROM entries WHERE id = ?1",
-                        [entry_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        "SELECT e.file_id, f.rel_tl_path, e.order_index, e.tl_id, e.original_text,
+                                e.current_text, e.review_status, e.block_kind, e.scene_label,
+                                e.speaker_tag, e.rev
+                         FROM entries e
+                         JOIN files f ON f.id = e.file_id
+                         WHERE e.id = ?1",
+                        [delta.entry_id],
+                        |r| {
+                            Ok(CurrentRow {
+                                file_id: r.get(0)?,
+                                rel_tl_path: r.get(1)?,
+                                order_index: r.get(2)?,
+                                tl_id: r.get(3)?,
+                                orig: r.get(4)?,
+                                current_text: r.get(5)?,
+                                review_status: r.get(6)?,
+                                block_kind_s: r.get(7)?,
+                                scene_label: r.get(8)?,
+                                speaker_tag: r.get(9)?,
+                                old_rev: r.get(10)?,
+                            })
+                        },
                     )
-                    .optional()?
-                else {
+                    .optional()?;
+
+                let Some(cur) = current_opt else {
+                    conflicts.push(RollbackConflictEntry {
+                        entry_id: delta.entry_id,
+                        file_id: 0,
+                        rel_tl_path: "<удалена>".to_string(),
+                        order_index: 0,
+                        tl_id: None,
+                        expected_text: delta.after_text,
+                        current_text: String::new(),
+                        expected_status: delta.after_status,
+                        current_status: "<missing>".to_string(),
+                    });
                     continue;
                 };
 
-                let status = ReviewStatus::parse(&before_status);
-                let qa = lint_entry(&QaInput {
-                    original_text: &orig,
-                    translated_text: &before_text,
-                    block_kind: BlockKind::parse(&block_kind_s),
-                    glossary: &glossary,
-                    allow_empty: status == ReviewStatus::Untranslated,
+                if cur.current_text != delta.after_text || cur.review_status != delta.after_status {
+                    conflicts.push(RollbackConflictEntry {
+                        entry_id: delta.entry_id,
+                        file_id: cur.file_id,
+                        rel_tl_path: cur.rel_tl_path,
+                        order_index: cur.order_index,
+                        tl_id: cur.tl_id,
+                        expected_text: delta.after_text,
+                        current_text: cur.current_text,
+                        expected_status: delta.after_status,
+                        current_status: cur.review_status,
+                    });
+                    continue;
+                }
+
+                resolved_rows.push((delta, cur));
+            }
+
+            if !conflicts.is_empty() {
+                return Err(ProjectError::RollbackConflict {
+                    checkpoint_id,
+                    conflicts,
                 });
+            }
+
+            let mut dirty_files = BTreeSet::new();
+            let mut affected_tm_norms = HashSet::new();
+
+            for (delta, cur) in resolved_rows {
+                let status = ReviewStatus::parse(&delta.before_status);
+                let bk = BlockKind::parse(&cur.block_kind_s);
+                let qa = lint_entry_with_rules(
+                    &QaInput {
+                        original_text: &cur.orig,
+                        translated_text: &delta.before_text,
+                        block_kind: bk,
+                        glossary: &glossary,
+                        allow_empty: status == ReviewStatus::Untranslated,
+                    },
+                    &QaRuleContext {
+                        file_rel_path: Some(&cur.rel_tl_path),
+                        scene_label: cur.scene_label.as_deref(),
+                        speaker_tag: cur.speaker_tag.as_deref(),
+                        block_kind: Some(bk),
+                    },
+                    &rules,
+                    &[],
+                );
                 let qa_json = serde_json::to_string(&qa.issues)?;
 
                 tx.execute(
@@ -780,16 +982,20 @@ impl ProjectDb {
                          qa_status = ?4, qa_json = ?5, updated_at = ?6
                      WHERE id = ?7",
                     params![
-                        before_text,
-                        old_rev + 1,
+                        delta.before_text,
+                        cur.old_rev + 1,
                         status.as_str(),
                         qa.status.as_str(),
                         qa_json,
                         now,
-                        entry_id
+                        delta.entry_id
                     ],
                 )?;
-                dirty_files.insert(file_id);
+                dirty_files.insert(cur.file_id);
+                let norm = normalize_tm_key(&cur.orig);
+                if !norm.is_empty() {
+                    affected_tm_norms.insert(norm);
+                }
                 restored += 1;
             }
 
@@ -799,6 +1005,8 @@ impl ProjectDb {
                     params![now, fid],
                 )?;
             }
+
+            sync_tm_keys_tx(&tx, &affected_tm_norms, now)?;
         } else if kind == "bible" {
             let revs: Vec<(String, String, Option<String>)> = {
                 let mut stmt = tx.prepare(
@@ -811,6 +1019,7 @@ impl ProjectDb {
                 rows
             };
 
+            let mut touched_glossary_or_qa = false;
             for (section, item_key, before_json) in revs {
                 match section.as_str() {
                     "rules" => {
@@ -877,6 +1086,7 @@ impl ProjectDb {
                         } else {
                             tx.execute("DELETE FROM glossary WHERE source_term = ?1", [&item_key])?;
                         }
+                        touched_glossary_or_qa = true;
                         restored += 1;
                     }
                     "qa_rule" => {
@@ -915,10 +1125,14 @@ impl ProjectDb {
                                 [rule_id],
                             )?;
                         }
+                        touched_glossary_or_qa = true;
                         restored += 1;
                     }
                     _ => {}
                 }
+            }
+            if touched_glossary_or_qa {
+                crate::bible::recompute_all_qa_tx(&tx)?;
             }
         }
 

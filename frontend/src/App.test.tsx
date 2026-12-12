@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "./App";
+import { onExitRequested } from "./api/events";
+import { IpcError } from "./api/ipc";
 import type { RetrProjectState, Settings } from "./api/types";
 import { useRetrStore } from "./store/retr";
 import { useSettingsStore } from "./store/settings";
@@ -81,7 +83,19 @@ const apiMocks = vi.hoisted(() => ({
   retrProjectState: vi.fn(),
   retrListScenes: vi.fn(),
   retrQueryEntries: vi.fn(),
+  retrSearchEntries: vi.fn(),
+  retrFindTmExact: vi.fn(),
+  retrUpdateEntry: vi.fn(),
+  retrAcceptSingle: vi.fn(),
+  retrAcceptScope: vi.fn(),
+  retrRejectScope: vi.fn(),
   retrGetBible: vi.fn(),
+  retrUpsertCharacter: vi.fn(),
+  retrDeleteCharacter: vi.fn(),
+  retrUpsertGlossaryTerm: vi.fn(),
+  retrDeleteGlossaryTerm: vi.fn(),
+  retrUpdateStyleRules: vi.fn(),
+  retrSaveBibleBatch: vi.fn(),
   retrEndpointsList: vi.fn(),
   retrEndpointUpsert: vi.fn(),
   retrEndpointSetActive: vi.fn(),
@@ -106,10 +120,16 @@ const apiMocks = vi.hoisted(() => ({
   retrEditChatMessage: vi.fn(),
   retrAgentSend: vi.fn(),
   retrAgentRetry: vi.fn(),
+  retrAgentBuildBible: vi.fn(),
+  retrExportTl: vi.fn(),
   retrListQaRules: vi.fn(),
   retrBatchList: vi.fn(),
   retrBatchStart: vi.fn(),
+  retrBatchResume: vi.fn(),
   appAbout: vi.fn(),
+  appExit: vi.fn(),
+  appSetUnsavedState: vi.fn(),
+  appSetWindowIcon: vi.fn(),
 }));
 
 vi.mock("./api/ipc", () => ({
@@ -155,13 +175,116 @@ beforeEach(() => {
     },
   ]);
   apiMocks.retrProjectState.mockResolvedValue(sampleProject);
+  apiMocks.appSetUnsavedState.mockResolvedValue({});
   apiMocks.retrListScenes.mockResolvedValue([]);
   apiMocks.retrQueryEntries.mockResolvedValue([]);
+  apiMocks.retrSearchEntries.mockResolvedValue([]);
+  apiMocks.retrFindTmExact.mockResolvedValue(null);
+  apiMocks.retrUpdateEntry.mockResolvedValue({
+    entry: null,
+    overview: sampleProject.overview,
+  });
+  apiMocks.retrAcceptSingle.mockResolvedValue({
+    overview: sampleProject.overview,
+    files: sampleProject.files,
+    checkpoints: [],
+  });
+  apiMocks.retrAcceptScope.mockResolvedValue({
+    report: { accepted_count: 1, skipped_conflicts: 0, skipped_competing: 0, skipped_qa: 0 },
+    overview: sampleProject.overview,
+    files: sampleProject.files,
+    checkpoints: [],
+  });
+  apiMocks.retrRejectScope.mockResolvedValue(1);
   apiMocks.retrGetBible.mockResolvedValue({
     style_rules_md: "",
     write_policy: "checkpoint",
     characters: [],
     glossary: [],
+  });
+  apiMocks.retrUpsertCharacter.mockImplementation(async (card) => ({
+    bible: {
+      style_rules_md: "",
+      write_policy: "checkpoint",
+      characters: [card],
+      glossary: [],
+    },
+    overview: sampleProject.overview,
+    checkpoints: [],
+  }));
+  apiMocks.retrDeleteCharacter.mockResolvedValue({
+    bible: { style_rules_md: "", write_policy: "checkpoint", characters: [], glossary: [] },
+    overview: sampleProject.overview,
+    checkpoints: [],
+  });
+  apiMocks.retrUpsertGlossaryTerm.mockResolvedValue({
+    bible: { style_rules_md: "", write_policy: "checkpoint", characters: [], glossary: [] },
+    overview: sampleProject.overview,
+    checkpoints: [],
+  });
+  apiMocks.retrDeleteGlossaryTerm.mockResolvedValue({
+    bible: { style_rules_md: "", write_policy: "checkpoint", characters: [], glossary: [] },
+    overview: sampleProject.overview,
+    checkpoints: [],
+  });
+  apiMocks.retrUpdateStyleRules.mockResolvedValue({
+    bible: { style_rules_md: "", write_policy: "checkpoint", characters: [], glossary: [] },
+    overview: sampleProject.overview,
+    checkpoints: [],
+  });
+  apiMocks.retrSaveBibleBatch.mockImplementation(async (batch) => {
+    const cur = useRetrStore.getState().bible ?? {
+      style_rules_md: "",
+      write_policy: "checkpoint" as const,
+      characters: [],
+      glossary: [],
+    };
+    const nextCharTags = new Set(batch.characters.map((x: { card: { tag: string } }) => x.card.tag));
+    const removedCharTags = new Set(
+      batch.characters
+        .map((x: { previous_tag: string | null }) => x.previous_tag)
+        .filter((t: string | null): t is string => t !== null && t.length > 0 && !nextCharTags.has(t)),
+    );
+    const charMap = new Map(
+      cur.characters.filter((c) => !removedCharTags.has(c.tag)).map((c) => [c.tag, c]),
+    );
+    for (const item of batch.characters) {
+      charMap.set(item.card.tag, item.card);
+    }
+
+    const nextGlossKeys = new Set(
+      batch.glossary.map((x: { term: { source_term: string } }) => x.term.source_term),
+    );
+    const removedGlossKeys = new Set(
+      batch.glossary
+        .map((x: { previous_source_term: string | null }) => x.previous_source_term)
+        .filter((k: string | null): k is string => k !== null && k.length > 0 && !nextGlossKeys.has(k)),
+    );
+    const glossMap = new Map(
+      cur.glossary
+        .filter((g) => !removedGlossKeys.has(g.source_term))
+        .map((g) => [g.source_term, g]),
+    );
+    let nextId = 100;
+    for (const item of batch.glossary) {
+      const existing = glossMap.get(item.term.source_term);
+      glossMap.set(item.term.source_term, {
+        id: existing?.id ?? nextId++,
+        ...item.term,
+      });
+    }
+
+    return {
+      checkpoint_id: 1,
+      bible: {
+        style_rules_md: batch.style_rules_md ?? cur.style_rules_md,
+        write_policy: cur.write_policy,
+        characters: Array.from(charMap.values()),
+        glossary: Array.from(glossMap.values()),
+      },
+      overview: sampleProject.overview,
+      checkpoints: [],
+    };
   });
   apiMocks.retrEndpointsList.mockResolvedValue({
     endpoints: [],
@@ -291,19 +414,47 @@ beforeEach(() => {
     config_dir: null,
     unrpyc_available: true,
   });
+  apiMocks.appSetWindowIcon.mockResolvedValue(undefined);
 
   useSettingsStore.setState({ settings: null, loading: false });
   useUpdateStore.getState().reset();
   useRetrStore.setState({
     uiMode: "agent",
+    startScreenMode: "auto",
+    sidebarCollapsed: false,
+    subagentsPanelOpen: false,
+    batchModalOpen: false,
     hudOpen: false,
     quotasModalOpen: false,
     bibleDrawerOpen: false,
+    bibleInitialSpeaker: null,
     settingsOpen: false,
+    settingsTab: "connections",
+    settingsConnectionsFilter: "all",
+    onboardingOpen: false,
+    onboardingReturnTarget: null,
+    preparing: null,
+    preparePrompt: null,
     project: null,
     recentProjects: [],
+    scenes: [],
+    selectedFileId: null,
+    selectedSceneLabel: undefined,
+    filterPreset: "all",
+    searchQuery: "",
     entries: [],
+    loadedEntriesScope: null,
+    entriesError: null,
+    entriesLoading: false,
+    bulkActionBusy: false,
+    selectedEntryId: null,
+    inspectorOpen: true,
+    rightPanelTab: "chat",
     stagedPreview: [],
+    drafts: {},
+    composerDrafts: {},
+    composerAttachments: {},
+    feedScrollByKey: {},
     activityFeed: [],
     endpoints: [],
     activeEndpointId: null,
@@ -323,6 +474,8 @@ beforeEach(() => {
     sessions: [],
     activeSessionId: null,
     messages: [],
+    messagesSessionId: null,
+    messagesLoading: false,
     streamingBySession: {},
     lastErrorBySession: {},
     qaRules: [],
@@ -331,19 +484,105 @@ beforeEach(() => {
   });
 });
 
-describe("App (Stage 2 Compact M3)", () => {
-  it("applies Graphite theme & D6 logo by default and switches Agent <-> Workbench via Floating HUD", async () => {
+describe("ReTR", () => {
+  it("opens appearance from Start, applies both themes and motion without scanning CLI again", async () => {
+    apiMocks.retrProjectState.mockResolvedValue(null);
+    apiMocks.settingsGet.mockResolvedValue({ settings: { ...defaultSettings, theme: "light" } });
+    render(<App />);
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe("index"));
+    const start = screen.getByTestId("start-page");
+    expect(start).toHaveTextContent("DDU-dev");
+    const button = within(start).getByRole("button", { name: /Интерфейс/ });
+    button.focus();
+    fireEvent.click(button);
+    const scans = apiMocks.retrHarnessesDetect.mock.calls.length;
+    const tab = screen.getByTestId("settings-tab-appearance");
+    expect(tab).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByTestId("theme-opt-carbon"));
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe("carbon"));
+    fireEvent.click(screen.getByTestId("settings-motion"));
+    await waitFor(() => expect(document.documentElement.dataset.motion).toBe("off"));
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({ ui_animations: false });
+    expect(apiMocks.retrHarnessesDetect).toHaveBeenCalledTimes(scans);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(button).toHaveFocus();
+  });
+
+  it("keeps local and cloud drafts separate and clears a key on close", async () => {
+    render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-endpoints"));
+    fireEvent.click(screen.getByRole("button", { name: "Google Gemini" }));
+    const key = screen.getByLabelText("API-ключ");
+    fireEvent.change(key, { target: { value: "dummy-value" } });
+    fireEvent.click(screen.getByTestId("settings-tab-local"));
+    fireEvent.click(screen.getByRole("button", { name: "Ollama" }));
+    const local = within(screen.getByTestId("settings-drawer")).getByRole("textbox", {
+      name: "Адрес сервера",
+    });
+    expect(local).toHaveValue("http://127.0.0.1:11434/v1");
+    expect(key).not.toBeVisible();
+    fireEvent.click(screen.getByTestId("settings-tab-endpoints"));
+    expect(key).toBeVisible();
+    expect(key).toHaveValue("dummy-value");
+    fireEvent.click(screen.getByLabelText("Закрыть настройки"));
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    expect(screen.queryByDisplayValue("dummy-value")).not.toBeInTheDocument();
+    expect(apiMocks.retrEndpointUpsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps the active CLI model when editing an inactive API connection", async () => {
+    const ep = {
+      id: "test", name: "Test API", protocol: "open_ai_compat", base_url: "https://example.org",
+      default_model: "api-model", reasoning: "auto", key_present: false, max_concurrency: 4,
+      request_delay_ms: 800,
+    };
+    const response = { endpoints: [ep], active_endpoint_id: ep.id };
+    apiMocks.retrEndpointsList.mockResolvedValue(response);
+    apiMocks.retrEndpointUpsert.mockResolvedValue(response);
+    apiMocks.retrHarnessesDetect.mockResolvedValue({
+      harnesses: [{
+        id: "cli", name: "Codex", kind: "codex", driver_kind: "codex", installed: true,
+        default_model: "cli-model", reasoning: "high", auth_status: "authenticated",
+      }],
+      active_harness_id: "cli",
+    });
+    render(<App />);
+    await waitFor(() => expect(useRetrStore.getState().selectedModel).toBe("cli-model"));
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    expect(screen.getByTestId("harness-activate-cli")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("endpoint-card-test")).not.toHaveTextContent("Выбрано");
+    fireEvent.click(screen.getByLabelText("Изменить Test API"));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить изменения" }));
+    await waitFor(() => expect(screen.queryByText("Сохранить изменения")).not.toBeInTheDocument());
+    expect(apiMocks.retrEndpointUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({ max_concurrency: 4, request_delay_ms: 800 }), null,
+    );
+    expect(useRetrStore.getState()).toMatchObject({
+      activeHarnessId: "cli", selectedModel: "cli-model", selectedReasoning: "high",
+    });
+  });
+
+  it("maps existing Graphite settings to Carbon, shows single Wordmark and switches Agent/Workbench in TitleBar", async () => {
     const { container } = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId("agent-staged-card")).toBeInTheDocument());
-    expect(document.documentElement.dataset.theme).toBe("graphite");
-    expect(container.querySelector('[data-logo-variant="d6"]')).not.toBeNull();
+    expect(document.documentElement.dataset.theme).toBe("carbon");
+    // TitleBar uses a single Wordmark (not RetrLogo) and no legacy HUD toggle
+    expect(container.querySelector("header .retr-wordmark")).not.toBeNull();
+    expect(container.querySelector("header [data-logo-variant]")).toBeNull();
+    expect(screen.queryByTestId("hud-toggle-btn")).toBeNull();
 
-    // Open Floating HUD and switch to Workbench
-    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
-    expect(screen.getByTestId("floating-hud")).toBeInTheDocument();
+    // Collapse left sidebar -> hides projects-sidebar and displays active project name in TitleBar
+    fireEvent.click(screen.getByTestId("sidebar-collapse-btn"));
+    expect(screen.queryByTestId("projects-sidebar")).toBeNull();
+    expect(container.querySelector(".tb-collapsed-proj")?.textContent).toBe("DDU-dev");
+    fireEvent.click(screen.getByTestId("sidebar-collapse-btn"));
+    expect(screen.getByTestId("projects-sidebar")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Workbench" }));
+    // Switch Agent -> Workbench directly via shared TitleBar tabs
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
     await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
     expect(screen.getByTestId("workbench-right-panel")).toBeInTheDocument();
     expect(screen.getByTestId("workbench-chat-tab")).toBeInTheDocument();
@@ -353,8 +592,8 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(screen.getByTestId("workbench-inspector-tab")).toBeInTheDocument();
   });
 
-  it("lets the user pick logo colorway D1-D6, density, and theme Obsidian in tabbed Settings", async () => {
-    const { container } = render(<App />);
+  it("lets the user pick Carbon/Index/Obsidian app icon, reset to theme, density, and theme Obsidian in tabbed Settings", async () => {
+    render(<App />);
     await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
 
     fireEvent.click(screen.getByTestId("settings-toggle-btn"));
@@ -363,13 +602,31 @@ describe("App (Stage 2 Compact M3)", () => {
     // Switch to Appearance tab
     fireEvent.click(screen.getByTestId("settings-tab-appearance"));
 
-    fireEvent.click(screen.getByTestId("logo-opt-d3"));
+    // Legacy d6 resolves to current theme (carbon) with "По теме" active
+    expect(screen.getByTestId("logo-opt-auto")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("logo-opt-carbon")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("logo-opt-d3")).toBeNull();
+
+    // Manual pick Index icon -> stays Index even after switching theme to Obsidian
+    fireEvent.click(screen.getByTestId("logo-opt-index"));
     await waitFor(() =>
-      expect(container.querySelector('header [data-logo-variant="d3"]')).not.toBeNull(),
+      expect(screen.getByTestId("logo-opt-index")).toHaveAttribute("aria-pressed", "true"),
     );
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({ logo_variant: "index" });
+    expect(apiMocks.appSetWindowIcon).toHaveBeenCalledWith("index");
 
     fireEvent.click(screen.getByTestId("theme-opt-obsidian"));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("obsidian"));
+    expect(screen.getByTestId("logo-opt-index")).toHaveAttribute("aria-pressed", "true");
+    expect(document.documentElement.dataset.appIcon).toBe("index");
+
+    // Reset to "По теме" -> follows Obsidian
+    fireEvent.click(screen.getByTestId("logo-opt-auto"));
+    await waitFor(() =>
+      expect(screen.getByTestId("logo-opt-obsidian")).toHaveAttribute("aria-pressed", "true"),
+    );
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({ logo_variant: "auto" });
+    expect(document.documentElement.dataset.appIcon).toBe("obsidian");
 
     fireEvent.click(screen.getByTestId("density-opt-compact"));
     await waitFor(() => expect(document.documentElement.dataset.density).toBe("compact"));
@@ -430,22 +687,21 @@ describe("App (Stage 2 Compact M3)", () => {
     }));
 
     render(<App />);
-    // Empty chat centers the composer inside agent-empty-stage
-    await waitFor(() => expect(screen.getByTestId("agent-empty-stage")).toBeInTheDocument());
-    expect(screen.getByTestId("agent-centered-composer")).toBeInTheDocument();
-    expect(screen.queryByTestId("agent-bottom-composer")).toBeNull();
+    // Bottom composer is always pinned cleanly in Studio V2
+    await waitFor(() => expect(screen.getByTestId("agent-bottom-composer")).toBeInTheDocument());
 
-    // Open unified 3-column model/endpoint/reasoning popover
+    // Open compact 2-column model/connection popover with bottom reasoning slider
     const trigger = screen.getByTestId("agent-model-picker-trigger");
     fireEvent.click(trigger);
     await waitFor(() =>
       expect(screen.getByTestId("agent-model-picker-popover")).toBeInTheDocument(),
     );
 
-    // Left: endpoints, Center: live models, Right: reasoning levels
+    // Left: endpoints, Right: searchable live models, Bottom: discrete reasoning slider
     expect(screen.getByTestId("mp-endpoint-google-gemini")).toBeInTheDocument();
     expect(screen.getByTestId("mp-endpoint-openrouter")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("mp-model-gemini-2.5-pro")).toBeInTheDocument());
+    expect(screen.getByTestId("mp-reasoning-slider")).toBeInTheDocument();
 
     // Select model + reasoning level "high"
     fireEvent.click(screen.getByTestId("mp-model-gemini-2.5-pro"));
@@ -869,7 +1125,7 @@ describe("App (Stage 2 Compact M3)", () => {
     expect(screen.getByTestId("sidebar-batch-worker-20").textContent).toContain("day1.rpy");
   });
 
-  it("Floating HUD adapts context window to active harness model, shows active CLI source and account quotas", async () => {
+  it("Composer context/quota popover adapts context window to active harness model and shows account quotas", async () => {
     apiMocks.retrHarnessesDetect.mockResolvedValue({
       harnesses: [
         {
@@ -913,16 +1169,16 @@ describe("App (Stage 2 Compact M3)", () => {
     ]);
 
     render(<App />);
-    await waitFor(() => expect(screen.getByTestId("hud-toggle-btn")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+    await waitFor(() => expect(screen.getByTestId("composer-context-trigger")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("composer-context-trigger"));
 
-    await waitFor(() => expect(screen.getByTestId("hud-quota-codex")).toBeInTheDocument());
-    expect(screen.getByTestId("hud-active-source").textContent).toContain("OpenAI Codex");
-    expect(screen.getByTestId("hud-active-source").textContent).toContain("GPT-6.2-Sol");
-    expect(screen.getByTestId("hud-ctx-value").textContent).toContain("500k");
-    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("Plus");
-    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("5ч лимит");
-    expect(screen.getByTestId("hud-quota-codex").textContent).toContain("3%");
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-context-quota-codex")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("composer-context-value").textContent).toContain("500k");
+    expect(screen.getByTestId("composer-context-quota-codex").textContent).toContain("Plus");
+    expect(screen.getByTestId("composer-context-quota-codex").textContent).toContain("5ч лимит");
+    expect(screen.getByTestId("composer-context-quota-codex").textContent).toContain("3%");
   });
 
   it("allows routing subagent fast/strong slots to external CLI harnesses or API endpoints in SettingsDrawer", async () => {
@@ -1068,19 +1324,35 @@ describe("App (Stage 2 Compact M3)", () => {
     fireEvent.click(screen.getByTestId("harness-login-btn-codex-work"));
     await waitFor(() => expect(apiMocks.retrHarnessAuthLogin).toHaveBeenCalledWith("codex-work", undefined));
 
-    // Delete unavailable connection
+    // Removal always requires a separate decision, even with the CLI missing.
     fireEvent.click(screen.getByTestId("harness-delete-btn-claude-missing"));
+    expect(apiMocks.retrHarnessDelete).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("settings-drawer")).toBeInTheDocument();
+    expect(apiMocks.retrHarnessDelete).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("harness-delete-btn-claude-missing"));
+    fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
     await waitFor(() => expect(apiMocks.retrHarnessDelete).toHaveBeenCalledWith("claude-missing", true));
   });
 
-  it("opens OnboardingWizard on first launch (onboarding_completed=false) and saves completion", async () => {
+  it("starts without requiring an account and opens the CLI wizard on request", async () => {
+    apiMocks.retrProjectState.mockResolvedValue(null);
+    apiMocks.retrListRecentProjects.mockResolvedValue([]);
     useRetrStore.setState({ onboardingOpen: false });
     apiMocks.settingsGet.mockResolvedValue({
       settings: { ...defaultSettings, onboarding_completed: false },
     });
 
     render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+    expect(screen.queryByTestId("onboarding-wizard")).toBeNull();
+    expect(screen.getByRole("button", { name: /Открыть игру/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Подключить ИИ/ }));
+    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+    fireEvent.click(screen.getByTestId("open-cli-wizard"));
     await waitFor(() => expect(screen.getByTestId("onboarding-wizard")).toBeInTheDocument());
+    fireEvent.keyDown(window, { ctrlKey: true, code: "Comma" });
+    expect(screen.queryByTestId("settings-drawer")).toBeNull();
     fireEvent.click(screen.getByTestId("onboarding-next-btn"));
     fireEvent.click(screen.getByTestId("onboarding-finish-btn"));
 
@@ -1184,33 +1456,35 @@ describe("App (Stage 2 Compact M3)", () => {
     );
   });
 
-  it("hides OpenCode/pi from OnboardingWizard and groups them under Experimental in SettingsDrawer", async () => {
+  it("offers OpenCode in the CLI wizard and keeps pi experimental", async () => {
     apiMocks.settingsGet.mockResolvedValue({
       settings: { ...defaultSettings, onboarding_completed: false },
     });
     render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+    fireEvent.click(screen.getByTestId("open-cli-wizard"));
     await waitFor(() => expect(screen.getByTestId("onboarding-wizard")).toBeInTheDocument());
 
-    // Onboarding shows only primary harnesses (Antigravity, Codex, Claude Code)
+    // Onboarding shows only primary harnesses (Antigravity, Codex, Claude Code, OpenCode)
     expect(screen.getByTestId("onboarding-preset-antigravity")).toBeInTheDocument();
     expect(screen.getByTestId("onboarding-preset-codex")).toBeInTheDocument();
     expect(screen.getByTestId("onboarding-preset-claude_code")).toBeInTheDocument();
-    expect(screen.queryByTestId("onboarding-preset-opencode")).toBeNull();
+    expect(screen.getByTestId("onboarding-preset-opencode")).toBeInTheDocument();
     expect(screen.queryByTestId("onboarding-preset-pi")).toBeNull();
 
     fireEvent.click(screen.getByTestId("onboarding-skip-btn"));
     await waitFor(() => expect(screen.queryByTestId("onboarding-wizard")).toBeNull());
 
-    // SettingsDrawer places OpenCode and pi in the Experimental section
-    fireEvent.click(screen.getByTestId("settings-toggle-btn"));
-    fireEvent.click(screen.getByTestId("settings-tab-harnesses"));
+    // Closing the wizard returns to SettingsDrawer on Программы CLI where only pi is experimental
     const expSection = await screen.findByTestId("harnesses-experimental-section");
     expect(expSection.textContent).toContain("Экспериментальные");
-    expect(expSection.querySelector('[data-testid="add-harness-preset-opencode"]')).not.toBeNull();
+    expect(expSection.querySelector('[data-testid="add-harness-preset-opencode"]')).toBeNull();
     expect(expSection.querySelector('[data-testid="add-harness-preset-pi"]')).not.toBeNull();
   });
 
-  it("shows only active harness quota in FloatingHud and all accounts in QuotasModal", async () => {
+  it("shows only active harness quota in composer context popover and all accounts in QuotasModal", async () => {
     apiMocks.retrHarnessesDetect.mockResolvedValue({
       harnesses: [
         {
@@ -1263,15 +1537,17 @@ describe("App (Stage 2 Compact M3)", () => {
     ]);
 
     render(<App />);
-    await waitFor(() => expect(screen.getByTestId("hud-toggle-btn")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+    await waitFor(() => expect(screen.getByTestId("composer-context-trigger")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("composer-context-trigger"));
 
-    // FloatingHud shows ONLY the active harness (codex), NOT claude_code
-    await waitFor(() => expect(screen.getByTestId("hud-quota-codex")).toBeInTheDocument());
-    expect(screen.queryByTestId("hud-quota-claude_code")).toBeNull();
+    // Composer popover shows ONLY the active harness (codex), NOT claude_code
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-context-quota-codex")).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("composer-context-quota-claude_code")).toBeNull();
 
     // Clicking "Все аккаунты" opens QuotasModal with both accounts
-    fireEvent.click(screen.getByTestId("hud-quotas-all-btn"));
+    fireEvent.click(screen.getByTestId("composer-context-quotas-all-btn"));
     await waitFor(() => expect(screen.getByTestId("quotas-modal")).toBeInTheDocument());
     expect(screen.getByTestId("modal-quota-codex")).toBeInTheDocument();
     expect(screen.getByTestId("modal-quota-claude_code")).toBeInTheDocument();
@@ -1314,9 +1590,9 @@ describe("App (Stage 2 Compact M3)", () => {
     await waitFor(() => expect(screen.queryByTestId("update-modal")).toBeNull());
     expect(screen.queryByTestId("titlebar-update-badge")).toBeNull();
 
-    // SettingsDrawer Project tab has check_updates_on_start toggle and skipped version indicator
+    // Updates are grouped with the installed version.
     fireEvent.click(screen.getByTestId("settings-toggle-btn"));
-    fireEvent.click(screen.getByTestId("settings-tab-project"));
+    fireEvent.click(screen.getByTestId("settings-tab-about"));
     const toggle = (await screen.findByTestId(
       "settings-check-updates-toggle",
     )) as HTMLInputElement;
@@ -1325,5 +1601,1576 @@ describe("App (Stage 2 Compact M3)", () => {
     await waitFor(() =>
       expect(apiMocks.settingsSet).toHaveBeenCalledWith({ check_updates_on_start: true }),
     );
+  });
+
+  it("handles discrete reasoning slider: keyboard, modelIdOverride, no-reasoning model, single option, and no index bleed", async () => {
+    let activeHarness = {
+      id: "antigravity",
+      name: "Antigravity",
+      kind: "antigravity" as const,
+      driver_kind: "acp" as const,
+      installed: true,
+      binary_path: "C:/bin/agy.exe",
+      version: "2.0.0",
+      default_model: "gemini-3-low",
+      reasoning: "low" as const,
+      extra_args: [],
+      strict_isolation: true,
+      binary_override: null,
+      supports_model_listing: true,
+    };
+    apiMocks.retrHarnessesDetect.mockImplementation(async () => ({
+      harnesses: [activeHarness],
+      presets: [],
+      active_harness_id: "antigravity",
+    }));
+    apiMocks.retrHarnessUpsert.mockImplementation(async (profile) => {
+      activeHarness = {
+        ...activeHarness,
+        default_model: profile.default_model,
+        reasoning: profile.reasoning,
+      };
+      return { harnesses: [activeHarness], presets: [], active_harness_id: "antigravity" };
+    });
+    apiMocks.retrHarnessListModels.mockResolvedValue([
+      {
+        id: "gemini-3-pro",
+        display_name: "Gemini 3 Pro",
+        context_limit: 1_000_000,
+        supports_reasoning: true,
+        default_reasoning: "low",
+        reasoning_levels: [
+          { value: "low", model_id_override: "gemini-3-low", description: "Быстрый вариант" },
+          { value: "high", model_id_override: "gemini-3-high", description: "Глубокий вариант" },
+        ],
+      },
+      {
+        id: "fast-no-think",
+        display_name: "Fast Plain",
+        context_limit: 128_000,
+        supports_reasoning: false,
+      },
+      {
+        id: "single-think",
+        display_name: "Single Think",
+        context_limit: 200_000,
+        supports_reasoning: true,
+        default_reasoning: "high",
+        reasoning_levels: [{ value: "high", model_id_override: "single-high" }],
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-trigger")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => expect(screen.getByTestId("mp-model-gemini-3-pro")).toBeInTheDocument());
+
+    // 1. Model with skipped levels (low, high) and modelIdOverride: keyboard End moves to high & commits override ID
+    const slider = screen.getByTestId("mp-reasoning-slider");
+    expect(slider).toHaveAttribute("aria-valuemin", "0");
+    expect(slider).toHaveAttribute("aria-valuemax", "1");
+    expect(slider).toHaveAttribute("aria-valuetext", "Низкий (по умолчанию)");
+    fireEvent.keyDown(slider, { key: "End" });
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "antigravity",
+          default_model: "gemini-3-high",
+          reasoning: "high",
+        }),
+      ),
+    );
+    expect(screen.getByTestId("mp-reasoning-value").textContent).toContain("Высокий");
+
+    // 2. Switching to model without reasoning hides the reasoning row completely
+    fireEvent.click(screen.getByTestId("mp-model-fast-no-think"));
+    await waitFor(() => expect(screen.queryByTestId("mp-reasoning-bar")).toBeNull());
+
+    // 3. Switching to model with single reasoning option keeps the row label without a slider
+    fireEvent.click(screen.getByTestId("mp-model-single-think"));
+    await waitFor(() => expect(screen.getByTestId("mp-reasoning-bar")).toBeInTheDocument());
+    expect(screen.queryByTestId("mp-reasoning-slider")).toBeNull();
+    expect(screen.getByTestId("mp-reasoning-value").textContent).toContain("Высокий");
+  });
+
+  it("preserves slash input on Escape, executes /bi -> Bible, and persists drafts per session", async () => {
+    apiMocks.retrListSessions.mockResolvedValue([
+      {
+        id: 1,
+        title: "Чат 1",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: null,
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: null,
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      {
+        id: 2,
+        title: "Чат 2",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: null,
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: null,
+        created_at: 1001,
+        updated_at: 1001,
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("agent-composer-input")).toBeInTheDocument());
+
+    // Unknown context limit shows em-dash "—" instead of a fake percentage
+    expect(screen.getByTestId("composer-context-pct").textContent).toBe("—");
+
+    // Persist draft across session switch
+    const composer = screen.getByTestId("agent-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "Черновик для чата 1" } });
+    expect(composer.value).toBe("Черновик для чата 1");
+
+    fireEvent.click(screen.getByTestId("sidebar-session-2"));
+    await waitFor(() => expect(composer.value).toBe(""));
+    fireEvent.click(screen.getByTestId("sidebar-session-1"));
+    await waitFor(() => expect(composer.value).toBe("Черновик для чата 1"));
+
+    // Slash menu: /bi -> Escape keeps "/bi", typing again reopens, Enter opens full-size Bible modal
+    fireEvent.change(composer, { target: { value: "/bi" } });
+    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("slash-opt-bible")).toBeInTheDocument();
+
+    fireEvent.keyDown(composer, { key: "Escape" });
+    expect(screen.queryByTestId("slash-command-menu")).toBeNull();
+    expect(composer.value).toBe("/bi");
+
+    fireEvent.change(composer, { target: { value: "/bib" } });
+    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() => expect(screen.getByTestId("bible-modal")).toBeInTheDocument());
+  });
+
+  it("opens full-size Bible on selected speaker, preserves draft across tabs, guards unsaved close, and reflects update in Inspector", async () => {
+    const miraCard = {
+      tag: "mira",
+      original_name: "Mira",
+      translated_name: "Мира",
+      gender: "f",
+      speech_style: "Говорит коротко.",
+      addressing: { ren: "на «ты»" },
+      notes: null,
+    };
+    apiMocks.retrGetBible.mockResolvedValue({
+      style_rules_md: "Использовать «ёлочки».",
+      write_policy: "checkpoint",
+      characters: [miraCard],
+      glossary: [],
+    });
+    apiMocks.retrQueryEntries.mockResolvedValue([
+      {
+        id: 101,
+        file_id: 1,
+        order_index: 0,
+        block_kind: "dialogue",
+        tl_id: "mira_01",
+        speaker_tag: "mira",
+        scene_label: "station",
+        original_text: "You came back.",
+        current_text: "Ты вернулся.",
+        review_status: "draft",
+        qa_status: "ok",
+        qa_issues: [],
+        bookmarked: false,
+        rev: 1,
+        pending_staged: [],
+        context: { source_file: "script.rpy", line: 43, stage_directions: [] },
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+
+    // Wait for entries to load on Workbench switch, select Mira's entry & open Bible from TitleBar
+    await waitFor(() => expect(useRetrStore.getState().entries.length).toBeGreaterThan(0));
+    await useRetrStore.getState().selectEntry(101);
+    fireEvent.click(screen.getByTestId("titlebar-bible-btn"));
+    await waitFor(() => expect(screen.getByTestId("bible-modal")).toBeInTheDocument());
+    const styleField = screen.getByTestId("bible-char-style") as HTMLTextAreaElement;
+    expect(styleField.value).toBe("Говорит коротко.");
+
+    // Edit speech style, switch to Glossary tab and back -> draft is preserved
+    fireEvent.change(styleField, { target: { value: "Говорит коротко и с иронией." } });
+    fireEvent.click(screen.getByTestId("bible-tab-glossary"));
+    expect(screen.queryByTestId("bible-char-style")).toBeNull();
+    fireEvent.click(screen.getByTestId("bible-tab-characters"));
+    expect((screen.getByTestId("bible-char-style") as HTMLTextAreaElement).value).toBe(
+      "Говорит коротко и с иронией.",
+    );
+
+    // Attempt to close while dirty -> triggers confirmation dialog instead of losing edits
+    fireEvent.click(screen.getByTestId("bible-close-btn"));
+    await waitFor(() =>
+      expect(screen.getByText("Сохранить изменения в Библии?")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Остаться" }));
+    expect(screen.getByTestId("bible-modal")).toBeInTheDocument();
+
+    // Save changes -> commits character atomically via retrSaveBibleBatch and updates Workbench Inspector
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() =>
+      expect(apiMocks.retrSaveBibleBatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          characters: [
+            expect.objectContaining({
+              previous_tag: "mira",
+              card: expect.objectContaining({
+                tag: "mira",
+                speech_style: "Говорит коротко и с иронией.",
+              }),
+            }),
+          ],
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByTestId("bible-close-btn"));
+    await waitFor(() => expect(screen.queryByTestId("bible-modal")).toBeNull());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Инспектор" }));
+    await waitFor(() => expect(screen.getByTestId("inspector-character-card")).toBeInTheDocument());
+    expect(screen.getByTestId("inspector-character-card").textContent).toContain(
+      "Говорит коротко и с иронией.",
+    );
+  });
+
+  it("scopes Workbench bulk actions to visible search results (R5) and resets filters on Agent Review", async () => {
+    const stagedRow = {
+      id: 201,
+      file_id: 1,
+      order_index: 2,
+      block_kind: "dialogue" as const,
+      tl_id: "line_201",
+      speaker_tag: "ren",
+      scene_label: "station",
+      original_text: "I let it go.",
+      current_text: "Я его отпустил.",
+      review_status: "draft" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      rev: 1,
+      pending_staged: [
+        {
+          id: 901,
+          entry_id: 201,
+          proposed_text: "Я его пропустил.",
+          reason: "Точнее по контексту",
+          base_rev: 1,
+          is_stale: false,
+          qa_status: "ok" as const,
+          qa_issues: [],
+          driver_kind: "builtin_api",
+          model: "gpt-4o-mini",
+          created_at: 1000,
+        },
+      ],
+      context: null,
+    };
+    apiMocks.retrQueryEntries.mockResolvedValue([stagedRow]);
+    apiMocks.retrSearchEntries.mockResolvedValue([stagedRow]);
+
+    render(<App />);
+    // Live staged summary card in Agent shows review button & total project count (no reject-all X)
+    await waitFor(() => expect(screen.getByTestId("agent-review-staged-btn")).toBeInTheDocument());
+    expect(screen.getByTestId("staged-total-count").textContent).toContain("2 предложения");
+
+    // Pre-set a file & search query, then click "Проверить" -> resets file, scene, search and switches to Workbench staged
+    useRetrStore.setState({ selectedFileId: 1, selectedSceneLabel: "intro", searchQuery: "old" });
+    fireEvent.click(screen.getByTestId("agent-review-staged-btn"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    expect(useRetrStore.getState()).toMatchObject({
+      selectedFileId: null,
+      selectedSceneLabel: undefined,
+      searchQuery: "",
+      filterPreset: "staged",
+    });
+
+    // Search narrows bulk actions strictly to visible staged_ids via retrAcceptScope (NEVER retrAcceptSingle)
+    await useRetrStore.getState().setSearchQuery("let it go");
+    await waitFor(() => expect(screen.getByTestId("wb-accept-clean-btn")).toBeInTheDocument());
+    expect(screen.getByTestId("wb-bulk-scope").textContent).toContain("Поиск «let it go»");
+    fireEvent.click(screen.getByTestId("wb-accept-clean-btn"));
+    await waitFor(() =>
+      expect(apiMocks.retrAcceptScope).toHaveBeenCalledWith(
+        { kind: "staged_ids", staged_ids: [901] },
+        true,
+      ),
+    );
+    expect(apiMocks.retrAcceptSingle).not.toHaveBeenCalled();
+  });
+
+  it("Review #1: bulk accept/reject protects manual edits, competing candidates, QA warnings, and prevents double-apply across all views", async () => {
+    const mixedRows = [
+      {
+        id: 301,
+        file_id: 1,
+        order_index: 0,
+        block_kind: "dialogue" as const,
+        tl_id: "l_stale",
+        speaker_tag: "mira",
+        scene_label: "s1",
+        original_text: "Manual line",
+        current_text: "Ручная правка",
+        review_status: "draft" as const,
+        qa_status: "ok" as const,
+        qa_issues: [],
+        bookmarked: false,
+        rev: 2,
+        updated_at: 1000,
+        pending_staged: [
+          {
+            id: 701,
+            entry_id: 301,
+            run_id: 1,
+            base_rev: 1,
+            is_stale: true,
+            proposed_text: "Старое предложение",
+            reason: null,
+            qa_status: "ok" as const,
+            qa_issues: [],
+            state: "pending",
+            created_at: 1000,
+          },
+        ],
+        context: null,
+      },
+      {
+        id: 302,
+        file_id: 1,
+        order_index: 1,
+        block_kind: "dialogue" as const,
+        tl_id: "l_comp",
+        speaker_tag: "ren",
+        scene_label: "s1",
+        original_text: "Competing line",
+        current_text: "",
+        review_status: "untranslated" as const,
+        qa_status: "ok" as const,
+        qa_issues: [],
+        bookmarked: false,
+        rev: 1,
+        updated_at: 1000,
+        pending_staged: [
+          {
+            id: 702,
+            entry_id: 302,
+            run_id: 1,
+            base_rev: 1,
+            is_stale: false,
+            proposed_text: "Вариант 1",
+            reason: null,
+            qa_status: "ok" as const,
+            qa_issues: [],
+            state: "pending",
+            created_at: 1000,
+          },
+          {
+            id: 703,
+            entry_id: 302,
+            run_id: 2,
+            base_rev: 1,
+            is_stale: false,
+            proposed_text: "Вариант 2",
+            reason: null,
+            qa_status: "ok" as const,
+            qa_issues: [],
+            state: "pending",
+            created_at: 1001,
+          },
+        ],
+        context: null,
+      },
+      {
+        id: 303,
+        file_id: 1,
+        order_index: 2,
+        block_kind: "string" as const,
+        tl_id: null,
+        speaker_tag: null,
+        scene_label: null,
+        original_text: "Save",
+        current_text: "",
+        review_status: "untranslated" as const,
+        qa_status: "ok" as const,
+        qa_issues: [],
+        bookmarked: false,
+        rev: 1,
+        updated_at: 1000,
+        pending_staged: [
+          {
+            id: 704,
+            entry_id: 303,
+            run_id: 1,
+            base_rev: 1,
+            is_stale: false,
+            proposed_text: "Очень длинная кнопка сохранения",
+            reason: null,
+            qa_status: "warning" as const,
+            qa_issues: [{ code: "QA_LENGTH_OVERFLOW", severity: "warning" as const, message: "Длинно" }],
+            state: "pending",
+            created_at: 1000,
+          },
+        ],
+        context: null,
+      },
+      {
+        id: 304,
+        file_id: 1,
+        order_index: 3,
+        block_kind: "dialogue" as const,
+        tl_id: "l_clean",
+        speaker_tag: "mira",
+        scene_label: "s1",
+        original_text: "Clean line",
+        current_text: "",
+        review_status: "untranslated" as const,
+        qa_status: "ok" as const,
+        qa_issues: [],
+        bookmarked: false,
+        rev: 1,
+        updated_at: 1000,
+        pending_staged: [
+          {
+            id: 705,
+            entry_id: 304,
+            run_id: 1,
+            base_rev: 1,
+            is_stale: false,
+            proposed_text: "Чистый перевод",
+            reason: null,
+            qa_status: "ok" as const,
+            qa_issues: [],
+            state: "pending",
+            created_at: 1000,
+          },
+        ],
+        context: null,
+      },
+    ];
+    apiMocks.retrProjectState.mockResolvedValue({
+      ...sampleProject,
+      overview: { ...sampleProject.overview, pending_staged_count: 5, conflict_staged_count: 1 },
+    });
+    apiMocks.retrQueryEntries.mockImplementation(async (filter) =>
+      filter?.only_conflicts ? [mixedRows[0]] : mixedRows,
+    );
+    apiMocks.retrSearchEntries.mockResolvedValue(mixedRows);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("wb-accept-clean-btn")).toBeInTheDocument());
+
+    // 1. Normal view: Clean = 1 (QA OK only, excludes warning/stale/competing), All = 2 (excludes stale & competing)
+    expect(screen.getByTestId("wb-accept-clean-btn")).toHaveTextContent("Чистые (1)");
+    expect(screen.getByTestId("wb-accept-all-btn")).toHaveTextContent("Принять все (2)");
+
+    // 2. Conflicts filter: both Accept Clean and Accept All MUST be disabled (0 eligible!)
+    fireEvent.click(screen.getByTestId("wb-filter-conflicts"));
+    await waitFor(() => expect(screen.getByTestId("wb-accept-all-btn")).toHaveTextContent("Принять все (0)"));
+    expect(screen.getByTestId("wb-accept-clean-btn")).toBeDisabled();
+    expect(screen.getByTestId("wb-accept-all-btn")).toBeDisabled();
+
+    // 3. Search view: same counts, and double-click fires ONLY ONE retrAcceptScope (never retrAcceptSingle)
+    let resolveAccept!: (v: unknown) => void;
+    apiMocks.retrAcceptScope.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAccept = resolve; }),
+    );
+    await useRetrStore.getState().setSearchQuery("line");
+    await waitFor(() => expect(screen.getByTestId("wb-accept-all-btn")).toHaveTextContent("Принять все (2)"));
+    expect(screen.getByTestId("wb-accept-clean-btn")).toHaveTextContent("Чистые (1)");
+
+    const acceptAllBtn = screen.getByTestId("wb-accept-all-btn");
+    fireEvent.click(acceptAllBtn);
+    fireEvent.click(acceptAllBtn);
+    await waitFor(() => expect(apiMocks.retrAcceptScope).toHaveBeenCalledTimes(1));
+    expect(apiMocks.retrAcceptScope).toHaveBeenCalledWith(
+      { kind: "staged_ids", staged_ids: [701, 702, 703, 704, 705] },
+      false,
+    );
+    expect(apiMocks.retrAcceptSingle).not.toHaveBeenCalled();
+
+    resolveAccept({
+      report: { accepted_count: 2, skipped_conflicts: 1, skipped_competing: 1, skipped_qa: 0 },
+      overview: sampleProject.overview,
+      files: sampleProject.files,
+      checkpoints: [],
+    });
+    await waitFor(() => expect(useRetrStore.getState().bulkActionBusy).toBe(false));
+
+    // 4. Reject sends ONLY the exact confirmed staged_ids snapshot
+    fireEvent.click(screen.getByTestId("wb-reject-btn"));
+    await waitFor(() => expect(screen.getByText("Отклонить предложения?")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Отклонить (5)" }));
+    await waitFor(() =>
+      expect(apiMocks.retrRejectScope).toHaveBeenCalledWith({
+        kind: "staged_ids",
+        staged_ids: [701, 702, 703, 704, 705],
+      }),
+    );
+  });
+
+  it("Review #2: Workbench keeps scope & rows atomic on slow load, out-of-order responses, errors, unnamed scenes, and removes right-panel duplicate", async () => {
+    const twoFilesProject: RetrProjectState = {
+      ...sampleProject,
+      files: [
+        { ...sampleProject.files[0], id: 1, rel_tl_path: "fileA.rpy", pending_staged_count: 1 },
+        { ...sampleProject.files[0], id: 2, rel_tl_path: "fileB.rpy", pending_staged_count: 1 },
+      ],
+    };
+    const rowA = {
+      id: 401,
+      file_id: 1,
+      order_index: 0,
+      block_kind: "dialogue" as const,
+      tl_id: "a1",
+      speaker_tag: "mira",
+      scene_label: "intro",
+      original_text: "From A",
+      current_text: "",
+      review_status: "untranslated" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      rev: 1,
+      updated_at: 1000,
+      pending_staged: [
+        {
+          id: 801,
+          entry_id: 401,
+          run_id: 1,
+          base_rev: 1,
+          is_stale: false,
+          proposed_text: "Из A",
+          reason: null,
+          qa_status: "ok" as const,
+          qa_issues: [],
+          state: "pending",
+          created_at: 1000,
+        },
+      ],
+      context: null,
+    };
+    const rowB = {
+      ...rowA,
+      id: 402,
+      file_id: 2,
+      tl_id: "b1",
+      original_text: "From B",
+      pending_staged: [{ ...rowA.pending_staged[0], id: 802, entry_id: 402, proposed_text: "Из B" }],
+    };
+
+    apiMocks.retrProjectState.mockResolvedValue(twoFilesProject);
+    apiMocks.retrListScenes.mockResolvedValue([
+      { file_id: 1, rel_tl_path: "fileA.rpy", scene_label: "intro", total_entries: 1, untranslated_count: 1, pending_staged_count: 1, qa_issue_count: 0 },
+      { file_id: 1, rel_tl_path: "fileA.rpy", scene_label: null, total_entries: 1, untranslated_count: 1, pending_staged_count: 0, qa_issue_count: 0 },
+    ]);
+
+    let resolveSlowA!: (rows: unknown[]) => void;
+    let resolveB!: (rows: unknown[]) => void;
+    let slowAUsed = false;
+    apiMocks.retrQueryEntries.mockImplementation(async (filter) => {
+      if (filter?.file_id === 1 && !slowAUsed && !filter.scene_label_is_null) {
+        slowAUsed = true;
+        return new Promise((resolve) => { resolveSlowA = resolve; });
+      }
+      if (filter?.file_id === 2) {
+        return new Promise((resolve) => { resolveB = resolve; });
+      }
+      if (filter?.scene_label_is_null) {
+        return [{ ...rowA, id: 403, scene_label: null, original_text: "Unnamed string", pending_staged: [] }];
+      }
+      return [rowA];
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+
+    // No duplicate "Чистые → Draft" button inside the right panel!
+    const rightPanel = screen.getByTestId("workbench-right-panel");
+    expect(within(rightPanel).queryByText(/Чистые → Draft/)).toBeNull();
+
+    // Select File A (slow), then immediately switch to File B (faster)
+    fireEvent.click(screen.getByTestId("wb-file-1"));
+    await waitFor(() => expect(screen.getByTestId("wb-loading-state")).toBeInTheDocument());
+    expect(screen.queryByTestId("wb-bulk-bar")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("wb-file-2"));
+    await waitFor(() => expect(resolveB).toBeDefined());
+    resolveB([rowB]);
+    await waitFor(() => expect(screen.getByTestId("wb-bulk-scope")).toHaveTextContent("fileB.rpy · 1"));
+
+    // Late out-of-order response for File A resolves AFTER File B -> MUST be ignored!
+    resolveSlowA?.([rowA]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useRetrStore.getState().entries.map((e) => e.id)).toEqual([402]);
+    expect(screen.getByTestId("wb-bulk-scope")).toHaveTextContent("fileB.rpy · 1");
+
+    // Switching back to File A with an error clears File B's stale rows and disables bulk actions
+    apiMocks.retrQueryEntries.mockRejectedValueOnce(new Error("DB busy"));
+    fireEvent.click(screen.getByTestId("wb-file-1"));
+    await waitFor(() => expect(screen.getByTestId("wb-error-state")).toBeInTheDocument());
+    expect(useRetrStore.getState().entries).toEqual([]);
+    expect(screen.queryByTestId("wb-bulk-bar")).toBeNull();
+
+    // Unnamed scene passes scene_label_is_null: true
+    fireEvent.click(screen.getByTestId("wb-scene-1-__global__"));
+    await waitFor(() =>
+      expect(apiMocks.retrQueryEntries).toHaveBeenCalledWith(
+        expect.objectContaining({
+          file_id: 1,
+          scene_label: null,
+          scene_label_is_null: true,
+        }),
+      ),
+    );
+  });
+
+  it("Review #3: Bible blocks key collisions before write, saves swaps/renames atomically, allows clean retry after failure, and preserves edits/selection during in-flight swap", async () => {
+    let liveChars = [
+      {
+        tag: "mira",
+        original_name: "Mira",
+        translated_name: "Мира",
+        gender: "f",
+        speech_style: "Коротко",
+        addressing: {},
+        notes: null,
+      },
+      {
+        tag: "ren",
+        original_name: "Ren",
+        translated_name: "Рен",
+        gender: "m",
+        speech_style: "Спокойно",
+        addressing: {},
+        notes: null,
+      },
+    ];
+    let liveGlossary = [
+      {
+        id: 1,
+        source_term: "Station",
+        target_term: "Станция",
+        case_sensitive: false,
+        forbidden: [],
+        notes: null,
+      },
+      {
+        id: 2,
+        source_term: "Ticket",
+        target_term: "Билет",
+        case_sensitive: false,
+        forbidden: [],
+        notes: null,
+      },
+    ];
+
+    const applyBatch = (batch: {
+      characters: Array<{ previous_tag: string | null; card: (typeof liveChars)[number] }>;
+      glossary: Array<{
+        previous_source_term: string | null;
+        term: Omit<(typeof liveGlossary)[number], "id">;
+      }>;
+      style_rules_md: string | null;
+    }) => {
+      const nextTags = new Set(batch.characters.map((x) => x.card.tag));
+      const freedTags = new Set(
+        batch.characters
+          .map((x) => x.previous_tag)
+          .filter((t): t is string => t !== null && t.length > 0 && !nextTags.has(t)),
+      );
+      const charMap = new Map(
+        liveChars.filter((c) => !freedTags.has(c.tag)).map((c) => [c.tag, c]),
+      );
+      for (const item of batch.characters) charMap.set(item.card.tag, item.card);
+      liveChars = Array.from(charMap.values());
+
+      const nextSources = new Set(batch.glossary.map((x) => x.term.source_term));
+      const freedSources = new Set(
+        batch.glossary
+          .map((x) => x.previous_source_term)
+          .filter((s): s is string => s !== null && s.length > 0 && !nextSources.has(s)),
+      );
+      const glossMap = new Map(
+        liveGlossary.filter((g) => !freedSources.has(g.source_term)).map((g) => [g.source_term, g]),
+      );
+      let idSeq = 50;
+      for (const item of batch.glossary) {
+        const prev = glossMap.get(item.term.source_term);
+        glossMap.set(item.term.source_term, { id: prev?.id ?? idSeq++, ...item.term });
+      }
+      liveGlossary = Array.from(glossMap.values());
+      return {
+        checkpoint_id: 10,
+        bible: {
+          style_rules_md: batch.style_rules_md ?? "",
+          write_policy: "checkpoint" as const,
+          characters: liveChars,
+          glossary: liveGlossary,
+        },
+        overview: sampleProject.overview,
+        checkpoints: [],
+      };
+    };
+
+    apiMocks.retrGetBible.mockImplementation(async () => ({
+      style_rules_md: "",
+      write_policy: "checkpoint",
+      characters: liveChars,
+      glossary: liveGlossary,
+    }));
+    apiMocks.retrSaveBibleBatch.mockImplementation(async (batch) => applyBatch(batch));
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("titlebar-bible-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("titlebar-bible-btn"));
+    await waitFor(() => expect(screen.getByTestId("bible-editor")).toBeInTheDocument());
+
+    // 1. Occupied key collision: rename mira -> ren while ren still uses ren -> blocked BEFORE any IPC write
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "ren" } });
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(screen.getByTestId("bible-field-error")).toBeInTheDocument());
+    expect(screen.getByTestId("bible-char-tag")).toHaveAttribute("aria-invalid", "true");
+    expect((screen.getByTestId("bible-char-tag") as HTMLInputElement).value).toBe("ren");
+    expect(apiMocks.retrSaveBibleBatch).not.toHaveBeenCalled();
+
+    // 2. Atomic key swap (mira -> ren AND ren -> mira) sent in ONE retrSaveBibleBatch call
+    fireEvent.click(screen.getByRole("option", { name: /Рен/ }));
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "mira" } });
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(apiMocks.retrSaveBibleBatch).toHaveBeenCalledTimes(1));
+    expect(apiMocks.retrUpsertCharacter).not.toHaveBeenCalled();
+    expect(apiMocks.retrDeleteCharacter).not.toHaveBeenCalled();
+    expect(liveChars.find((c) => c.tag === "ren")?.translated_name).toBe("Мира");
+    expect(liveChars.find((c) => c.tag === "mira")?.translated_name).toBe("Рен");
+    // Selection stays bound to Рен, whose key is now "mira"
+    expect((screen.getByTestId("bible-char-tag") as HTMLInputElement).value).toBe("mira");
+
+    // 3. Two new cards with duplicate key -> blocked BEFORE write, drafts preserved
+    apiMocks.retrSaveBibleBatch.mockClear();
+    fireEvent.click(screen.getByTestId("bible-add-char-btn"));
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "kai" } });
+    fireEvent.click(screen.getByTestId("bible-add-char-btn"));
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "kai" } });
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(screen.getByTestId("bible-field-error")).toBeInTheDocument());
+    expect(apiMocks.retrSaveBibleBatch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("bible-delete-char-btn"));
+    fireEvent.click(screen.getByTestId("bible-char-item-kai"));
+    fireEvent.click(screen.getByTestId("bible-delete-char-btn"));
+
+    // 4. Glossary source_term collision -> blocked BEFORE write
+    fireEvent.click(screen.getByTestId("bible-tab-glossary"));
+    fireEvent.change(screen.getByTestId("bible-term-source"), { target: { value: "Ticket" } });
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(screen.getByTestId("bible-field-error")).toBeInTheDocument());
+    expect(screen.getByTestId("bible-term-source")).toHaveAttribute("aria-invalid", "true");
+    expect(apiMocks.retrSaveBibleBatch).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByTestId("bible-term-source"), { target: { value: "Station" } });
+
+    // 5. Atomic failure during rename (mira -> mira_new) keeps modal open AND retries cleanly WITHOUT manually reverting the tag!
+    fireEvent.click(screen.getByTestId("bible-tab-characters"));
+    fireEvent.click(screen.getByTestId("bible-char-item-mira"));
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "mira_new" } });
+    apiMocks.retrSaveBibleBatch.mockRejectedValueOnce(new Error("SQLite abort on delete"));
+    fireEvent.click(screen.getByTestId("bible-close-btn"));
+    await waitFor(() => expect(screen.getByText("Сохранить изменения в Библии?")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить и закрыть" }));
+    await waitFor(() => expect(apiMocks.retrSaveBibleBatch).toHaveBeenCalledTimes(1));
+    // Modal stays open, DB untouched, draft still shows mira_new
+    expect(screen.getByTestId("bible-modal")).toBeInTheDocument();
+    expect(liveChars.some((c) => c.tag === "mira")).toBe(true);
+    expect(liveChars.some((c) => c.tag === "mira_new")).toBe(false);
+    expect((screen.getByTestId("bible-char-tag") as HTMLInputElement).value).toBe("mira_new");
+
+    // Immediate retry of the EXACT SAME form (without manually changing the key) succeeds!
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(apiMocks.retrSaveBibleBatch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(liveChars.some((c) => c.tag === "mira_new")).toBe(true));
+    expect(liveChars.some((c) => c.tag === "mira")).toBe(false);
+    expect((screen.getByTestId("bible-char-tag") as HTMLInputElement).value).toBe("mira_new");
+
+    // 6. Typing edits during an in-flight key swap (mira_new <-> ren) preserves newer edits AND selection under the new key!
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "ren" } });
+    fireEvent.click(screen.getByRole("option", { name: /Мира/ }));
+    fireEvent.change(screen.getByTestId("bible-char-tag"), { target: { value: "mira_new" } });
+    fireEvent.change(screen.getByTestId("bible-char-style"), { target: { value: "Версия 1" } });
+
+    let resolveSlowSwap!: (v: unknown) => void;
+    apiMocks.retrSaveBibleBatch.mockImplementationOnce(
+      (batch) =>
+        new Promise((resolve) => {
+          resolveSlowSwap = () => resolve(applyBatch(batch));
+        }),
+    );
+    fireEvent.click(screen.getByTestId("bible-save-btn"));
+    await waitFor(() => expect(resolveSlowSwap).toBeDefined());
+    // User keeps editing the currently selected card (originally key "ren", being renamed to "mira_new") while save is in-flight!
+    fireEvent.change(screen.getByTestId("bible-char-style"), { target: { value: "Версия 2" } });
+    resolveSlowSwap(undefined);
+    await waitFor(() => expect(screen.getByTestId("bible-save-btn")).not.toBeDisabled());
+    // Selection followed the card to its new persisted key "mira_new" and preserved "Версия 2"!
+    expect((screen.getByTestId("bible-char-tag") as HTMLInputElement).value).toBe("mira_new");
+    expect((screen.getByTestId("bible-char-style") as HTMLTextAreaElement).value).toBe("Версия 2");
+  });
+
+  it("Review #4: preserves per-session attachment across chats/modes, restores scroll after history loads, ignores stale history, and keeps draft on blocked send", async () => {
+    const entryA = {
+      id: 501,
+      file_id: 1,
+      order_index: 0,
+      block_kind: "dialogue" as const,
+      tl_id: "eA",
+      speaker_tag: "mira",
+      scene_label: "s1",
+      original_text: "Line A",
+      current_text: "Реплика A",
+      review_status: "draft" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      rev: 1,
+      updated_at: 1000,
+      pending_staged: [],
+      context: null,
+    };
+    const entryB = {
+      ...entryA,
+      id: 502,
+      order_index: 1,
+      tl_id: "eB",
+      speaker_tag: "ren",
+      original_text: "Line B",
+      current_text: "Реплика B",
+    };
+
+    const longMsgs = Array.from({ length: 12 }, (_, i) => ({
+      id: i + 1,
+      session_id: 1,
+      run_id: null,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Сообщение ${i + 1} в длинном чате`,
+      tool_calls_json: null,
+      attachments_json: null,
+      created_at: 1000 + i,
+    }));
+    const shortMsgs = [
+      {
+        id: 101,
+        session_id: 2,
+        run_id: null,
+        role: "user",
+        content: "Короткий чат",
+        tool_calls_json: null,
+        attachments_json: null,
+        created_at: 2000,
+      },
+    ];
+
+    apiMocks.retrListSessions.mockResolvedValue([
+      {
+        id: 1,
+        title: "Чат 1",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: null,
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 128000,
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      {
+        id: 2,
+        title: "Чат 2",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: null,
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 128000,
+        created_at: 1001,
+        updated_at: 1001,
+      },
+    ]);
+    apiMocks.retrQueryEntries.mockResolvedValue([entryA, entryB]);
+    apiMocks.retrListMessages.mockImplementation(async (sid: number) =>
+      sid === 1 ? longMsgs : shortMsgs,
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("agent-active-feed")).toBeInTheDocument());
+
+    // 1. Blocked send (no connection configured) MUST preserve composer draft text
+    const agentComposer = screen.getByTestId("agent-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(agentComposer, { target: { value: "Несохранённый запрос" } });
+    fireEvent.click(screen.getByTestId("send-prompt-btn"));
+    await waitFor(() => expect(useRetrStore.getState().settingsOpen).toBe(true));
+    expect(agentComposer.value).toBe("Несохранённый запрос");
+    useRetrStore.setState({
+      settingsOpen: false,
+      endpoints: [
+        {
+          id: "ep1",
+          name: "Local",
+          protocol: "open_ai_compat",
+          base_url: "http://localhost:8000/v1",
+          default_model: "gpt-4o-mini",
+          reasoning: "auto",
+          max_concurrency: 2,
+          request_delay_ms: 0,
+          key_present: true,
+          masked_tail: "1234",
+        },
+      ],
+      activeEndpointId: "ep1",
+    });
+
+    // 2. Scroll to middle of long Chat 1, switch to short Chat 2, return to Chat 1 with delayed + out-of-order responses
+    const feed = screen.getByTestId("agent-active-feed");
+    Object.defineProperty(feed, "scrollHeight", { value: 1200, configurable: true });
+    feed.scrollTop = 340;
+    fireEvent.scroll(feed);
+    expect(useRetrStore.getState().feedScrollByKey["c:/games/ddu-dev::russian::1"]).toBe(340);
+
+    let resolveLateChat2!: (rows: unknown[]) => void;
+    let resolveChat1!: (rows: unknown[]) => void;
+    apiMocks.retrListMessages.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLateChat2 = resolve; }),
+    );
+    fireEvent.click(screen.getByTestId("sidebar-session-2"));
+
+    apiMocks.retrListMessages.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveChat1 = resolve; }),
+    );
+    fireEvent.click(screen.getByTestId("sidebar-session-1"));
+
+    // Late Chat 2 response arrives while Chat 1 is active -> MUST be ignored!
+    resolveLateChat2(shortMsgs);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(useRetrStore.getState().messagesSessionId).toBeNull();
+
+    // Chat 1 history resolves -> restores scrollTop = 340 instead of jumping to bottom!
+    resolveChat1(longMsgs);
+    await waitFor(() => expect(useRetrStore.getState().messagesSessionId).toBe(1));
+    await waitFor(() => expect(screen.getByTestId("agent-active-feed").scrollTop).toBe(340));
+
+    // Restore default mock
+    apiMocks.retrListMessages.mockImplementation(async (sid: number) =>
+      sid === 1 ? longMsgs : shortMsgs,
+    );
+
+    // 3. Per-session attachment across chats & modes (Workbench -> Agent)
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    await waitFor(() => expect(useRetrStore.getState().entries).toHaveLength(2));
+
+    // Chat 1: select entry A, draft text
+    await useRetrStore.getState().selectEntry(501);
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #1 · mira"));
+
+    // Switch to Chat 2, select entry B
+    await useRetrStore.getState().selectSession(2);
+    await useRetrStore.getState().selectEntry(502);
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #2 · ren"));
+
+    // Return to Chat 1 in Workbench -> STILL shows entry A (NOT entry B!)
+    await useRetrStore.getState().selectSession(1);
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #1 · mira"));
+
+    // Switch to Agent mode -> STILL shows entry A and sends attachment A!
+    fireEvent.click(screen.getByTestId("mode-tab-agent"));
+    await waitFor(() => expect(screen.getByTestId("agent-ctx-chip")).toHaveTextContent("@script.rpy #1 · mira"));
+    fireEvent.click(screen.getByTestId("send-prompt-btn"));
+    await waitFor(() =>
+      expect(apiMocks.retrAgentSend).toHaveBeenCalledWith(
+        1,
+        "Несохранённый запрос",
+        expect.objectContaining({
+          attachments: [{ entry_id: 501, file_id: 1, scene_label: "s1" }],
+        }),
+      ),
+    );
+
+    // 4. Dismissed attachment stays dismissed across chat & mode switches
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    await useRetrStore.getState().selectEntry(501);
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip-remove")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("wb-ctx-chip-remove"));
+    expect(screen.queryByTestId("wb-ctx-chip")).toBeNull();
+
+    await useRetrStore.getState().selectSession(2);
+    await useRetrStore.getState().selectEntry(502);
+    await useRetrStore.getState().selectSession(1);
+    expect(screen.queryByTestId("wb-ctx-chip")).toBeNull();
+    fireEvent.click(screen.getByTestId("mode-tab-agent"));
+    await waitFor(() => expect(screen.getByTestId("agent-view")).toBeInTheDocument());
+    expect(screen.queryByTestId("agent-ctx-chip")).toBeNull();
+  });
+
+  it("Review #4b: saves scroll after returning to already-loaded feed (Agent <-> Workbench, Chat <-> Inspector) and keeps newer attachment when earlier send resolves", async () => {
+    const entryA = {
+      id: 601,
+      file_id: 1,
+      order_index: 0,
+      block_kind: "dialogue" as const,
+      tl_id: "eA2",
+      speaker_tag: "mira",
+      scene_label: "s1",
+      original_text: "Line A",
+      current_text: "Реплика A",
+      review_status: "draft" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      rev: 1,
+      updated_at: 1000,
+      pending_staged: [],
+      context: null,
+    };
+    const entryB = {
+      ...entryA,
+      id: 602,
+      order_index: 1,
+      tl_id: "eB2",
+      speaker_tag: "ren",
+      original_text: "Line B",
+      current_text: "Реплика B",
+    };
+    const longMsgs = Array.from({ length: 10 }, (_, i) => ({
+      id: i + 1,
+      session_id: 1,
+      run_id: null,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Сообщение ${i + 1}`,
+      tool_calls_json: null,
+      attachments_json: null,
+      created_at: 1000 + i,
+    }));
+
+    apiMocks.retrEndpointsList.mockResolvedValue({
+      endpoints: [
+        {
+          id: "ep1",
+          name: "Local",
+          protocol: "open_ai_compat",
+          base_url: "http://localhost:8000/v1",
+          default_model: "gpt-4o-mini",
+          reasoning: "auto",
+          max_concurrency: 2,
+          request_delay_ms: 0,
+          key_present: true,
+          masked_tail: "1234",
+        },
+      ],
+      active_endpoint_id: "ep1",
+    });
+    apiMocks.retrListSessions.mockResolvedValue([
+      {
+        id: 1,
+        title: "Чат 1",
+        kind: "main",
+        parent_session_id: null,
+        batch_job_id: null,
+        batch_chunk_id: null,
+        driver_kind: "builtin_api",
+        profile_id: "ep1",
+        model: "gpt-4o-mini",
+        external_session_id: null,
+        status: "idle",
+        tokens_in: 0,
+        tokens_out: 0,
+        context_used: 0,
+        context_limit: 128000,
+        created_at: 1000,
+        updated_at: 1000,
+      },
+    ]);
+    apiMocks.retrListMessages.mockResolvedValue(longMsgs);
+    apiMocks.retrQueryEntries.mockResolvedValue([entryA, entryB]);
+
+    const storageKey = "c:/games/ddu-dev::russian::1";
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("agent-active-feed")).toBeInTheDocument());
+    await waitFor(() => expect(useRetrStore.getState().messagesSessionId).toBe(1));
+
+    // 1. Agent -> Workbench -> Agent WITHOUT reloading history: scroll after return MUST be saved and restored!
+    const feed1 = screen.getByTestId("agent-active-feed");
+    feed1.scrollTop = 260;
+    fireEvent.scroll(feed1);
+    expect(useRetrStore.getState().feedScrollByKey[storageKey]).toBe(260);
+
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("mode-tab-agent"));
+    await waitFor(() => expect(screen.getByTestId("agent-active-feed").scrollTop).toBe(260));
+    await Promise.resolve();
+
+    // Scroll to a NEW position after returning to already-loaded Agent feed
+    const feed2 = screen.getByTestId("agent-active-feed");
+    feed2.scrollTop = 510;
+    fireEvent.scroll(feed2);
+    expect(useRetrStore.getState().feedScrollByKey[storageKey]).toBe(510);
+
+    // Next mode switch restores 510!
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("wb-chat-scroll").scrollTop).toBe(510));
+    await Promise.resolve();
+
+    // 2. Workbench Chat -> Inspector -> Chat WITHOUT reloading history: scroll after return MUST be saved and restored!
+    fireEvent.click(screen.getByRole("tab", { name: "Инспектор" }));
+    await waitFor(() => expect(screen.getByTestId("workbench-inspector-tab")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("tab", { name: "Чат" }));
+    await waitFor(() => expect(screen.getByTestId("wb-chat-scroll").scrollTop).toBe(510));
+    await Promise.resolve();
+
+    const wbFeed = screen.getByTestId("wb-chat-scroll");
+    wbFeed.scrollTop = 375;
+    fireEvent.scroll(wbFeed);
+    expect(useRetrStore.getState().feedScrollByKey[storageKey]).toBe(375);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Инспектор" }));
+    await waitFor(() => expect(screen.getByTestId("workbench-inspector-tab")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("tab", { name: "Чат" }));
+    await waitFor(() => expect(screen.getByTestId("wb-chat-scroll").scrollTop).toBe(375));
+
+    // 3. Workbench chat: send with A, select B + type new text BEFORE send A resolves -> B & new text stay intact!
+    await waitFor(() => expect(useRetrStore.getState().entries).toHaveLength(2));
+    await useRetrStore.getState().selectEntry(601);
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #1 · mira"));
+
+    let resolveWbSendA!: () => void;
+    apiMocks.retrAgentSend.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveWbSendA = resolve; }),
+    );
+    const wbTextarea = screen.getByPlaceholderText("Спросить агента или / для команд…") as HTMLTextAreaElement;
+    fireEvent.change(wbTextarea, { target: { value: "Запрос по A" } });
+    fireEvent.keyDown(wbTextarea, { key: "Enter", shiftKey: false });
+    await waitFor(() => expect(resolveWbSendA).toBeDefined());
+
+    // While send A is still pending, user switches attachment to B and writes a new draft
+    await useRetrStore.getState().selectEntry(602);
+    fireEvent.change(wbTextarea, { target: { value: "Новый текст про B" } });
+    await waitFor(() => expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #2 · ren"));
+
+    // Resolve old send A -> B and "Новый текст про B" MUST NOT be cleared!
+    resolveWbSendA();
+    await waitFor(() => expect(apiMocks.retrAgentSend).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.getByTestId("wb-ctx-chip")).toHaveTextContent("@script.rpy #2 · ren");
+    expect(wbTextarea.value).toBe("Новый текст про B");
+
+    // 4. Agent chat: send with A, change attachment to B + type new text BEFORE send A resolves -> B & new text stay intact!
+    useRetrStore.setState({ streamingBySession: {} });
+    await useRetrStore.getState().selectEntry(601);
+    fireEvent.click(screen.getByTestId("mode-tab-agent"));
+    await waitFor(() => expect(screen.getByTestId("agent-ctx-chip")).toHaveTextContent("@script.rpy #1 · mira"));
+
+    let resolveAgentSendA!: () => void;
+    apiMocks.retrAgentSend.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveAgentSendA = resolve; }),
+    );
+    const agentComposer = screen.getByTestId("agent-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(agentComposer, { target: { value: "Agent запрос A" } });
+    fireEvent.click(screen.getByTestId("send-prompt-btn"));
+    await waitFor(() => expect(resolveAgentSendA).toBeDefined());
+
+    // While Agent send A is still pending, session attachment changes to B and user types a new draft
+    useRetrStore.getState().attachEntryToActiveSession(entryB);
+    fireEvent.change(agentComposer, { target: { value: "Agent новый текст B" } });
+    await waitFor(() => expect(screen.getByTestId("agent-ctx-chip")).toHaveTextContent("@script.rpy #2 · ren"));
+
+    // Resolve old send A -> B and "Agent новый текст B" MUST NOT be cleared!
+    resolveAgentSendA();
+    await waitFor(() => expect(apiMocks.retrAgentSend).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.getByTestId("agent-ctx-chip")).toHaveTextContent("@script.rpy #2 · ren");
+    expect(agentComposer.value).toBe("Agent новый текст B");
+  });
+
+  it("Review #5: CLI models without model_id_override never synthesize Auto; handles [high], [low, high], explicit [auto, low, high], and override models", async () => {
+    let activeHarness = {
+      id: "codex-cli",
+      name: "Codex CLI",
+      kind: "codex" as const,
+      driver_kind: "codex" as const,
+      installed: true,
+      binary_path: "C:/bin/codex.exe",
+      version: "1.0.0",
+      default_model: "only-high",
+      reasoning: "auto" as const,
+      extra_args: [],
+      strict_isolation: true,
+      binary_override: null,
+      supports_model_listing: true,
+    };
+    apiMocks.retrHarnessesDetect.mockImplementation(async () => ({
+      harnesses: [activeHarness],
+      presets: [],
+      active_harness_id: "codex-cli",
+    }));
+    apiMocks.retrHarnessUpsert.mockImplementation(async (profile) => {
+      activeHarness = {
+        ...activeHarness,
+        default_model: profile.default_model,
+        reasoning: profile.reasoning,
+      };
+      return { harnesses: [activeHarness], presets: [], active_harness_id: "codex-cli" };
+    });
+    apiMocks.retrHarnessListModels.mockResolvedValue([
+      {
+        id: "only-high",
+        display_name: "Only High",
+        supports_reasoning: true,
+        default_reasoning: "high",
+        reasoning_levels: [{ value: "high" }],
+      },
+      {
+        id: "low-high",
+        display_name: "Low High",
+        supports_reasoning: true,
+        default_reasoning: "low",
+        reasoning_levels: [{ value: "low" }, { value: "high" }],
+      },
+      {
+        id: "explicit-auto",
+        display_name: "Explicit Auto",
+        supports_reasoning: true,
+        default_reasoning: "auto",
+        reasoning_levels: [{ value: "auto" }, { value: "low" }, { value: "high" }],
+      },
+      {
+        id: "override-model",
+        display_name: "Override Model",
+        supports_reasoning: true,
+        default_reasoning: "low",
+        reasoning_levels: [
+          { value: "low", model_id_override: "override-low" },
+          { value: "high", model_id_override: "override-high" },
+        ],
+      },
+    ]);
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-model-picker-trigger")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => expect(screen.getByTestId("mp-model-only-high")).toBeInTheDocument());
+
+    // 1. Single [high] without model_id_override: NO slider, NO Auto, shows "Высокий" & trigger "Высок."
+    expect(screen.getByTestId("mp-reasoning-bar")).toBeInTheDocument();
+    expect(screen.queryByTestId("mp-reasoning-slider")).toBeNull();
+    expect(screen.queryByTestId("mp-reasoning-auto")).toBeNull();
+    expect(screen.getByTestId("mp-reasoning-value")).toHaveTextContent("Высокий");
+    expect(screen.getByTestId("agent-model-picker-reasoning-badge")).toHaveTextContent("Высок.");
+
+    // 2. [low, high] without model_id_override: 2-tick slider, NO Auto; selecting model & levels keeps labels matching actual setting
+    fireEvent.click(screen.getByTestId("mp-model-low-high"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ default_model: "low-high", reasoning: "low" }),
+      ),
+    );
+    const slider = screen.getByTestId("mp-reasoning-slider");
+    expect(slider).toHaveAttribute("aria-valuemin", "0");
+    expect(slider).toHaveAttribute("aria-valuemax", "1");
+    expect(screen.queryByTestId("mp-reasoning-auto")).toBeNull();
+    expect(screen.getByTestId("mp-reasoning-value")).toHaveTextContent("Низкий");
+    expect(screen.getByTestId("agent-model-picker-reasoning-badge")).toHaveTextContent("Низк.");
+
+    fireEvent.click(screen.getByTestId("mp-reasoning-high"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ default_model: "low-high", reasoning: "high" }),
+      ),
+    );
+    expect(screen.getByTestId("mp-reasoning-value")).toHaveTextContent("Высокий");
+    expect(screen.getByTestId("agent-model-picker-reasoning-badge")).toHaveTextContent("Высок.");
+
+    // 3. Explicit [auto, low, high]: Auto IS shown and selectable
+    fireEvent.click(screen.getByTestId("mp-model-explicit-auto"));
+    await waitFor(() => expect(screen.getByTestId("mp-reasoning-auto")).toBeInTheDocument());
+    expect(screen.getByTestId("mp-reasoning-slider")).toHaveAttribute("aria-valuemax", "2");
+    fireEvent.click(screen.getByTestId("mp-reasoning-auto"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ default_model: "explicit-auto", reasoning: "auto" }),
+      ),
+    );
+    expect(screen.getByTestId("mp-reasoning-value")).toHaveTextContent("Авто");
+    expect(screen.getByTestId("agent-model-picker-reasoning-badge")).toHaveTextContent("Авто");
+
+    // 4. Separate IDs (model_id_override): switches concrete model ID and reasoning together
+    fireEvent.click(screen.getByTestId("mp-model-override-model"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ default_model: "override-low", reasoning: "low" }),
+      ),
+    );
+    fireEvent.click(screen.getByTestId("mp-reasoning-high"));
+    await waitFor(() =>
+      expect(apiMocks.retrHarnessUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ default_model: "override-high", reasoning: "high" }),
+      ),
+    );
+    expect(screen.getByTestId("mp-reasoning-value")).toHaveTextContent("Высокий");
+  });
+
+  it("R6: exit guard stays open on Sync conflict/skipped/draft error and exits only on explicit user action", async () => {
+    let exitCb: ((payload: { dirty_files: number; active_jobs: number; unsaved_drafts?: number; pending_saves?: number }) => void) | null = null;
+    vi.mocked(onExitRequested).mockImplementationOnce(async (cb) => {
+      exitCb = cb;
+      return () => undefined;
+    });
+    apiMocks.appExit.mockResolvedValue({});
+    apiMocks.appSetUnsavedState.mockResolvedValue({});
+
+    render(<App />);
+    await waitFor(() => expect(exitCb).not.toBeNull());
+
+    // 1. Sync conflict (E_CONFLICT) -> must NOT close, user clicks "Остаться"
+    apiMocks.retrExportTl.mockRejectedValueOnce(new IpcError("E_CONFLICT", "Файл изменён на диске"));
+    exitCb!({ dirty_files: 1, active_jobs: 0 });
+    await waitFor(() => expect(screen.getByText("Подтверждение выхода")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Синхронизировать и выйти"));
+    await waitFor(() => expect(screen.getByText("Конфликт синхронизации перед выходом")).toBeInTheDocument());
+    expect(apiMocks.appExit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Остаться"));
+    await waitFor(() => expect(screen.queryByText("Конфликт синхронизации перед выходом")).toBeNull());
+    expect(apiMocks.appExit).not.toHaveBeenCalled();
+
+    // 2. Sync skipped entries -> must NOT close, offers "Остаться и проверить" or "Выйти без синхронизации"
+    apiMocks.retrExportTl.mockResolvedValueOnce({
+      report: {
+        files_exported: 0,
+        entries_written: 0,
+        skipped_entries: [
+          {
+            file_id: 1,
+            rel_tl_path: "script.rpy",
+            entry_id: 101,
+            order_index: 0,
+            tl_id: "start_1",
+            reason: "unmatched",
+          },
+        ],
+      },
+      overview: sampleProject.overview,
+      files: sampleProject.files,
+      external_modified: [],
+    });
+    exitCb!({ dirty_files: 1, active_jobs: 0 });
+    await waitFor(() => expect(screen.getByText("Подтверждение выхода")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Синхронизировать и выйти"));
+    await waitFor(() => expect(screen.getByText("Не все реплики записаны на диск")).toBeInTheDocument());
+    expect(apiMocks.appExit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Выйти без синхронизации"));
+    await waitFor(() => expect(apiMocks.appExit).toHaveBeenCalledTimes(1));
+  });
+
+  it("R6: Bible auto-build waits for save and keeps editor open if user adds another edit while saving", async () => {
+    let resolveSave!: (v: unknown) => void;
+    apiMocks.retrSaveBibleBatch.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSave = res;
+        }),
+    );
+    apiMocks.retrAgentBuildBible.mockResolvedValue(undefined);
+    apiMocks.retrGetBible.mockResolvedValue({
+      style_rules_md: "Исходное правило",
+      write_policy: "checkpoint",
+      characters: [],
+      glossary: [],
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+    useRetrStore.getState().setBibleDrawerOpen(true);
+    await waitFor(() => expect(screen.getByTestId("bible-editor")).toBeInTheDocument());
+
+    // Переходим на вкладку «Стиль» и вносим первую правку
+    fireEvent.click(screen.getByTestId("bible-tab-rules"));
+    const textarea = screen.getByTestId("bible-rules-textarea") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Первая правка" } });
+
+    // Нажимаем «Собрать с ИИ» -> «Сохранить и запустить»
+    fireEvent.click(screen.getByTestId("bible-autobuild-btn"));
+    await waitFor(() => expect(screen.getByText("Запустить автосборку Библии?")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Сохранить и запустить"));
+    await waitFor(() => expect(apiMocks.retrSaveBibleBatch).toHaveBeenCalledTimes(1));
+
+    // Пока сохранение в полёте, пользователь вводит ещё одну правку
+    fireEvent.change(textarea, { target: { value: "Первая правка + дописано во время ожидания" } });
+
+    resolveSave({
+      checkpoint_id: 7,
+      bible: {
+        style_rules_md: "Первая правка",
+        write_policy: "checkpoint",
+        characters: [],
+        glossary: [],
+      },
+      overview: sampleProject.overview,
+      checkpoints: [],
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    // Редактор остался открыт, автосборка не запущена, новая правка сохранена в поле
+    expect(apiMocks.retrAgentBuildBible).not.toHaveBeenCalled();
+    expect(useRetrStore.getState().bibleDrawerOpen).toBe(true);
+    expect(textarea.value).toBe("Первая правка + дописано во время ожидания");
+  });
+
+  it("R4: BatchModal exposes retry for partial failed batch and invokes retrBatchResume", async () => {
+    const failedJob = {
+      id: 12,
+      driver_kind: "builtin_api",
+      profile_id: "ep1",
+      model: "gpt-4o",
+      status: "failed",
+      config_json: "{}",
+      created_at: 100,
+      updated_at: 200,
+      total_chunks: 4,
+      done_chunks: 2,
+      running_chunks: 0,
+      failed_chunks: 2,
+    };
+    apiMocks.retrBatchList.mockResolvedValue([failedJob]);
+    apiMocks.retrBatchResume.mockResolvedValue({ ...failedJob, status: "running" });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("batch-menu-btn")).toBeInTheDocument());
+    useRetrStore.setState({ batchJobs: [failedJob] });
+
+    fireEvent.click(screen.getByTestId("batch-menu-btn"));
+    await waitFor(() => expect(screen.getByTestId("batch-failed-retry-banner")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("batch-failed-retry-btn"));
+    await waitFor(() => expect(apiMocks.retrBatchResume).toHaveBeenCalledWith(12, expect.anything()));
+  });
+
+  it("R7: background reloadEntries preserves mounted draft textarea and user input", async () => {
+    const row = {
+      id: 501,
+      file_id: 1,
+      order_index: 0,
+      tl_id: "start_1",
+      block_kind: "dialogue" as const,
+      scene_label: "start",
+      speaker_tag: "s",
+      original_text: "Hello!",
+      current_text: "Привет!",
+      rev: 1,
+      context: null,
+      review_status: "draft" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      updated_at: 1,
+      pending_staged: [],
+    };
+    let resolveReload!: (v: unknown) => void;
+    let mainQueryCount = 0;
+    apiMocks.retrQueryEntries.mockImplementation((filter?: { only_staged?: boolean }) => {
+      if (filter?.only_staged) return Promise.resolve([]);
+      mainQueryCount += 1;
+      if (mainQueryCount === 1) return Promise.resolve([row]);
+      return new Promise((res) => {
+        resolveReload = res;
+      });
+    });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 900,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 900,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const origOffsetH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, value: 600 });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, value: 600 });
+
+    try {
+      render(<App />);
+      await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+      await waitFor(() => expect(screen.getByText("Привет!")).toBeInTheDocument());
+
+      // Открываем редактирование строки и вводим несохранённый текст
+      fireEvent.click(screen.getByText("Привет!"));
+      const ta = screen.getByLabelText("Перевод реплики #1") as HTMLTextAreaElement;
+      fireEvent.change(ta, { target: { value: "Незавершённый ввод" } });
+
+      // Запускаем фоновый reloadEntries для той же области (как при завершении батча)
+      const reloadPromise = useRetrStore.getState().reloadEntries();
+      expect(screen.queryByTestId("wb-loading-state")).toBeNull();
+      expect(screen.getByLabelText("Перевод реплики #1")).toBe(ta);
+      expect(ta.value).toBe("Незавершённый ввод");
+
+      resolveReload?.([row]);
+      await reloadPromise;
+      expect(screen.getByLabelText("Перевод реплики #1")).toBe(ta);
+      expect(ta.value).toBe("Незавершённый ввод");
+    } finally {
+      rectSpy.mockRestore();
+      if (origOffsetH) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetH);
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+    }
   });
 });

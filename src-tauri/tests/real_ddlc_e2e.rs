@@ -124,7 +124,8 @@ async fn e2e_rosebonds_rpa_to_tl_sqlite_merge_rollback_roundtrip() {
 
     // Прогоняем полный цикл stage → merge → export → rollback → export (100% roundtrip).
     let tl_dir = work_game.join("tl/russian");
-    let mut db = ProjectDb::open(&work.join(".retr/project.db")).unwrap();
+    let db_path = retr_project::project_db_path_for_lang(&work, "russian");
+    let mut db = ProjectDb::open(&db_path).unwrap();
     let sample_entries = db
         .query_entries(&EntryFilter {
             limit: Some(10),

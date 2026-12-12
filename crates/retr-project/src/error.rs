@@ -1,5 +1,49 @@
 use thiserror::Error;
 
+use crate::model::RollbackConflictEntry;
+
+fn format_rollback_conflicts(conflicts: &[RollbackConflictEntry]) -> String {
+    let preview: Vec<String> = conflicts
+        .iter()
+        .take(3)
+        .map(|c| {
+            let mut reasons = Vec::new();
+            if c.current_text != c.expected_text {
+                reasons.push("текст");
+            }
+            if c.current_status != c.expected_status {
+                reasons.push("статус");
+            }
+            if reasons.is_empty() {
+                reasons.push("состояние");
+            }
+            let id_hint = c
+                .tl_id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            format!(
+                "{} #{}{} — изменены: {}",
+                c.rel_tl_path,
+                c.order_index + 1,
+                id_hint,
+                reasons.join(" и ")
+            )
+        })
+        .collect();
+    let suffix = if conflicts.len() > 3 {
+        format!(" и ещё {}", conflicts.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "откат остановлен: обнаружены более свежие правки в {} строках ({}{}). Ваши изменения сохранены.",
+        conflicts.len(),
+        preview.join("; "),
+        suffix
+    )
+}
+
 #[derive(Debug, Error)]
 pub enum ProjectError {
     #[error("ошибка SQLite: {0}")]
@@ -27,8 +71,17 @@ pub enum ProjectError {
         actual_sha256: String,
     },
 
+    #[error("{}", format_rollback_conflicts(.conflicts))]
+    RollbackConflict {
+        checkpoint_id: i64,
+        conflicts: Vec<RollbackConflictEntry>,
+    },
+
     #[error("некорректный аргумент: {0}")]
     InvalidArgument(String),
+
+    #[error("конфликт данных: {0}")]
+    Conflict(String),
 }
 
 pub type Result<T> = std::result::Result<T, ProjectError>;

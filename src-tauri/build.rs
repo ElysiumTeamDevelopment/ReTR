@@ -1,7 +1,24 @@
 fn main() {
     stub_sidecar();
+    watch_icon_resources();
     tauri_build::build();
     embed_test_manifest();
+}
+
+/// Cargo не отслеживает входные файлы, на которые ссылается сгенерированный
+/// `resource.rc` (в частности `icons/icon.ico`), из-за чего `resource.lib` может
+/// остаться со старым значком EXE. Явно подписываемся на ресурсы из `tauri.conf.json`.
+fn watch_icon_resources() {
+    for path in [
+        "icons/icon.ico",
+        "icons/icon.png",
+        "icons/32x32.png",
+        "icons/128x128.png",
+        "icons/128x128@2x.png",
+        "icons/icon.icns",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
 }
 
 /// `tauri-build` требует наличия externalBin-файлов уже на этапе сборки. Реальный

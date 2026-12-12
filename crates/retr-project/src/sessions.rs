@@ -621,6 +621,19 @@ impl ProjectDb {
         Ok(rows)
     }
 
+    /// Includes previous attempts and the independent turns of autonomous workers.
+    pub fn batch_run_ids(&self, job_id: i64) -> Result<std::collections::BTreeSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT m.run_id FROM chat_messages m
+             JOIN chat_sessions s ON s.id = m.session_id
+             WHERE s.batch_job_id = ?1 AND m.run_id IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map([job_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     pub fn list_batch_chunks(&self, job_id: i64) -> Result<Vec<BatchChunkRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, job_id, file_id, scene_label, entry_ids_json, status, attempts, last_error, updated_at
@@ -670,5 +683,46 @@ impl ProjectDb {
             params![status, attempts, last_error, now, chunk_id],
         )?;
         Ok(())
+    }
+
+    /// Переводит зависшие после аварийного завершения/перезапуска задачи `batch_jobs`
+    /// со статусом `running` (для которых нет живого воркера в `active_job_ids`)
+    /// в статус `paused`, а их незавершённые чанки (`running`/`qa_retry`) — обратно в `pending`,
+    /// чтобы пользователь мог возобновить батч без потери уже сохранённых строк.
+    pub fn recover_interrupted_batches(
+        &self,
+        active_job_ids: &std::collections::HashSet<i64>,
+    ) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM batch_jobs WHERE status = 'running'")?;
+        let running_ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let now = now_ts();
+        let mut recovered = 0usize;
+        for job_id in running_ids {
+            if active_job_ids.contains(&job_id) {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE batch_jobs SET status = 'paused', updated_at = ?1 WHERE id = ?2",
+                params![now, job_id],
+            )?;
+            self.conn.execute(
+                "UPDATE batch_chunks
+                 SET status = 'pending', updated_at = ?1
+                 WHERE job_id = ?2 AND status IN ('running', 'qa_retry')",
+                params![now, job_id],
+            )?;
+            self.conn.execute(
+                "UPDATE chat_sessions
+                 SET status = 'cancelled', updated_at = ?1
+                 WHERE batch_job_id = ?2 AND kind = 'batch_worker' AND status = 'running'",
+                params![now, job_id],
+            )?;
+            recovered += 1;
+        }
+        Ok(recovered)
     }
 }

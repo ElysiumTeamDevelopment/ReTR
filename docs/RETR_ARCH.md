@@ -14,7 +14,7 @@
 - **Display-имя:** `ReTR` (*Integrated Translation Environment for Ren'Py*).
 - **Внутренние идентификаторы:** `retr`, bundle id `com.retr.app`, keyring service `retr`, лог-файл `retr.log`, sidecar `retr-unrpyc` (env `RETR_UNRPYC_BIN`).
 - **Служебный каталог проекта:** `<game_root>/.retr/`:
-  - `project.db` — SQLite БД проекта (WAL + FTS5);
+  - `langs/<lang>/project.db` — изолированная SQLite БД для каждого целевого языка (WAL + FTS5) + маркер последнего языка `last_lang` (legacy `.retr/project.db` из `beta.1` мигрирует автоматически с сохранением оригинала как бэкапа);
   - `cache/` — изолированная распаковка `.rpa` и `context.json` из AST (папка `game/` самой игры не замусоривается декомпилятами);
   - `sandbox/session-<id>/` — пустой рабочий каталог для запуска внешних CLI-харнессов.
 - **Профили внешних CLI:** `<app_config>/harness-profiles/<profile_id>/` — полная изоляция авторизации и конфигурации каждого подключения от системных CLI пользователя.
@@ -33,7 +33,7 @@
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  Frontend (React 18 + TypeScript + Zustand + TanStack Virtual)             │
-│  • Compact Material 3 (Graphite / Obsidian / Light / System, Logo D1–D6)   │
+│  • StartPage, Carbon / Index / Obsidian / System, Logo D1–D6              │
 │  • Режим 1: Agent Focus (ProjectsSidebar + AgentView + FloatingHud)        │
 │  • Режим 2: ITE Workbench (Files/Scenes + Virtualized Table + Inline Diff  │
 │             + Ctrl+K + Right Chat/Inspector + BibleDrawer)                 │
@@ -88,12 +88,12 @@
    - `retr-project::import` индексирует `tl`-файлы, привязывает AST-ремарки и `Character(...)` и вычисляет `disk_sha256`.
 2. При синхронизации (`export_tl` в `crates/retr-project/src/export.rs`):
    - сверяется `disk_sha256` файла; при внешнем изменении без `force_overwrite_external` возвращается `E_CONFLICT`;
-   - сопоставление строк идёт по `tl_id` (и по `original_text` для `strings`), что защищает от сдвига строк при `force_overwrite_external = true`;
+   - сопоставление строк идёт по `tl_id` (и по `original_text` для `strings`), что защищает от сдвига строк при `force_overwrite_external = true`; несопоставленные или неоднозначные строки попадают в `skipped_entries` и не снимают `dirty_export` файла;
    - модифицируются только изменённые span'ы через `rpy-core`, запись выполняется атомарно через уникальный temp-файл с запретом записи в symlink.
 
 ---
 
-## 4. Модель данных (`.retr/project.db`) и механика Review/Merge
+## 4. Модель данных (`.retr/langs/<lang>/project.db`) и механика Review/Merge
 
 ### 4.1. Основные таблицы SQLite (WAL, `foreign_keys = ON`)
 - **`project_meta`** — `schema_version`, `game_root`, `source_lang`, `target_lang`, `style_rules_md`, `bible_write_policy`, `last_exported_at`.
@@ -162,7 +162,7 @@
 - **Реализованные слои изоляции (defense-in-depth):**
   1. **Нулевая утечка путей в MCP:** наружу передаются только `file_id`, `entry_id` и логические имена (`script.rpy`, `day1`); абсолютные пути игры и `.retr/` не возвращаются.
   2. **Ограничение инструментов и песочница на уровне CLI + пустой `cwd` (`.retr/sandbox/session-<id>/`):**
-     - **ACP (`agy`, `opencode`):** ReTR не объявляет `fs/*` и `terminal/*` capabilities и отклоняет любые такие запросы в `session/request_permission`; для `agy` передаётся `--sandbox`.
+     - **ACP (`agy`, `opencode`):** ReTR не объявляет `fs/*` и `terminal/*` capabilities и отклоняет любые такие запросы в `session/request_permission`; для `agy` передаётся `--sandbox`; для `opencode` дополнительно изолируются `HOME`/`XDG_*`/`APPDATA`/`LOCALAPPDATA`, очищаются унаследованные переменные `OPENCODE_*` и облачные API-ключи, а явные `model`/`effort` верифицируются через `session/set_config_option` до вызова `session/prompt`.
      - **Claude Code:** `--strict-mcp-config --mcp-config <tmp> --tools ""` (все встроенные файловые/shell-инструменты отключены).
      - **Codex:** `codex exec --sandbox read-only -C <sandbox>` и `codex exec resume -c sandbox_mode="read-only"` + `approval_policy="never"` (только read-only + ReTR MCP).
      - **`pi`:** `--no-builtin-tools --no-context-files` + локальный `.pi/mcp.json`.
@@ -190,7 +190,7 @@
 - Два режима (`BatchMode`):
   - `pipeline` — потоковый конвейер с горячим KV-кэшем (статичный system + Библия на файл, батчи ~70 строк, скользящее окно с учётом `pending_staged`, мягкий сброс контекста на ~55%);
   - `autonomous_agent` — автономный агент на файл поверх ReTR MCP (по умолчанию для внешних CLI).
-- Авто-QA ретраи по дефектным строкам и автоматическая пауза при `rate_limit` / отмене с сохранением прогресса в `batch_chunks`.
+- Авто-QA ретраи по дефектным строкам, строгий контроль полноты ответов и ошибок воркеров (`failed` вместо ложного `completed`, повтор только недостающих строк), автоматическая пауза при `rate_limit`/отмене и восстановление прерванных `running`-задач в `paused` при перезапуске.
 
 ### 7.4. Комплаенс и политика официальных интеграций (Anti-Ban / ToS)
 - **Запрещено:** чтение/повторное использование OAuth-токенов или кук чужих подписок, проксирование потребительских подписок в raw-HTTP API, патчинг бинарников харнессов, подмена client-id.
@@ -198,9 +198,11 @@
 
 ---
 
-## 8. Интерфейс (Compact Material 3)
+## 8. Интерфейс
 
-- **Темы и бренд:** Graphite (по умолчанию), Obsidian, Paper (Light), System; плотность `comfortable` / `compact`; логотип Concept D (`d1`–`d6`, по умолчанию `d6`).
+- **Первый запуск.** До открытия проекта `StartPage` показывает выбор папки, подключения, оформление и недавние проекты. Мастер CLI вызывается вручную из настроек.
+- **Оформление.** Carbon по умолчанию и Index заменяют Graphite и Paper. Старые значения `graphite` и `light` читаются без миграции. Системная тема переключается между Carbon и Index. Доступны также Obsidian, две плотности интерфейса и расцветки значка D1–D6. Анимации отключаются параметром `ui_animations` или системным предпочтением уменьшенного движения.
+- **Подключения.** В `SettingsDrawer` общая сводка и отдельные фильтры API, локальных серверов и CLI. Если выбран CLI, запомненный API не отмечается активным. Формы новых подключений хранят несохранённые значения до закрытия настроек. Удаление требует подтверждения.
 - **Единая кастомная шапка (`TitleBar`, `decorations: false`):** бренд и режим слева, проект и выбор `tl/<lang>` по центру, контекстные кнопки (`Sync`, `QA`), индикатор `FloatingHud`, `Настройки` и кнопки окна справа.
 - **Режим 1 — Agent Focus (по умолчанию):** `ProjectsSidebar` (проекты, мульти-сессии, дочерние чаты субагентов и сгруппированные батч-задачи) + `AgentView` (стриминговый чат с Markdown + DOMPurify, сворачиваемыми шагами рассуждения/инструментов, слэш-меню `/`, редактированием/перезапуском сообщений с `RewindStagedDialog`, единым `ModelPickerPopover`) + `FloatingHud`.
 - **Режим 2 — ITE Workbench (`Ctrl+Shift+E`):** навигатор файлов/сцен/QA + виртуализированная таблица (`EntryRowItem`) с AST-ремарками, inline-чипами тегов, inline diff (`✓ Draft` / `✓✓ Approve` / `✕` + переключатель вариантов `1/N` + бейдж `stale`), сохранным черновиком в Zustand, inline `Ctrl+K` и сворачиваемой правой панелью `Chat / Inspector` (`Ctrl+L`).

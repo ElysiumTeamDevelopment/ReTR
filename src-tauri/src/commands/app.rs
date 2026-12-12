@@ -59,3 +59,29 @@ pub async fn app_exit<R: tauri::Runtime>(
     app.exit(0);
     Ok(EmptyOk {})
 }
+
+/// Синхронизирует счётчики несохранённых черновиков и активных записей редактора для защиты выхода (R6).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn app_set_unsaved_state(
+    state: State<'_, AppState>,
+    unsaved_drafts: usize,
+    pending_saves: usize,
+) -> Result<EmptyOk, AppError> {
+    state.unsaved_drafts.store(unsaved_drafts, Ordering::SeqCst);
+    state.pending_saves.store(pending_saves, Ordering::SeqCst);
+    Ok(EmptyOk {})
+}
+
+/// Устанавливает значок главного окна Tauri (`carbon` / `index` / `obsidian`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn app_set_window_icon<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    variant: String,
+) -> Result<EmptyOk, AppError> {
+    let parsed = crate::icon::parse_explicit_variant(&variant)
+        .ok_or_else(|| AppError::Validation(format!("unknown icon variant: {variant}")))?;
+    if let Some(window) = app.get_webview_window("main") {
+        crate::icon::apply_window_icon_variant(&window, parsed);
+    }
+    Ok(EmptyOk {})
+}

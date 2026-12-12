@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   retrQueryEntries: vi.fn(),
   retrSearchEntries: vi.fn(),
   retrUpdateEntry: vi.fn(),
+  retrExportTl: vi.fn(),
   retrAcceptScope: vi.fn(),
   retrRollbackCheckpoint: vi.fn(),
   retrGetBible: vi.fn(),
@@ -118,13 +119,26 @@ beforeEach(() => {
   useRetrStore.setState({
     uiMode: "agent",
     project: null,
+    selectedFileId: null,
+    selectedSceneLabel: undefined,
+    filterPreset: "all",
+    searchQuery: "",
     entries: [],
+    loadedEntriesScope: null,
+    entriesError: null,
+    entriesLoading: false,
+    bulkActionBusy: false,
     drafts: {},
     candidateIndex: {},
+    composerDrafts: {},
+    composerAttachments: {},
+    feedScrollByKey: {},
     activityFeed: [],
     sessions: [],
     activeSessionId: null,
     messages: [],
+    messagesSessionId: null,
+    messagesLoading: false,
     streamingBySession: {},
     qaRules: [],
     batchJobs: [],
@@ -132,6 +146,66 @@ beforeEach(() => {
 });
 
 describe("useRetrStore", () => {
+  it("waits for the newest edit before exporting", async () => {
+    useRetrStore.setState({ project: sampleState, entries: [sampleEntry] });
+    const st = useRetrStore.getState();
+    let finish!: () => void;
+    mocks.retrUpdateEntry.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ entry: { ...sampleEntry, current_text: "first" }, overview: baseOverview });
+    })).mockResolvedValueOnce({ entry: { ...sampleEntry, current_text: "second" }, overview: baseOverview });
+    mocks.retrExportTl.mockResolvedValueOnce({ report: { files_exported: 1, entries_written: 1 },
+      files: [], external_modified: [], overview: baseOverview });
+    st.setDraft(101, "first");
+    const save = st.commitDraft(101);
+    st.setDraft(101, "second");
+    const sync = st.exportTlDetailed(false);
+    expect(mocks.retrExportTl).not.toHaveBeenCalled();
+    finish();
+    await save;
+    expect((await sync).status).toBe("ok");
+    expect(mocks.retrUpdateEntry).toHaveBeenLastCalledWith(101, "second", null);
+    expect(mocks.retrExportTl).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the draft and prevents export and language switch on save failure", async () => {
+    useRetrStore.setState({ project: sampleState, entries: [sampleEntry] });
+    const st = useRetrStore.getState();
+    st.setDraft(101, "Не потерять");
+    mocks.retrUpdateEntry.mockRejectedValue(new Error("disk full"));
+    expect((await st.exportTlDetailed(false)).status).toBe("draft_error");
+    expect(await st.openProject("C:/games/TestMod", "spanish")).toBe(false);
+    expect(mocks.retrOpenProject).not.toHaveBeenCalled();
+    expect(mocks.retrExportTl).not.toHaveBeenCalled();
+    expect(useRetrStore.getState().drafts[101]).toBe("Не потерять");
+  });
+
+  it.each([250, 50000])("coalesces batch events without reloading %i rows on each chunk", async (count) => {
+    vi.useFakeTimers();
+    try {
+      useRetrStore.setState({ project: sampleState, uiMode: "workbench",
+        selectedFileId: count === 250 ? 1 : null, selectedEntryId: 101,
+        entries: Array.from({length: count}, (_, i) => ({...sampleEntry, id: i + 101})),
+        batchJobs: [{ id: 4, status: "running", config_json: "{}", driver_kind: "builtin_api",
+          profile_id: null, model: null, created_at: 0, updated_at: 0, running_chunks: 1,
+          total_chunks: 100, done_chunks: 0, failed_chunks: 0 }],
+      });
+      const st = useRetrStore.getState();
+      const event = {type: "batch_progress" as const, status: "running", job_id: 4,
+        total_chunks: 100, failed_chunks: 0, current_label: null};
+      for (let i=0; i<100; i++) st.handleAgentEvent({...event, done_chunks: i});
+      expect(useRetrStore.getState().batchJobs[0]?.done_chunks).toBe(99);
+      expect(mocks.retrProjectState).not.toHaveBeenCalled();
+      expect(mocks.retrQueryEntries).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(mocks.retrQueryEntries).toHaveBeenCalledTimes(count === 250 ? 2 : 1);
+      st.handleAgentEvent({...event, status: "completed", done_chunks: 100});
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mocks.retrProjectState).toHaveBeenCalledTimes(1);
+      expect(mocks.retrBatchList).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("opens project and preserves draft in Zustand store until committed", async () => {
     const ok = await useRetrStore.getState().openProject("C:/games/TestMod", "russian");
     expect(ok).toBe(true);
@@ -284,5 +358,42 @@ describe("useRetrStore", () => {
     });
     expect(okRule).toBe(true);
     expect(useRetrStore.getState().qaRules).toHaveLength(1);
+  });
+
+  it("ignores stale late response during concurrent openProject switch (R6)", async () => {
+    const projectA: RetrProjectState = {
+      ...sampleState,
+      game_root: "C:/games/SlowA",
+      name: "SlowA",
+      target_lang: "russian",
+    };
+    const projectB: RetrProjectState = {
+      ...sampleState,
+      game_root: "C:/games/FastB",
+      name: "FastB",
+      target_lang: "spanish",
+    };
+    let resolveA!: (v: RetrProjectState) => void;
+    mocks.retrOpenProject
+      .mockImplementationOnce(
+        () =>
+          new Promise<RetrProjectState>((res) => {
+            resolveA = res;
+          }),
+      )
+      .mockResolvedValueOnce(projectB);
+
+    const pA = useRetrStore.getState().openProject("C:/games/SlowA", "russian");
+    const pB = useRetrStore.getState().openProject("C:/games/FastB", "spanish");
+
+    expect(await pB).toBe(true);
+    expect(useRetrStore.getState().project?.name).toBe("FastB");
+    expect(useRetrStore.getState().project?.target_lang).toBe("spanish");
+
+    // Поздний ответ SlowA приходит после FastB и должен быть проигнорирован
+    resolveA(projectA);
+    expect(await pA).toBe(false);
+    expect(useRetrStore.getState().project?.name).toBe("FastB");
+    expect(useRetrStore.getState().project?.target_lang).toBe("spanish");
   });
 });

@@ -358,7 +358,9 @@ pub async fn prepare_tl_project(
     let context_path = retr_dir.join("cache").join("context.json");
     let manifest_path = retr_dir.join("cache").join("rpyc_manifest.json");
     let tl_dir = game_dir.join("tl").join(target_lang);
-    let db_path = retr_dir.join("project.db");
+    let db_path = retr_project::ensure_lang_db_path(game_root, target_lang)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let _ = retr_project::write_last_lang(game_root, target_lang);
 
     std::fs::create_dir_all(&unpacked_dir).map_err(|e| AppError::Internal(e.to_string()))?;
     std::fs::create_dir_all(&markers_dir).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -808,7 +810,8 @@ mod tests {
         assert!(tl_before.contains("Hello, world!"));
 
         // Полный цикл stage → merge → export → rollback поверх реальной БД.
-        let mut db = retr_project::ProjectDb::open(&dir.join(".retr/project.db")).unwrap();
+        let db_path = retr_project::project_db_path_for_lang(&dir, "russian");
+        let mut db = retr_project::ProjectDb::open(&db_path).unwrap();
         let entries = db
             .query_entries(&retr_project::EntryFilter::default())
             .unwrap();

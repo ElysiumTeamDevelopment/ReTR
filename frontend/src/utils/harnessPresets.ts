@@ -53,8 +53,7 @@ export const HARNESS_STATIC_PRESETS: ReadonlyArray<StaticHarnessPreset> = [
     default_binary: "opencode",
     install_hint: "Установите OpenCode CLI (`opencode`) и добавьте в PATH",
     login_mode: "interactive",
-    desc: "Универсальный ACP-агент с множеством провайдеров",
-    experimental: true,
+    desc: "OpenCode 2 · выбор провайдера и модели через ACP",
   },
   {
     kind: "pi",

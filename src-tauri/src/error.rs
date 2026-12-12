@@ -94,10 +94,12 @@ impl From<retr_project::ProjectError> for AppError {
             retr_project::ProjectError::Io(io) => Self::Io(io),
             retr_project::ProjectError::NotFound(s) => Self::NotFound(s),
             retr_project::ProjectError::InvalidArgument(s) => Self::Validation(s),
+            retr_project::ProjectError::Conflict(s) => Self::Conflict(s),
             retr_project::ProjectError::BibleReadOnly => Self::Blocked(e.to_string()),
             retr_project::ProjectError::ExternalFileModified { .. } => {
                 Self::Conflict(e.to_string())
             }
+            retr_project::ProjectError::RollbackConflict { .. } => Self::Conflict(e.to_string()),
             retr_project::ProjectError::Core(c) => Self::from(c),
             other => Self::Internal(other.to_string()),
         }
