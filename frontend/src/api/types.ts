@@ -19,7 +19,7 @@ export interface WindowSettings {
   maximized: boolean;
 }
 
-export type LogoVariant = "carbon" | "index" | "obsidian";
+export type LogoVariant = "carbon" | "index" | "obsidian" | "elysium";
 export type LogoVariantSetting = LogoVariant | "auto";
 
 export interface RecentProjectEntry {

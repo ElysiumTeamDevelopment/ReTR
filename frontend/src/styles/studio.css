@@ -1,5 +1,5 @@
 /* ───────────────────────────────────────────────────────────────────────────
-   ReTR Studio V2 — Carbon / Index / Obsidian
+   ReTR Studio V2 — Carbon / Index / Obsidian / Elysium
    Shared Header, Agent Workspace, Compact Model Picker, Context/Quotas,
    Full-Size Bible Modal, Batch Modal, and Workbench Editor.
    ─────────────────────────────────────────────────────────────────────────── */
@@ -81,6 +81,11 @@
 :root[data-density="compact"] .titlebar {
   height: 38px;
   min-height: 38px;
+}
+
+:root[data-theme="elysium"] .titlebar {
+  border-bottom-color: var(--outline-strong);
+  box-shadow: inset 0 2px 0 var(--primary-solid);
 }
 
 .tb-left {

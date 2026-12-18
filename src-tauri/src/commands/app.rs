@@ -72,7 +72,7 @@ pub async fn app_set_unsaved_state(
     Ok(EmptyOk {})
 }
 
-/// Устанавливает значок главного окна Tauri (`carbon` / `index` / `obsidian`).
+/// Устанавливает значок главного окна Tauri (`carbon` / `index` / `obsidian` / `elysium`).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn app_set_window_icon<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,

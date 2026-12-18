@@ -79,12 +79,12 @@ pub struct Settings {
     pub request_delay_ms: u32,
     pub batch_delay_ms: u32,
     pub allow_empty_strings: bool,
-    /// Carbon, Index, Obsidian или системная тема. Старые имена разрешает фронтенд.
+    /// Carbon, Index, Obsidian, Elysium или системная тема. Старые имена разрешает фронтенд.
     pub theme: String,
     pub ui_animations: bool,
     /// Плотность интерфейса: `"comfortable"` (по умолчанию) или `"compact"`.
     pub ui_density: String,
-    /// Вариант значка приложения: `"auto"` (по теме) или `"carbon"` / `"index"` / `"obsidian"`.
+    /// Вариант значка приложения: `"auto"` (по теме) или `"carbon"` / `"index"` / `"obsidian"` / `"elysium"`.
     /// Старые значения `"d1"`..`"d6"` трактуются как `"auto"`.
     pub logo_variant: String,
     pub ui_language: String,

@@ -1,4 +1,4 @@
-/* ReTR — Carbon, Index, Obsidian */
+/* ReTR — Carbon, Index, Obsidian, Elysium */
 :root {
   --r-win: 3px;
   --r-panel: 2px;
@@ -78,6 +78,52 @@
 
   --hud-shadow: 0 14px 32px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(205, 214, 228, 0.1);
   --drawer-shadow: -12px 0 36px rgba(0, 0, 0, 0.58);
+  color-scheme: dark;
+}
+
+/* Elysium — палитра и типографика Elysium Team Brandbook. */
+:root[data-theme="elysium"] {
+  --r-win: 0px;
+  --r-panel: 0px;
+  --r-card: 0px;
+  --r-ctrl: 0px;
+  --r-badge: 0px;
+
+  --s-dim: #08080f;
+  --s-base: #0e0e17;
+  --s-low: #131322;
+  --s-cont: #19192c;
+  --s-high: #212138;
+  --s-highest: #2c2c48;
+
+  --outline: #25253d;
+  --outline-soft: #1b1b30;
+  --outline-strong: #3e3e55;
+
+  --text: #ffffff;
+  --text-var: #c9c9dd;
+  --text-dim: #9a9ab5;
+
+  --primary: #f75049;
+  --primary-solid: #f75049;
+  --primary-solid-text: #0e0e17;
+  --primary-cont: #34161f;
+  --on-primary-cont: #ff8e88;
+
+  --tertiary: #5ef6ff;
+  --tertiary-cont: #0c2a35;
+  --on-tertiary-cont: #8df8ff;
+
+  --success: #1ded83;
+  --success-cont: #0c2b1f;
+  --warning: #f7c95c;
+  --warning-cont: #2a2214;
+  --error: #ff6b70;
+  --error-cont: #2b1218;
+
+  --hud-shadow: 0 14px 34px #000a, 0 0 0 1px #25253d;
+  --drawer-shadow: -10px 0 32px #0008;
+  --font-sans: "Blender Pro", "Segoe UI Variable", "Segoe UI", "Inter", system-ui, sans-serif;
   color-scheme: dark;
 }
 

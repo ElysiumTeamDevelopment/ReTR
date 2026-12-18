@@ -1,4 +1,4 @@
-/* Carbon / Index. Layout and component rules are shared by both schemes. */
+/* Carbon / Index / Obsidian / Elysium. Layout and component rules are shared by all schemes. */
 .retr-wordmark {
   width: 78px;
   height: auto;
@@ -591,14 +591,15 @@
 .connection-empty .source-icon {
   color: var(--primary);
 }
-.theme-grid,
-.logo-picker-grid {
+.theme-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 9px;
 }
 .logo-picker-grid {
+  display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
 }
 .theme-preview,
 .logo-opt {
@@ -649,6 +650,16 @@
   background: #171b22;
   color: #c8cdd6;
   --wordmark-accent: #7f9cc0;
+}
+.theme-elysium .theme-sample {
+  background:
+    repeating-linear-gradient(135deg, transparent 0 10px, #1b1b30 10px 11px),
+    #0e0e17;
+  color: #ffffff;
+  --wordmark-accent: #f75049;
+}
+.theme-elysium .theme-sample i {
+  background: #5ef6ff;
 }
 .theme-system .theme-sample {
   background: linear-gradient(115deg, #111214 50%, #f5f5f1 50%);
@@ -805,6 +816,9 @@
   }
   .logo-picker-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .theme-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

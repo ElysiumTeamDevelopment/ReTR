@@ -5,12 +5,13 @@ use tauri::Manager;
 
 use crate::settings::Settings;
 
-/// Три официальных варианта значка ReTR.
+/// Три официальных варианта значка ReTR плюс авто-вариант темы Elysium.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconVariant {
     Carbon,
     Index,
     Obsidian,
+    Elysium,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +28,7 @@ impl IconVariant {
             Self::Carbon => "carbon",
             Self::Index => "index",
             Self::Obsidian => "obsidian",
+            Self::Elysium => "elysium",
         }
     }
 
@@ -53,17 +55,25 @@ impl IconVariant {
                 letter: [0xc8, 0xcd, 0xd6, 0xff],
                 leg: [0x7f, 0x9c, 0xc0, 0xff],
             },
+            // Elysium: #0e0e17 / #ffffff / #f75049
+            Self::Elysium => IconPalette {
+                bg: [0x0e, 0x0e, 0x17, 0xff],
+                border: [0x3e, 0x3e, 0x45, 0xff],
+                letter: [0xff, 0xff, 0xff, 0xff],
+                leg: [0xf7, 0x50, 0x49, 0xff],
+            },
         }
     }
 }
 
-/// Явно заданный пользователем вариант значка (`carbon`, `index`, `obsidian`).
+/// Явно заданный пользователем вариант значка (`carbon`, `index`, `obsidian`, `elysium`).
 /// Старые значения `d1`..`d6`, `auto` и пустые строки считаются автоматическим подбором.
 pub fn parse_explicit_variant(raw: &str) -> Option<IconVariant> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "carbon" => Some(IconVariant::Carbon),
         "index" => Some(IconVariant::Index),
         "obsidian" => Some(IconVariant::Obsidian),
+        "elysium" => Some(IconVariant::Elysium),
         _ => None,
     }
 }
@@ -76,6 +86,7 @@ pub fn resolve_icon_variant(logo_variant: &str, theme: &str, system_is_light: bo
     match theme.trim().to_ascii_lowercase().as_str() {
         "index" | "light" => IconVariant::Index,
         "obsidian" | "dark" => IconVariant::Obsidian,
+        "elysium" => IconVariant::Elysium,
         "system" => {
             if system_is_light {
                 IconVariant::Index

@@ -33,7 +33,7 @@
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  Frontend (React 18 + TypeScript + Zustand + TanStack Virtual)             │
-│  • StartPage, Carbon / Index / Obsidian / System, Logo D1–D6              │
+│  • StartPage, Carbon / Index / Obsidian / Elysium / System, Logo D1–D6    │
 │  • Режим 1: Agent Focus (ProjectsSidebar + AgentView + FloatingHud)        │
 │  • Режим 2: ITE Workbench (Files/Scenes + Virtualized Table + Inline Diff  │
 │             + Ctrl+K + Right Chat/Inspector + BibleDrawer)                 │
@@ -201,7 +201,7 @@
 ## 8. Интерфейс
 
 - **Первый запуск.** До открытия проекта `StartPage` показывает выбор папки, подключения, оформление и недавние проекты. Мастер CLI вызывается вручную из настроек.
-- **Оформление.** Carbon по умолчанию и Index заменяют Graphite и Paper. Старые значения `graphite` и `light` читаются без миграции. Системная тема переключается между Carbon и Index. Доступны также Obsidian, две плотности интерфейса и расцветки значка D1–D6. Анимации отключаются параметром `ui_animations` или системным предпочтением уменьшенного движения.
+- **Оформление.** Carbon по умолчанию и Index заменяют Graphite и Paper. Старые значения `graphite` и `light` читаются без миграции. Системная тема переключается между Carbon и Index. Доступны также Obsidian и Elysium (палитра и типографика Elysium Team Brandbook), две плотности интерфейса и расцветки значка D1–D6. Анимации отключаются параметром `ui_animations` или системным предпочтением уменьшенного движения.
 - **Подключения.** В `SettingsDrawer` общая сводка и отдельные фильтры API, локальных серверов и CLI. Если выбран CLI, запомненный API не отмечается активным. Формы новых подключений хранят несохранённые значения до закрытия настроек. Удаление требует подтверждения.
 - **Единая кастомная шапка (`TitleBar`, `decorations: false`):** бренд и режим слева, проект и выбор `tl/<lang>` по центру, контекстные кнопки (`Sync`, `QA`), индикатор `FloatingHud`, `Настройки` и кнопки окна справа.
 - **Режим 1 — Agent Focus (по умолчанию):** `ProjectsSidebar` (проекты, мульти-сессии, дочерние чаты субагентов и сгруппированные батч-задачи) + `AgentView` (стриминговый чат с Markdown + DOMPurify, сворачиваемыми шагами рассуждения/инструментов, слэш-меню `/`, редактированием/перезапуском сообщений с `RewindStagedDialog`, единым `ModelPickerPopover`) + `FloatingHud`.

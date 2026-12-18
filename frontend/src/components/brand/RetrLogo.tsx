@@ -47,6 +47,16 @@ export const LOGO_VARIANTS: readonly LogoColorway[] = [
     letter: "#c8cdd6",
     leg: "#7f9cc0",
   },
+  {
+    id: "elysium",
+    label: "Elysium",
+    descRu: "Тёмно-синий с красной ножкой",
+    descEn: "Dark blue with red leg",
+    bg: "#0e0e17",
+    border: "#3e3e45",
+    letter: "#ffffff",
+    leg: "#f75049",
+  },
 ] as const;
 
 /** Геометрия последней R из Wordmark (105×112), вписанная в 64×64 с полями ~14%. */
@@ -55,7 +65,7 @@ export const RETR_ICON_GLYPH_TRANSFORM =
 
 export function isExplicitLogoVariant(variant?: string | null): variant is LogoVariant {
   const norm = variant?.trim().toLowerCase();
-  return norm === "carbon" || norm === "index" || norm === "obsidian";
+  return norm === "carbon" || norm === "index" || norm === "obsidian" || norm === "elysium";
 }
 
 export function resolveLogoVariant(
@@ -127,7 +137,7 @@ interface RetrLogoProps {
   className?: string;
 }
 
-/** Значок приложения ReTR на базе последней R из Wordmark (Carbon / Index / Obsidian). */
+/** Значок приложения ReTR на базе последней R из Wordmark (Carbon / Index / Obsidian / Elysium). */
 export function RetrLogo({
   variant,
   fallbackTheme = DEFAULT_LOGO_VARIANT,

@@ -14,6 +14,7 @@ const themes: { id: Theme; name: string }[] = [
   { id: "carbon", name: "Carbon" },
   { id: "index", name: "Index" },
   { id: "obsidian", name: "Obsidian" },
+  { id: "elysium", name: "Elysium" },
   { id: "system", name: "Системная" },
 ];
 
@@ -100,7 +101,7 @@ export function AppearanceSettings({ settings }: { settings: Settings }) {
         </button>
       </div>
       <div className="logo-picker-grid">
-        {LOGO_VARIANTS.map((v) => (
+        {LOGO_VARIANTS.filter((v) => v.id !== "elysium").map((v) => (
           <button
             type="button"
             key={v.id}

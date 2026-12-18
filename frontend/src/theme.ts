@@ -1,4 +1,4 @@
-export const THEMES = ["carbon", "index", "obsidian", "system"] as const;
+export const THEMES = ["carbon", "index", "obsidian", "elysium", "system"] as const;
 export type Theme = (typeof THEMES)[number];
 export type ResolvedTheme = Exclude<Theme, "system">;
 
