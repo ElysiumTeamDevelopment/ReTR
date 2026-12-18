@@ -8,7 +8,9 @@ import {
   protocolShortLabel,
 } from "../../utils/endpointModels";
 import { IconCheck, IconTrash } from "../common/Icons";
-import { SettingIcon, confirmRemoval } from "./controls";
+import { localizeProbeError } from "../../utils/errors";
+import i18n from "../../i18n";
+import { SettingIcon, confirmDeleteApiKey, confirmRemoval } from "./controls";
 function fmtCtx(limit: number | undefined | null): string | null {
   if (!limit || limit <= 0) return null;
   if (limit >= 1_000_000) return `${(limit / 1_000_000).toFixed(limit % 1_000_000 === 0 ? 0 : 1)}M`;
@@ -24,6 +26,7 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
   const endpointModelsError = useRetrStore((s) => s.endpointModelsError);
   const upsertEndpoint = useRetrStore((s) => s.upsertEndpoint);
   const deleteEndpoint = useRetrStore((s) => s.deleteEndpoint);
+  const deleteEndpointKey = useRetrStore((s) => s.deleteEndpointKey);
   const setActiveEndpoint = useRetrStore((s) => s.setActiveEndpoint);
   const fetchEndpointModels = useRetrStore((s) => s.fetchEndpointModels);
   const probeEndpointModels = useRetrStore((s) => s.probeEndpointModels);
@@ -44,6 +47,7 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
   const [probeLoading, setProbeLoading] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeCount, setProbeCount] = useState<number | null>(null);
+  const [ctxError, setCtxError] = useState<string | null>(null);
 
   // Expanded searchable model picker per saved endpoint card
   const [expandedModelsEpId, setExpandedModelsEpId] = useState<string | null>(null);
@@ -67,6 +71,7 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
     setCustomModelMode(false);
     setEpReasoning("auto");
     setEpCtxOverride("");
+    setCtxError(null);
   };
 
   const applyPreset = (p: (typeof ENDPOINT_PRESETS)[number]) => {
@@ -135,7 +140,21 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
     const id =
       editingId ?? (endpoints.some((x) => x.id === slug) ? `${slug}-${Date.now() % 1000}` : slug);
     const fallbackModel = buildModelOptions(epProtocol, probeModels, epModel)[0] ?? "default";
-    const parsedCtx = Number.parseInt(epCtxOverride.trim(), 10);
+    const ctxRaw = epCtxOverride.trim();
+    let contextLimit: number | null = null;
+    if (ctxRaw !== "") {
+      const parsedCtx = Number(ctxRaw);
+      if (!Number.isFinite(parsedCtx) || !Number.isInteger(parsedCtx) || parsedCtx <= 0) {
+        setCtxError(
+          i18n.language === "ru"
+            ? "Окно контекста должно быть положительным целым числом (например, 64000)."
+            : "Context window must be a positive integer (e.g. 64000).",
+        );
+        return;
+      }
+      contextLimit = parsedCtx;
+    }
+    setCtxError(null);
     const original = endpoints.find((e) => e.id === editingId);
     const payload: ApiEndpoint = {
       id,
@@ -146,7 +165,7 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
       reasoning: epReasoning,
       max_concurrency: original?.max_concurrency ?? 2,
       request_delay_ms: original?.request_delay_ms ?? 150,
-      context_limit: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,
+      context_limit: contextLimit,
     };
     const ok = await upsertEndpoint(payload, epKey.trim() || null);
     if (ok) {
@@ -195,6 +214,7 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
         <form
           ref={formRef}
           className="connection-form"
+          noValidate
           onSubmit={(e) => void handleSaveEndpoint(e)}
         >
           <div className="hud-row">
@@ -274,13 +294,23 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
               <input
                 className="m3-input"
                 type="number"
-                min={4096}
-                step={1024}
+                min={1}
+                step={1}
                 placeholder="Окно контекста (авто из API)"
                 title="Оставьте пустым для автоматического определения из API (удобно задать вручную для Ollama/LM Studio)"
                 value={epCtxOverride}
-                onChange={(e) => setEpCtxOverride(e.target.value)}
+                onChange={(e) => {
+                  setEpCtxOverride(e.target.value);
+                  setCtxError(null);
+                }}
+                aria-invalid={Boolean(ctxError)}
+                data-testid="endpoint-context-limit-input"
               />
+              {ctxError && (
+                <span className="ep-status-err" role="alert" data-testid="endpoint-context-limit-error">
+                  {ctxError}
+                </span>
+              )}
             </label>
           </div>
           <label htmlFor={modelId}>Модель по умолчанию</label>
@@ -329,7 +359,15 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
             </button>
           </div>
 
-          {probeError && <div className="ep-status-err">{probeError}</div>}
+          {probeError && (
+            <div
+              className="ep-status-err"
+              title={probeError}
+              data-testid="endpoint-probe-error"
+            >
+              {localizeProbeError(probeError, i18n.language === "ru" ? "ru" : "en")}
+            </div>
+          )}
           {!probeError && probeCount !== null && (
             <div className="ep-status-ok">
               ✓ Загружено моделей с API: {probeCount}. Выберите нужную в списке выше.
@@ -412,6 +450,21 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
                   >
                     {isLoading ? "Загрузка…" : "Модели"}
                   </button>
+                  {ep.key_present && (
+                    <button
+                      type="button"
+                      className="m3-btn sm ghost"
+                      data-testid={`endpoint-delete-key-${ep.id}`}
+                      title="Удалить сохранённый API-ключ (подключение останется)"
+                      onClick={async () => {
+                        if (await confirmDeleteApiKey(ep.name)) {
+                          await deleteEndpointKey(ep.id);
+                        }
+                      }}
+                    >
+                      Удалить ключ
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="icon-btn"
@@ -475,8 +528,12 @@ export function ApiConnections({ manage, local }: { manage: boolean; local: bool
                 </div>
               )}
               {loadErr && (
-                <div className="ep-status-err" data-testid={`endpoint-models-err-${ep.id}`}>
-                  {loadErr}
+                <div
+                  className="ep-status-err"
+                  data-testid={`endpoint-models-err-${ep.id}`}
+                  title={loadErr}
+                >
+                  {localizeProbeError(loadErr, i18n.language === "ru" ? "ru" : "en")}
                 </div>
               )}
 

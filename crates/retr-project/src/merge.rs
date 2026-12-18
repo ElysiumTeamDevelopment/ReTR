@@ -349,11 +349,18 @@ impl ProjectDb {
         let now = now_ts();
         let tx = self.conn.transaction()?;
 
-        let (entry_id, run_id, proposed_text, state): (i64, Option<i64>, String, String) = tx
+        let (entry_id, run_id, proposed_text, state, base_rev): (
+            i64,
+            Option<i64>,
+            String,
+            String,
+            i64,
+        ) = tx
             .query_row(
-                "SELECT entry_id, run_id, proposed_text, state FROM staged_edits WHERE id = ?1",
+                "SELECT entry_id, run_id, proposed_text, state, base_rev
+                 FROM staged_edits WHERE id = ?1",
                 [staged_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or_else(|| ProjectError::NotFound(format!("staged_edit {staged_id}")))?;
@@ -386,6 +393,15 @@ impl ProjectDb {
                 ))
             },
         )?;
+
+        // Защита от тихой перезаписи более свежей ревизии (RETR_ARCH §4.2):
+        // кандидат, созданный на устаревшем base_rev, нельзя принять без явного решения человека.
+        if base_rev < old_rev {
+            return Err(ProjectError::Conflict(format!(
+                "staged_edit {staged_id} устарел: предложение основано на rev {base_rev}, \
+                 строка уже изменена до rev {old_rev}; отклоняйте или пересоздайте предложение"
+            )));
+        }
 
         let final_text = override_text.unwrap_or(&proposed_text);
         let after_status = if mark_approved {

@@ -54,7 +54,12 @@ export const EntryRowItem = memo(function EntryRowItem({
   const hasStaged = stagedList.length > 0;
   const candIdx = hasStaged ? candIdxRaw % stagedList.length : 0;
   const activeCand = hasStaged ? stagedList[candIdx] : null;
-  const isCandStale = Boolean(activeCand && (activeCand.is_stale || isManualDraftModified));
+  const isCandStale = Boolean(
+    activeCand &&
+      (activeCand.is_stale ||
+        activeCand.base_rev < entry.rev ||
+        isManualDraftModified),
+  );
   const diffChunks = activeCand
     ? computeWordDiff(entry.current_text, activeCand.proposed_text)
     : [];
@@ -241,11 +246,14 @@ export const EntryRowItem = memo(function EntryRowItem({
                   <button
                     type="button"
                     className="mini-act ok"
-                    disabled={isManualDraftModified}
+                    disabled={isCandStale}
+                    data-testid={`accept-draft-${entry.id}`}
                     title={
                       isManualDraftModified
                         ? "Сначала сохраните или отмените ручной черновик"
-                        : "Принять предложение в черновик (Draft)"
+                        : isCandStale
+                          ? "Предложение устарело — отклоните его и пересоздайте"
+                          : "Принять предложение в черновик (Draft)"
                     }
                     onClick={() => void acceptSingle(activeCand.id, null, false)}
                   >
@@ -254,11 +262,14 @@ export const EntryRowItem = memo(function EntryRowItem({
                   <button
                     type="button"
                     className="mini-act ok"
-                    disabled={isManualDraftModified}
+                    disabled={isCandStale}
+                    data-testid={`accept-approve-${entry.id}`}
                     title={
                       isManualDraftModified
                         ? "Сначала сохраните или отмените ручной черновик"
-                        : "Принять и утвердить (Approved)"
+                        : isCandStale
+                          ? "Предложение устарело — отклоните его и пересоздайте"
+                          : "Принять и утвердить (Approved)"
                     }
                     onClick={() => void acceptSingle(activeCand.id, null, true)}
                   >
@@ -267,7 +278,11 @@ export const EntryRowItem = memo(function EntryRowItem({
                   <button
                     type="button"
                     className="mini-act no"
-                    title="Отклонить предложение"
+                    title={
+                      isCandStale
+                        ? "Отклонить устаревшее предложение"
+                        : "Отклонить предложение"
+                    }
                     onClick={() =>
                       void rejectScope({ kind: "staged_id", staged_id: activeCand.id })
                     }
@@ -345,17 +360,37 @@ export const EntryRowItem = memo(function EntryRowItem({
                   title={iss.message}
                 >
                   {iss.code}
-                  <button
-                    type="button"
-                    className="ctx-chip-x"
-                    title="Игнорировать это QA-замечание для текущей ревизии"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void resolveQaIssue(entry.id, iss.code, "ignore", "Проверено вручную");
-                    }}
-                  >
-                    ✓
-                  </button>
+                  {iss.severity === "warning" ? (
+                    <button
+                      type="button"
+                      className="ctx-chip-x"
+                      title="Игнорировать это QA-предупреждение для текущей ревизии"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void resolveQaIssue(entry.id, iss.code, "ignore", "Проверено вручную");
+                      }}
+                    >
+                      ✓
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ctx-chip-x"
+                      title="Отправить критическую ошибку на ручную проверку (статус Error сохранится)"
+                      data-testid={`qa-human-review-${entry.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void resolveQaIssue(
+                          entry.id,
+                          iss.code,
+                          "needs_human_review",
+                          "Отправлено на ручную проверку человеком",
+                        );
+                      }}
+                    >
+                      !
+                    </button>
+                  )}
                 </span>
               ))}
             </div>

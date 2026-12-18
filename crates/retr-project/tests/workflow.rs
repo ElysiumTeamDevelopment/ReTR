@@ -178,6 +178,43 @@ fn stale_conflict_blocks_bulk_merge_and_can_be_rejected() {
 }
 
 #[test]
+fn accept_single_rejects_stale_candidate_without_mutating_entry() {
+    let (dir, _tl, mut db) = setup_sample_project("accept-single-stale");
+    let entries = db.query_entries(&EntryFilter::default()).unwrap();
+    let e0 = entries[0].id;
+
+    let staged = db
+        .stage_edits(
+            None,
+            &[StageEditInput {
+                entry_id: e0,
+                proposed_text: "Устаревшее предложение, [player]!".into(),
+                expected_rev: Some(1),
+                reason: None,
+            }],
+        )
+        .unwrap();
+    let staged_id = staged.outcomes[0].staged_id;
+
+    db.update_entry_text(e0, "НОВАЯ РУЧНАЯ ПРАВКА, [player]!", None)
+        .unwrap();
+
+    let err = db.accept_single(staged_id, None, false).unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Conflict(_)),
+        "unexpected: {err:?}"
+    );
+
+    let rows = db.query_entries(&EntryFilter::default()).unwrap();
+    assert_eq!(rows[0].current_text, "НОВАЯ РУЧНАЯ ПРАВКА, [player]!");
+    assert_eq!(rows[0].rev, 2);
+    assert_eq!(rows[0].pending_staged.len(), 1);
+    assert_eq!(rows[0].pending_staged[0].id, staged_id);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn bible_read_only_policy_blocks_agent_writes_and_allows_human() {
     let (dir, _tl, mut db) = setup_sample_project("bible-ro");
     db.set_bible_write_policy(BibleWritePolicy::ReadOnly)
@@ -256,6 +293,52 @@ fn qa_resolution_guardrail_and_rev_invalidation() {
         .find(|e| e.id == e0)
         .unwrap();
     assert_eq!(row0.qa_status, QaStatus::Error);
+
+    // 1b. Человек (by_agent = false) тоже НЕ может бесследно скрыть критическую Error одним кликом.
+    assert!(matches!(
+        db.resolve_qa_issue(
+            e0,
+            "QA_VAR_MISMATCH",
+            QaAction::Ignore,
+            "скрыть вручную",
+            false,
+            None,
+        ),
+        Err(ProjectError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        db.resolve_qa_issue(
+            e0,
+            "QA_VAR_MISMATCH",
+            QaAction::Resolved,
+            "скрыть вручную",
+            false,
+            None,
+        ),
+        Err(ProjectError::InvalidArgument(_))
+    ));
+    let human_review = db
+        .resolve_qa_issue(
+            e0,
+            "QA_VAR_MISMATCH",
+            QaAction::NeedsHumanReview,
+            "нужна ручная проверка",
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(human_review.action, QaAction::NeedsHumanReview);
+    let row0 = db
+        .query_entries(&EntryFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == e0)
+        .unwrap();
+    assert_eq!(row0.qa_status, QaStatus::Error);
+    assert!(
+        !row0.qa_issues.is_empty(),
+        "Error must stay visible until fixed"
+    );
 
     // 2. Warning (QA_LENGTH_OVERFLOW на UI-кнопке Save): агент МОЖЕТ проигнорировать,
     // но при изменении текста (rev++) резолв автоматически устаревает!

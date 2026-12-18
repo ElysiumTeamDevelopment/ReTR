@@ -322,24 +322,49 @@ export function WorkbenchSidebar() {
 
                     {first && (
                       <div style={{ display: "flex", gap: 4, marginTop: 4, flexWrap: "wrap" }}>
-                        <button
-                          type="button"
-                          className="mini-act ok"
-                          onClick={() =>
-                            void resolveQaIssue(row.id, first.code, "resolved", "Проверено вручную")
-                          }
-                        >
-                          ✓ Резолвить
-                        </button>
-                        <button
-                          type="button"
-                          className="mini-act"
-                          onClick={() =>
-                            void resolveQaIssue(row.id, first.code, "ignore", "Игнор вручную")
-                          }
-                        >
-                          Игнор
-                        </button>
+                        {first.severity === "error" ? (
+                          <button
+                            type="button"
+                            className="mini-act"
+                            title="Отправить критическую ошибку на ручную проверку (статус Error сохранится)"
+                            onClick={() =>
+                              void resolveQaIssue(
+                                row.id,
+                                first.code,
+                                "needs_human_review",
+                                "Отправлено на ручную проверку человеком",
+                              )
+                            }
+                          >
+                            ! На проверку
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="mini-act ok"
+                              onClick={() =>
+                                void resolveQaIssue(
+                                  row.id,
+                                  first.code,
+                                  "resolved",
+                                  "Проверено вручную",
+                                )
+                              }
+                            >
+                              ✓ Резолвить
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-act"
+                              onClick={() =>
+                                void resolveQaIssue(row.id, first.code, "ignore", "Игнор вручную")
+                              }
+                            >
+                              Игнор
+                            </button>
+                          </>
+                        )}
                         {first.severity === "warning" && (
                           <button
                             type="button"

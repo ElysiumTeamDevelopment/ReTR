@@ -77,6 +77,8 @@ export function AppearanceSettings({ settings }: { settings: Settings }) {
         <span>Язык интерфейса</span>
         <select
           className="m3-select"
+          aria-label="Язык интерфейса"
+          data-testid="settings-language-select"
           value={settings.ui_language}
           onChange={(e) => void setPatch({ ui_language: e.target.value })}
         >

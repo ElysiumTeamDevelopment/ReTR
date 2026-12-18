@@ -503,6 +503,16 @@ impl BuiltinApiDriver {
                 }
 
                 if resp.tool_calls.is_empty() {
+                    // Пустой ответ модели (нет текста, рассуждений и вызовов инструментов)
+                    // нельзя сохранять как пустой пузырь — это ошибка с возможностью повтора.
+                    let has_any_reasoning =
+                        !resp.reasoning.trim().is_empty() || !timeline_blocks.is_empty();
+                    if final_text.trim().is_empty() && !has_any_reasoning {
+                        return Err(AgentError::Other(
+                            "E_BLOCKED: пустой ответ модели — нет текста, рассуждений или вызовов инструментов"
+                                .into(),
+                        ));
+                    }
                     break;
                 }
 
@@ -721,6 +731,7 @@ impl BuiltinApiDriver {
             Err(err) => {
                 let code = match &err {
                     AgentError::Ai(a) => a.code().to_string(),
+                    AgentError::Other(m) if m.starts_with("E_BLOCKED") => "E_BLOCKED".to_string(),
                     _ => "E_INTERNAL".to_string(),
                 };
                 let _ = db.finish_agent_run(run_id, "failed", total_in, total_out);

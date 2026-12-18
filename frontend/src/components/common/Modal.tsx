@@ -32,7 +32,7 @@ export function Modal({ title, onClose, children, footer, wide }: ModalProps) {
         <div className="modal-title">
           <span>{title}</span>
           {onClose && (
-            <button className="modal-close" onClick={onClose} aria-label={t("common.close")}>
+            <button className="modal-close" onClick={onClose} aria-label={t("Закрыть")}>
               ×
             </button>
           )}

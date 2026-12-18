@@ -16,6 +16,13 @@ pub enum ModeMethod {
     Manual,
 }
 
+/// Минимальный внутренний размер главного окна (синхронизирован с `tauri.conf.json`).
+pub const WINDOW_MIN_W: u32 = 920;
+pub const WINDOW_MIN_H: u32 = 600;
+/// Безопасный размер по умолчанию для некорректных/слишком маленьких сохранённых значений.
+pub const WINDOW_DEFAULT_W: u32 = 1200;
+pub const WINDOW_DEFAULT_H: u32 = 800;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowSettings {
     pub w: u32,
@@ -26,9 +33,38 @@ pub struct WindowSettings {
 impl Default for WindowSettings {
     fn default() -> Self {
         Self {
-            w: 1200,
-            h: 800,
+            w: WINDOW_DEFAULT_W,
+            h: WINDOW_DEFAULT_H,
             maximized: false,
+        }
+    }
+}
+
+impl WindowSettings {
+    /// Нормализует сохранённую геометрию: отбрасывает нулевые/абсурдно малые размеры
+    /// (подставляет безопасный размер по умолчанию) и ограничивает размер доступной
+    /// рабочей областью экрана (в логических пикселях).
+    pub fn normalized(&self, max_w: Option<u32>, max_h: Option<u32>) -> Self {
+        let mut w = if self.w >= WINDOW_MIN_W {
+            self.w
+        } else {
+            WINDOW_DEFAULT_W
+        };
+        let mut h = if self.h >= WINDOW_MIN_H {
+            self.h
+        } else {
+            WINDOW_DEFAULT_H
+        };
+        if let Some(mw) = max_w {
+            w = w.min(mw.max(WINDOW_MIN_W));
+        }
+        if let Some(mh) = max_h {
+            h = h.min(mh.max(WINDOW_MIN_H));
+        }
+        Self {
+            w: w.max(WINDOW_MIN_W),
+            h: h.max(WINDOW_MIN_H),
+            maximized: self.maximized,
         }
     }
 }
@@ -205,6 +241,11 @@ impl SettingsStore {
                     {
                         parsed.onboarding_completed = true;
                     }
+                    // Инвариант: активен ровно один источник. CLI-харнесс имеет приоритет
+                    // над устаревшим active_endpoint_id из старых версий настроек.
+                    if parsed.active_harness_id.is_some() {
+                        parsed.active_endpoint_id = None;
+                    }
                     parsed
                 }
                 None => Self::migrate_legacy().unwrap_or_default(),
@@ -283,8 +324,18 @@ impl SettingsStore {
         let mut current =
             serde_json::to_value(&self.settings).map_err(|e| AppError::Internal(e.to_string()))?;
         merge_value(&mut current, patch);
-        let next: Settings = serde_json::from_value(current)
+        let mut next: Settings = serde_json::from_value(current)
             .map_err(|e| AppError::Validation(format!("invalid settings patch: {e}")))?;
+        // Инвариант: активен ровно один источник (API Endpoint или CLI Harness).
+        let harness_changed = next.active_harness_id != self.settings.active_harness_id;
+        let endpoint_changed = next.active_endpoint_id != self.settings.active_endpoint_id;
+        if harness_changed && next.active_harness_id.is_some() {
+            next.active_endpoint_id = None;
+        } else if endpoint_changed && next.active_endpoint_id.is_some() {
+            next.active_harness_id = None;
+        } else if next.active_harness_id.is_some() {
+            next.active_endpoint_id = None;
+        }
         Self::save_to(self.path.as_deref(), &next)?;
         self.settings = next;
         Ok(&self.settings)
@@ -482,6 +533,98 @@ mod tests {
             Some("gpt-5.3-codex")
         );
         assert_eq!(s2.subagent_fast_slot.reasoning, Some(Reasoning::Medium));
+    }
+
+    #[test]
+    fn switching_active_source_keeps_exactly_one_active() {
+        let mut store = SettingsStore {
+            settings: Settings::default(),
+            path: None,
+        };
+        let s1 = store
+            .patch(serde_json::json!({ "active_endpoint_id": "mock-local" }))
+            .unwrap()
+            .clone();
+        assert_eq!(s1.active_endpoint_id.as_deref(), Some("mock-local"));
+        assert_eq!(s1.active_harness_id, None);
+
+        let s2 = store
+            .patch(serde_json::json!({ "active_harness_id": "opencode" }))
+            .unwrap()
+            .clone();
+        assert_eq!(s2.active_harness_id.as_deref(), Some("opencode"));
+        assert_eq!(s2.active_endpoint_id, None);
+
+        let s3 = store
+            .patch(serde_json::json!({ "active_endpoint_id": "mock-local" }))
+            .unwrap()
+            .clone();
+        assert_eq!(s3.active_endpoint_id.as_deref(), Some("mock-local"));
+        assert_eq!(s3.active_harness_id, None);
+    }
+
+    #[test]
+    fn legacy_settings_with_both_sources_keep_harness_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpyedit-settings-active-src-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":4,"active_endpoint_id":"mock-local","active_harness_id":"opencode"}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::load(Some(dir.clone()));
+        let s = store.get();
+        assert_eq!(s.active_harness_id.as_deref(), Some("opencode"));
+        assert_eq!(s.active_endpoint_id, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn window_settings_clamp_small_values_to_safe_defaults() {
+        let tiny = WindowSettings {
+            w: 160,
+            h: 28,
+            maximized: false,
+        };
+        let norm = tiny.normalized(None, None);
+        assert_eq!(norm.w, WINDOW_DEFAULT_W);
+        assert_eq!(norm.h, WINDOW_DEFAULT_H);
+        assert!(norm.w >= WINDOW_MIN_W && norm.h >= WINDOW_MIN_H);
+
+        let zero = WindowSettings {
+            w: 0,
+            h: 0,
+            maximized: true,
+        };
+        let norm = zero.normalized(None, None);
+        assert_eq!(norm.w, WINDOW_DEFAULT_W);
+        assert_eq!(norm.h, WINDOW_DEFAULT_H);
+        assert!(norm.maximized);
+    }
+
+    #[test]
+    fn window_settings_preserve_valid_size_and_clamp_to_monitor() {
+        let valid = WindowSettings {
+            w: 1200,
+            h: 800,
+            maximized: false,
+        };
+        assert_eq!(valid.normalized(Some(2560), Some(1440)), valid);
+        let clamped = valid.normalized(Some(1600), Some(900));
+        assert_eq!((clamped.w, clamped.h), (1200, 800));
+        let oversized = WindowSettings {
+            w: 3000,
+            h: 2000,
+            maximized: false,
+        };
+        let clamped = oversized.normalized(Some(1600), Some(900));
+        assert_eq!((clamped.w, clamped.h), (1600, 900));
+        // Экран меньше минимума не должен уменьшать окно ниже минимального размера.
+        let tiny_screen = valid.normalized(Some(800), Some(500));
+        assert_eq!((tiny_screen.w, tiny_screen.h), (WINDOW_MIN_W, WINDOW_MIN_H));
     }
 
     #[test]

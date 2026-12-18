@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import { pickProjectFolder } from "../../api/dialogs";
 import { isSameOpenProject, useRetrStore } from "../../store/retr";
 import { Wordmark } from "../brand/Wordmark";
@@ -10,6 +11,7 @@ interface StartPageProps {
 }
 
 export function StartPage({ overlay = false }: StartPageProps) {
+  const { t } = useTranslation();
   const project = useRetrStore((s) => s.project);
   const uiMode = useRetrStore((s) => s.uiMode);
   const preparing = useRetrStore((s) => s.preparing);
@@ -40,23 +42,28 @@ export function StartPage({ overlay = false }: StartPageProps) {
   const workMeta = project
     ? `${project.name} · tl/${project.target_lang} · ${modeLabel}`
     : preparing
-      ? `${preparing.gameRoot.split(/[\\/]/).filter(Boolean).pop() ?? "Проект"} · tl/${preparing.targetLang} · Подготовка`
+      ? `${preparing.gameRoot.split(/[\\/]/).filter(Boolean).pop() ?? t("Проект")} · tl/${preparing.targetLang} · ${t("Подготовка")}`
       : preparePrompt
-        ? `${preparePrompt.name} · Подготовка`
-        : "Agent · проекты и настройки";
+        ? `${preparePrompt.name} · ${t("Подготовка")}`
+        : t("Agent · проекты и настройки");
 
   const actions = [
-    { icon: "folder", label: "Открыть игру", detail: "Папка проекта Ren’Py", run: chooseFolder },
+    {
+      icon: "folder",
+      label: t("Открыть игру"),
+      detail: t("Папка проекта Ren’Py"),
+      run: chooseFolder,
+    },
     {
       icon: "link",
-      label: "Подключить ИИ",
-      detail: "Аккаунт, API или сервер",
+      label: t("Подключить ИИ"),
+      detail: t("Аккаунт, API или сервер"),
       run: () => settings(true),
     },
     {
       icon: "display",
-      label: "Интерфейс",
-      detail: "Тема, плотность и анимации",
+      label: t("Интерфейс"),
+      detail: t("Тема, плотность и анимации"),
       run: () => settings(true, "appearance"),
     },
   ] as const;
@@ -82,8 +89,8 @@ export function StartPage({ overlay = false }: StartPageProps) {
           </div>
           <Wordmark />
           <h1>
-            Среда перевода
-            <br /> визуальных новелл
+            {t("Среда перевода")}
+            <br /> {t("визуальных новелл")}
           </h1>
         </section>
         <div className="start-body">
@@ -95,7 +102,7 @@ export function StartPage({ overlay = false }: StartPageProps) {
             data-testid={hasWork ? "start-return-btn" : "start-enter-without-project-btn"}
           >
             <span className="start-return-main">
-              <strong>{hasWork ? "Вернуться к работе" : "К работе без проекта"}</strong>
+              <strong>{hasWork ? t("Вернуться к работе") : t("К работе без проекта")}</strong>
               <span className="start-return-meta">{workMeta}</span>
             </span>
             <IconArrowRight size={17} className="start-return-arrow" />
@@ -117,8 +124,8 @@ export function StartPage({ overlay = false }: StartPageProps) {
             ))}
           </div>
           {recent.length > 0 && (
-            <section className="start-recents" aria-label="Недавние проекты">
-              <h2 className="settings-eyebrow">Недавние проекты</h2>
+            <section className="start-recents" aria-label={t("Недавние проекты")}>
+              <h2 className="settings-eyebrow">{t("Недавние проекты")}</h2>
               {recent.map((item) => {
                 const total = item.overview?.total_entries ?? 0;
                 const translated = total - (item.overview?.untranslated_count ?? 0);
@@ -137,9 +144,9 @@ export function StartPage({ overlay = false }: StartPageProps) {
                       <span>tl/{item.target_lang}</span>
                       <span>
                         {!item.exists
-                          ? "Папка не найдена"
+                          ? t("Папка не найдена")
                           : isCurrent
-                            ? "Открыт"
+                            ? t("Открыт")
                             : total
                               ? `${Math.round((translated * 100) / total)}%`
                               : "—"}
@@ -148,8 +155,8 @@ export function StartPage({ overlay = false }: StartPageProps) {
                     <button
                       type="button"
                       className="icon-btn"
-                      title="Убрать из списка"
-                      aria-label={`Убрать ${item.name} из списка`}
+                      title={t("Убрать из списка")}
+                      aria-label={t("Убрать {{name}} из списка", { name: item.name })}
                       onClick={() => void remove(item.game_root)}
                     >
                       <IconClose />
@@ -162,10 +169,10 @@ export function StartPage({ overlay = false }: StartPageProps) {
           <div className="start-foot">
             <span>
               <SettingIcon name="info" size={15} />
-              Можно работать без ИИ
+              {t("Можно работать без ИИ")}
             </span>
             <button type="button" onClick={() => settings(true)}>
-              Настройки <kbd>Ctrl + ,</kbd>
+              {t("Настройки")} <kbd>Ctrl + ,</kbd>
             </button>
           </div>
         </div>

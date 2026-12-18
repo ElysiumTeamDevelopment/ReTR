@@ -99,6 +99,10 @@ const apiMocks = vi.hoisted(() => ({
   retrEndpointsList: vi.fn(),
   retrEndpointUpsert: vi.fn(),
   retrEndpointSetActive: vi.fn(),
+  retrEndpointKeyDelete: vi.fn(),
+  retrPrepareProject: vi.fn(),
+  retrCancelJob: vi.fn(),
+  retrAgentCancel: vi.fn(),
   retrEndpointListModels: vi.fn(),
   retrEndpointProbeModels: vi.fn(),
   retrHarnessesDetect: vi.fn(),
@@ -298,6 +302,17 @@ beforeEach(() => {
     endpoints: [],
     active_endpoint_id: null,
   });
+  apiMocks.retrEndpointKeyDelete.mockResolvedValue({
+    endpoints: [],
+    active_endpoint_id: null,
+  });
+  apiMocks.retrPrepareProject.mockResolvedValue({
+    job_id: 1,
+    game_root: "C:/games/NewProject",
+    target_lang: "russian",
+  });
+  apiMocks.retrCancelJob.mockResolvedValue(true);
+  apiMocks.retrAgentCancel.mockResolvedValue(true);
   apiMocks.retrEndpointListModels.mockResolvedValue([]);
   apiMocks.retrEndpointProbeModels.mockResolvedValue([]);
   apiMocks.retrHarnessesDetect.mockResolvedValue({
@@ -569,10 +584,11 @@ describe("ReTR", () => {
 
     await waitFor(() => expect(screen.getByTestId("agent-staged-card")).toBeInTheDocument());
     expect(document.documentElement.dataset.theme).toBe("carbon");
-    // TitleBar uses a single Wordmark (not RetrLogo) and no legacy HUD toggle
+    // TitleBar uses a single Wordmark (not RetrLogo) and exposes QA + HUD controls
     expect(container.querySelector("header .retr-wordmark")).not.toBeNull();
     expect(container.querySelector("header [data-logo-variant]")).toBeNull();
-    expect(screen.queryByTestId("hud-toggle-btn")).toBeNull();
+    expect(screen.getByTestId("hud-toggle-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("titlebar-qa-btn")).toBeInTheDocument();
 
     // Collapse left sidebar -> hides projects-sidebar and displays active project name in TitleBar
     fireEvent.click(screen.getByTestId("sidebar-collapse-btn"));
@@ -3172,5 +3188,150 @@ describe("ReTR", () => {
       if (origOffsetH) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetH);
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
     }
+  });
+
+  it("BUG-006: switches interface language ru/en without reload and updates html lang", async () => {
+    apiMocks.retrProjectState.mockResolvedValue(null);
+    apiMocks.retrListRecentProjects.mockResolvedValue([]);
+    render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+    expect(screen.getByRole("button", { name: /Открыть игру/ })).toBeInTheDocument();
+    expect(document.documentElement.lang).toBe("ru");
+
+    fireEvent.click(screen.getByRole("button", { name: /Интерфейс/ }));
+    const langSelect = await screen.findByTestId("settings-language-select");
+    fireEvent.change(langSelect, { target: { value: "en" } });
+
+    await waitFor(() => expect(document.documentElement.lang).toBe("en"));
+    await waitFor(() =>
+      expect(screen.getByTestId("start-page")).toHaveTextContent("Open game"),
+    );
+    expect(screen.getByTestId("settings-language-select")).toBeInTheDocument();
+    expect(screen.getByText("Color scheme")).toBeInTheDocument();
+    expect(screen.getByText("Interface language")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("settings-language-select"), { target: { value: "ru" } });
+    await waitFor(() => expect(document.documentElement.lang).toBe("ru"));
+    await waitFor(() =>
+      expect(screen.getByTestId("start-page")).toHaveTextContent("Открыть игру"),
+    );
+  });
+
+  it("BUG-003: Escape closes Bible and BatchModal, traps focus, and preserves background draft", async () => {
+    const entry = {
+      id: 101,
+      file_id: 1,
+      order_index: 0,
+      block_kind: "dialogue" as const,
+      tl_id: "line_101",
+      speaker_tag: "mira",
+      scene_label: "station",
+      original_text: "Hello",
+      current_text: "Привет!",
+      review_status: "draft" as const,
+      qa_status: "ok" as const,
+      qa_issues: [],
+      bookmarked: false,
+      rev: 1,
+      pending_staged: [],
+      context: null,
+    };
+    apiMocks.retrQueryEntries.mockResolvedValue([entry]);
+    apiMocks.retrUpdateEntry.mockImplementation(async (_id: number, newText: string) => ({
+      entry: { ...entry, current_text: newText, rev: 2 },
+      overview: sampleProject.overview,
+    }));
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 800,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const origOffsetH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, value: 600 });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, value: 600 });
+    try {
+      render(<App />);
+      await waitFor(() => expect(screen.getByTestId("mode-tab-workbench")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+      await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+      await waitFor(() => expect(useRetrStore.getState().entries.length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByText("Привет!")).toBeInTheDocument());
+      fireEvent.click(screen.getByText("Привет!"));
+      const ta = screen.getByLabelText("Перевод реплики #1") as HTMLTextAreaElement;
+      fireEvent.change(ta, { target: { value: "Пойдём! (черновик)" } });
+      expect(useRetrStore.getState().drafts[101]).toBe("Пойдём! (черновик)");
+
+      fireEvent.keyDown(window, { key: "b", code: "KeyB", ctrlKey: true });
+      await waitFor(() => expect(screen.getByTestId("bible-modal")).toBeInTheDocument());
+      expect(
+        document.activeElement?.closest('[role="dialog"]'),
+        "focus must move into the opened modal",
+      ).not.toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("bible-modal")).toBeNull());
+      const st = useRetrStore.getState();
+      const preserved =
+        st.drafts[101] === "Пойдём! (черновик)" ||
+        st.entries.find((e) => e.id === 101)?.current_text === "Пойдём! (черновик)";
+      expect(preserved, "background draft must not be cleared by Escape in modal").toBe(true);
+
+      useRetrStore.getState().setBatchModalOpen(true);
+      await waitFor(() => expect(screen.getByTestId("batch-launch-popover")).toBeInTheDocument());
+      expect(document.activeElement?.closest('[role="dialog"]')).not.toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(useRetrStore.getState().batchModalOpen).toBe(false));
+    } finally {
+      rectSpy.mockRestore();
+      if (origOffsetH) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetH);
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+    }
+  });
+
+  it("BUG-016: QA button opens QA Workbench tab and HUD toggle mounts FloatingHud", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("titlebar-qa-btn")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("titlebar-qa-btn"));
+    await waitFor(() => expect(useRetrStore.getState().workbenchTab).toBe("qa"));
+    await waitFor(() =>
+      expect(screen.getByTestId("wb-nav-qa")).toHaveAttribute("aria-selected", "true"),
+    );
+    fireEvent.click(screen.getByTestId("hud-toggle-btn"));
+    await waitFor(() => expect(screen.getByTestId("floating-hud")).toBeInTheDocument());
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("floating-hud")).toBeNull());
+  });
+
+  it("BUG-006: translates Agent and Workbench UI in English mode", async () => {
+    apiMocks.settingsGet.mockResolvedValue({
+      settings: { ...defaultSettings, ui_language: "en" },
+    });
+    render(<App />);
+    await waitFor(() => expect(useSettingsStore.getState().settings).not.toBeNull());
+    await waitFor(() => expect(document.documentElement.lang).toBe("en"));
+    await waitFor(() =>
+      expect(screen.getByTestId("titlebar-bible-btn")).toHaveAttribute(
+        "aria-label",
+        "Translation Bible",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-composer-input")).toHaveAttribute(
+        "placeholder",
+        "Task for the agent or / for commands",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("mode-tab-workbench"));
+    await waitFor(() => expect(screen.getByTestId("workbench-view")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByTestId("wb-nav-files")).toHaveTextContent("Files"),
+    );
+    expect(screen.getByTestId("wb-nav-history")).toHaveTextContent("History");
   });
 });

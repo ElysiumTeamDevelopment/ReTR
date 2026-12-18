@@ -15,6 +15,7 @@ import { BibleDrawer } from "./components/bible/BibleEditor";
 import { ConfirmDialog } from "./components/common/ConfirmDialog";
 import { Toasts } from "./components/common/Toasts";
 import { UpdateModal } from "./components/common/UpdateModal";
+import { FloatingHud } from "./components/hud/FloatingHud";
 import { QuotasModal } from "./components/hud/QuotasModal";
 import { OnboardingWizard } from "./components/onboarding/OnboardingWizard";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
@@ -253,6 +254,7 @@ export default function App() {
         )}
         {atStart && <StartPage overlay={hasWorkspace} />}
       </div>
+      <FloatingHud />
       <BibleDrawer />
       <BatchModal />
       <SettingsDrawer />

@@ -1,10 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useTranslation } from "react-i18next";
 import { countDirtyManualDrafts, isStartScreenVisible, useRetrStore } from "../../store/retr";
 import { useUpdateStore } from "../../updates";
 import { Wordmark } from "../brand/Wordmark";
 import {
+  IconAlert,
   IconBook,
   IconClose,
+  IconLayers,
   IconMaximize,
   IconMinimize,
   IconPanelLeft,
@@ -22,10 +25,12 @@ function safeWindowCall(fn: (win: ReturnType<typeof getCurrentWindow>) => Promis
 }
 
 export function TitleBar() {
+  const { t } = useTranslation();
   const uiMode = useRetrStore((s) => s.uiMode);
   const sidebarCollapsed = useRetrStore((s) => s.sidebarCollapsed);
   const settingsOpen = useRetrStore((s) => s.settingsOpen);
   const bibleDrawerOpen = useRetrStore((s) => s.bibleDrawerOpen);
+  const hudOpen = useRetrStore((s) => s.hudOpen);
   const project = useRetrStore((s) => s.project);
   const atStart = useRetrStore(isStartScreenVisible);
   const selectedEntryId = useRetrStore((s) => s.selectedEntryId);
@@ -38,6 +43,8 @@ export function TitleBar() {
   const toggleSidebarCollapsed = useRetrStore((s) => s.toggleSidebarCollapsed);
   const setBibleDrawerOpen = useRetrStore((s) => s.setBibleDrawerOpen);
   const setSettingsOpen = useRetrStore((s) => s.setSettingsOpen);
+  const setWorkbenchTab = useRetrStore((s) => s.setWorkbenchTab);
+  const toggleHud = useRetrStore((s) => s.toggleHud);
   const exportTl = useRetrStore((s) => s.exportTl);
 
   const availableUpdate = useUpdateStore((s) => s.available);
@@ -64,8 +71,8 @@ export function TitleBar() {
             className={`icon-btn tb-collapse-btn ${sidebarCollapsed ? "active" : ""}`}
             onClick={toggleSidebarCollapsed}
             aria-pressed={sidebarCollapsed}
-            title={sidebarCollapsed ? "Раскрыть левую панель" : "Свернуть левую панель"}
-            aria-label={sidebarCollapsed ? "Раскрыть левую панель" : "Свернуть левую панель"}
+            title={sidebarCollapsed ? t("Раскрыть левую панель") : t("Свернуть левую панель")}
+            aria-label={sidebarCollapsed ? t("Раскрыть левую панель") : t("Свернуть левую панель")}
             data-testid="sidebar-collapse-btn"
           >
             <IconPanelLeft size={15} />
@@ -85,8 +92,8 @@ export function TitleBar() {
             type="button"
             className="tb-wordmark tb-wordmark-btn"
             onClick={openStartScreen}
-            title="На начальный экран"
-            aria-label="На начальный экран"
+            title={t("На начальный экран")}
+            aria-label={t("На начальный экран")}
             data-testid="titlebar-wordmark-btn"
           >
             <Wordmark />
@@ -94,7 +101,7 @@ export function TitleBar() {
         )}
 
         {!atStart && project && (
-          <div className="tb-mode-switch" role="tablist" aria-label="Режим работы">
+          <div className="tb-mode-switch" role="tablist" aria-label={t("Режим работы")}>
             <button
               type="button"
               role="tab"
@@ -137,20 +144,20 @@ export function TitleBar() {
               type="button"
               className={`tb-tool-btn ${bibleDrawerOpen ? "active" : ""}`}
               onClick={handleOpenBible}
-              title="Библия перевода (Ctrl+B)"
-              aria-label="Библия перевода"
+              title={t("Библия перевода (Ctrl+B)")}
+              aria-label={t("Библия перевода")}
               data-testid="titlebar-bible-btn"
             >
               <IconBook size={14} />
-              <span className="tb-tool-label">Библия</span>
+              <span className="tb-tool-label">{t("Библия")}</span>
             </button>
 
             <button
               type="button"
               className={`tb-tool-btn ${hasUnsyncedWork ? "has-dirty" : ""}`}
               onClick={() => void exportTl(false)}
-              title="Синхронизировать изменения из БД обратно в game/tl/ (Ctrl+S)"
-              aria-label="Синхронизировать с игрой"
+              title={t("Синхронизировать изменения из БД обратно в game/tl/ (Ctrl+S)")}
+              aria-label={t("Синхронизировать с игрой")}
               data-testid="titlebar-sync-btn"
             >
               <IconSync size={13} />
@@ -161,6 +168,39 @@ export function TitleBar() {
                 </strong>
               )}
             </button>
+
+            <button
+              type="button"
+              className="tb-tool-btn"
+              onClick={() => {
+                setUiMode("workbench");
+                setWorkbenchTab("qa");
+              }}
+              title={t("Открыть панель QA в Workbench")}
+              aria-label={t("Проверка QA")}
+              data-testid="titlebar-qa-btn"
+            >
+              <IconAlert size={13} />
+              <span className="tb-tool-label">QA</span>
+              {(project.overview.qa_error_count > 0 || project.overview.qa_warning_count > 0) && (
+                <strong className="tb-sync-count">
+                  {project.overview.qa_error_count + project.overview.qa_warning_count}
+                </strong>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`tb-tool-btn ${hudOpen ? "active" : ""}`}
+              onClick={toggleHud}
+              aria-pressed={hudOpen}
+              title={t("HUD: контекст, лимиты и активные задачи")}
+              aria-label={t("Индикатор HUD")}
+              data-testid="hud-toggle-btn"
+            >
+              <IconLayers size={13} />
+              <span className="tb-tool-label">HUD</span>
+            </button>
           </>
         )}
 
@@ -169,7 +209,9 @@ export function TitleBar() {
             type="button"
             className="ctrl-btn tonal-primary"
             onClick={() => setUpdateModalOpen(true)}
-            title={`Доступно обновление ReTR v${availableUpdate.version} — нажмите для просмотра изменений`}
+            title={t("Доступно обновление ReTR v{{version}} — нажмите для просмотра изменений", {
+              version: availableUpdate.version,
+            })}
             data-testid="titlebar-update-badge"
           >
             <span>↑ v{availableUpdate.version}</span>
@@ -180,8 +222,8 @@ export function TitleBar() {
           type="button"
           className={`icon-btn ${settingsOpen ? "active" : ""}`}
           onClick={() => setSettingsOpen(!settingsOpen)}
-          title="Настройки (Ctrl+,)"
-          aria-label="Настройки"
+          title={t("Настройки (Ctrl+,)")}
+          aria-label={t("Настройки")}
           data-testid="settings-toggle-btn"
         >
           <IconSettings size={15} />
@@ -193,8 +235,8 @@ export function TitleBar() {
           <button
             type="button"
             className="win-btn"
-            title="Свернуть"
-            aria-label="Свернуть"
+            title={t("Свернуть")}
+            aria-label={t("Свернуть")}
             onClick={() => safeWindowCall((w) => w.minimize())}
           >
             <IconMinimize size={12} />
@@ -202,8 +244,8 @@ export function TitleBar() {
           <button
             type="button"
             className="win-btn"
-            title="Развернуть"
-            aria-label="Развернуть"
+            title={t("Развернуть")}
+            aria-label={t("Развернуть")}
             onClick={() => safeWindowCall((w) => w.toggleMaximize())}
           >
             <IconMaximize size={12} />
@@ -211,8 +253,8 @@ export function TitleBar() {
           <button
             type="button"
             className="win-btn close"
-            title="Закрыть"
-            aria-label="Закрыть"
+            title={t("Закрыть")}
+            aria-label={t("Закрыть")}
             onClick={() => safeWindowCall((w) => w.close())}
           >
             <IconClose size={12} />

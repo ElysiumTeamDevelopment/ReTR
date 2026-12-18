@@ -149,9 +149,19 @@ impl ProjectDb {
             ));
         }
 
-        // Предохранитель §5.1: агент не может молча подавлять критические Error-правила.
-        let effective_action = if by_agent && parsed_code.is_error() {
-            QaAction::NeedsHumanReview
+        // Предохранитель §5.1: критические Error-находки нельзя бесследно скрыть
+        // ни агенту, ни человеку одним кликом — только пометить как требующие ручной проверки.
+        let effective_action = if parsed_code.is_error() {
+            match action {
+                QaAction::NeedsHumanReview => QaAction::NeedsHumanReview,
+                _ if by_agent => QaAction::NeedsHumanReview,
+                _ => {
+                    return Err(ProjectError::InvalidArgument(format!(
+                        "критическую QA-ошибку `{code_norm}` нельзя скрыть через ignore/resolved; \
+                         используйте needs_human_review (статус Error сохраняется)"
+                    )));
+                }
+            }
         } else {
             action
         };

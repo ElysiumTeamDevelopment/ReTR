@@ -56,8 +56,8 @@
   --outline-strong: rgba(205, 214, 228, 0.16);
 
   --text: #c8cdd6;
-  --text-var: #7a8291;
-  --text-dim: #545b68;
+  --text-var: #969eae;
+  --text-dim: #858d9c;
 
   --primary: #7f9cc0;
   --primary-solid: #425c80;
@@ -1929,12 +1929,15 @@ button:disabled {
 .toasts {
   position: fixed;
   bottom: 12px;
-  right: 12px;
+  left: 12px;
+  right: auto;
   z-index: 120;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
-  max-width: 380px;
+  max-width: 360px;
+  pointer-events: none;
 }
 
 .toast {
@@ -1942,12 +1945,19 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  max-width: 100%;
   padding: 8px 11px;
   border-radius: var(--r-card);
   background: var(--s-cont);
   border: 1px solid var(--outline);
   box-shadow: var(--hud-shadow);
   font-size: 12px;
+  pointer-events: auto;
+}
+
+.toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .toast-error {
@@ -1968,6 +1978,28 @@ button:disabled {
   color: var(--text-var);
   font-size: 14px;
   padding: 0 3px;
+}
+
+.about-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.about-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.about-path-row code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* API Endpoint Model Picker (SettingsDrawer) */

@@ -480,11 +480,15 @@ pub async fn retr_endpoint_upsert(
         } else {
             list.push(endpoint.clone());
         }
-        let active = store
-            .get()
-            .active_endpoint_id
-            .clone()
-            .unwrap_or_else(|| endpoint.id.clone());
+        let active = if store.get().active_harness_id.is_some() {
+            None
+        } else {
+            store
+                .get()
+                .active_endpoint_id
+                .clone()
+                .or_else(|| Some(endpoint.id.clone()))
+        };
         store.patch(serde_json::json!({
             "api_endpoints": list,
             "active_endpoint_id": active,
@@ -773,7 +777,13 @@ pub async fn retr_harness_set_active(
     }
     let (saved, active) = {
         let mut store = lock(&state.settings);
-        store.patch(serde_json::json!({ "active_harness_id": id }))?;
+        let patch = if id.is_some() {
+            // Активен ровно один источник: выбор CLI снимает активность API Endpoint.
+            serde_json::json!({ "active_harness_id": id, "active_endpoint_id": null })
+        } else {
+            serde_json::json!({ "active_harness_id": id })
+        };
+        store.patch(patch)?;
         let s = store.get();
         (s.external_harnesses.clone(), s.active_harness_id.clone())
     };
@@ -1117,6 +1127,11 @@ pub async fn retr_resolve_qa_issue(
         .as_mut()
         .ok_or_else(|| AppError::NotFound("no active ReTR project".into()))?;
     ensure_expected_project(proj, expected_project_key.as_deref())?;
+    if reason.trim().is_empty() {
+        return Err(AppError::Validation(
+            "reason обязателен для QA-резолва".into(),
+        ));
+    }
     let resolution = proj
         .db
         .resolve_qa_issue(entry_id, &qa_code, action, &reason, false, None)?;
@@ -2203,18 +2218,46 @@ pub async fn retr_agent_compact_session<R: Runtime>(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn retr_agent_cancel(
+pub async fn retr_agent_cancel<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     session_id: i64,
     expected_project_key: Option<String>,
 ) -> Result<bool, AppError> {
     let ctx = active_project_context(&state, expected_project_key.as_deref())?;
     let cancel_key = (db_scope_key(&ctx.db_path), session_id);
-    if let Some(tok) = lock(&state.chat_cancels).remove(&cancel_key) {
+    let had_token = if let Some(tok) = lock(&state.chat_cancels).remove(&cancel_key) {
         tok.cancel();
-        return Ok(true);
+        true
+    } else {
+        false
+    };
+    if had_token {
+        // Сразу синхронизируем статус в БД и уведомляем UI, чтобы отмена не оставляла
+        // сессию «running» до следующего опроса (фоновая задача затем подтвердит статус).
+        if let Ok(db) = retr_project::ProjectDb::open(&ctx.db_path) {
+            if let Ok(sess) = db.get_chat_session(session_id) {
+                let next_status = if sess.kind == "subagent" {
+                    "cancelled"
+                } else {
+                    "idle"
+                };
+                let _ = db.update_chat_session_telemetry(session_id, next_status, 0, 0, None, None);
+                if sess.kind == "subagent" {
+                    emit_scoped_agent_event(
+                        &app,
+                        &ctx.game_root,
+                        &ctx.target_lang,
+                        &AgentEvent::SubagentCancelled {
+                            session_id,
+                            title: sess.title,
+                        },
+                    );
+                }
+            }
+        }
     }
-    Ok(false)
+    Ok(had_token)
 }
 
 #[allow(clippy::too_many_arguments)]

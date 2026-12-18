@@ -913,8 +913,9 @@ translate russian strings:
         assert_eq!(res_agent.action, QaAction::NeedsHumanReview);
         assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Error);
 
-        // Человек может принудительно проигнорировать, но при следующем редактировании (rev++) QA снова сработает!
-        let res_human = db
+        // Инвариант anti-cheating: даже человек не может бесследно скрыть Error
+        // через ignore/resolved одним действием — только needs_human_review с сохранением Error.
+        assert!(db
             .resolve_qa_issue(
                 e0,
                 "QA_VAR_MISMATCH",
@@ -923,12 +924,23 @@ translate russian strings:
                 false,
                 None,
             )
+            .is_err());
+        let res_human = db
+            .resolve_qa_issue(
+                e0,
+                "QA_VAR_MISMATCH",
+                QaAction::NeedsHumanReview,
+                "на ручную проверку",
+                false,
+                None,
+            )
             .unwrap();
-        assert_eq!(res_human.action, QaAction::Ignore);
-        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Ok);
-
-        db.update_entry_text(e0, "Доброе утро!!", None).unwrap();
+        assert_eq!(res_human.action, QaAction::NeedsHumanReview);
         assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Error);
+
+        db.update_entry_text(e0, "Доброе утро, [player]!!", None)
+            .unwrap();
+        assert_eq!(db.get_entry(e0).unwrap().qa_status, QaStatus::Ok);
 
         std::fs::remove_dir_all(&dir).ok();
     }
